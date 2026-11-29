@@ -183,6 +183,43 @@ bool PageScanner::IsValidViewMatrixFloat(const float* mat) {
     return true;
 }
 
+bool PageScanner::IsValidCompact3x4ViewFloat(const float* mat12) {
+    if (!mat12) return false;
+    for (int i = 0; i < 12; ++i) {
+        if (!std::isfinite(mat12[i]) || std::abs(mat12[i]) > 50000.0f) return false;
+    }
+
+    // Compact 3x4 stores translation in column 3 (m[3], m[7], m[11]); require non-trivial world offset
+    const float colTrans = std::abs(mat12[3]) + std::abs(mat12[7]) + std::abs(mat12[11]);
+    if (colTrans <= 1.5f) return false;
+
+    const float l0 = mat12[0]*mat12[0] + mat12[1]*mat12[1] + mat12[2]*mat12[2];
+    const float l1 = mat12[4]*mat12[4] + mat12[5]*mat12[5] + mat12[6]*mat12[6];
+    const float l2 = mat12[8]*mat12[8] + mat12[9]*mat12[9] + mat12[10]*mat12[10];
+    if (std::abs(l0 - 1.0f) >= 0.08f || std::abs(l1 - 1.0f) >= 0.08f || std::abs(l2 - 1.0f) >= 0.08f) {
+        return false;
+    }
+
+    const float c0 = mat12[0]*mat12[0] + mat12[4]*mat12[4] + mat12[8]*mat12[8];
+    const float c1 = mat12[1]*mat12[1] + mat12[5]*mat12[5] + mat12[9]*mat12[9];
+    const float c2 = mat12[2]*mat12[2] + mat12[6]*mat12[6] + mat12[10]*mat12[10];
+    if (std::abs(c0 - 1.0f) >= 0.08f || std::abs(c1 - 1.0f) >= 0.08f || std::abs(c2 - 1.0f) >= 0.08f) {
+        return false;
+    }
+
+    const float rDot01 = mat12[0]*mat12[4] + mat12[1]*mat12[5] + mat12[2]*mat12[6];
+    const float rDot12 = mat12[4]*mat12[8] + mat12[5]*mat12[9] + mat12[6]*mat12[10];
+    const float rDot02 = mat12[0]*mat12[8] + mat12[1]*mat12[9] + mat12[2]*mat12[10];
+    if (std::abs(rDot01) > 0.08f || std::abs(rDot12) > 0.08f || std::abs(rDot02) > 0.08f) {
+        return false;
+    }
+
+    const float det = mat12[0]*(mat12[5]*mat12[10] - mat12[6]*mat12[9]) -
+                      mat12[1]*(mat12[4]*mat12[10] - mat12[6]*mat12[8]) +
+                      mat12[2]*(mat12[4]*mat12[9]  - mat12[5]*mat12[8]);
+    return std::abs(std::abs(det) - 1.0f) <= 0.12f;
+}
+
 bool PageScanner::IsValidViewMatrixDouble(const double* mat) {
     if (!mat) return false;
 
@@ -240,38 +277,34 @@ void PageScanner::NotifyCameraLost() {
     }
 }
 
+void PageScanner::RequestRescan() {
+    {
+        std::lock_guard<std::mutex> lk(m_sleepMutex);
+        m_cameraLocked.store(false, std::memory_order_release);
+        m_completedSweeps.store(0, std::memory_order_release);
+        m_explicitRescanRequested.store(true, std::memory_order_release);
+    }
+    m_wakeCv.notify_one();
+}
+
 bool PageScanner::IsCameraLocked() const {
-    // Fast path: check the atomic flag set by FrameCoordinator
-    if (m_cameraLocked.load(std::memory_order_acquire)) {
-        return true;
-    }
-    // Slow path: query the CameraLockManager state machine directly
-    auto* cameraLockMgr = SubsystemContext::Get().GetCameraLockManager();
-    if (cameraLockMgr) {
-        auto state = cameraLockMgr->GetState();
-        if (state == CameraLockState::LOCKED || state == CameraLockState::RELOCKING) {
-            return true;
-        }
-    }
-    return false;
+    return m_cameraLocked.load(std::memory_order_acquire);
 }
 
 void PageScanner::ScanDynamicHeaps() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 
     // Maximum number of full sweeps before the scanner retires permanently.
-    // After 3 complete sweeps (or 1 sweep + camera lock), there's no value in
-    // continuing — CameraDeltaTracker reads the locked pointer directly each frame.
-    constexpr uint32_t MAX_SWEEPS_BEFORE_RETIRE = 3;
+    // Keep startup/recovery bounded to 4 sweeps unless the user explicitly presses [F5].
+    constexpr uint32_t MAX_SWEEPS_BEFORE_RETIRE = 4;
     // Maximum wall-clock time for a single sweep before aborting mid-sweep.
-    // Prevents the 37-second sweep that caused Onimusha lag.
-    constexpr int64_t MAX_SWEEP_MS = 8000;
+    constexpr int64_t MAX_SWEEP_MS = 10000;
 
     while (m_scanRunning) {
         // ── Adaptive Sleep Gate ─────────────────────────────────────────────
-        // If camera is already locked, enter deep sleep (0 MB/s bus traffic,
-        // 0% CPU). We block on a condition variable instead of polling.
-        if (IsCameraLocked()) {
+        // If camera is already locked AND at least one sweep completed in-game, enter deep sleep
+        // (0 MB/s bus traffic, 0% CPU). We block on a condition variable instead of polling.
+        if (IsCameraLocked() && m_completedSweeps.load(std::memory_order_acquire) >= 1) {
             LOG_INFO("PageScanner: Camera locked. Entering deep sleep (0 MB/s memory bandwidth).");
             {
                 std::unique_lock<std::mutex> lk(m_sleepMutex);
@@ -288,16 +321,26 @@ void PageScanner::ScanDynamicHeaps() {
         }
 
         // ── Retirement Check ────────────────────────────────────────────────
-        // After enough sweeps, the scanner has done its job. CameraDeltaTracker
-        // reads the locked pointer directly; continued scanning is pure waste.
+        // After enough sweeps, wait quietly in deep sleep rather than exiting the thread so
+        // RequestRescan() (e.g. pressing [F5] in gameplay) can still trigger fresh discovery sweeps.
         uint32_t sweepCount = m_completedSweeps.load(std::memory_order_acquire);
         if (sweepCount >= MAX_SWEEPS_BEFORE_RETIRE) {
-            LOG_INFO("PageScanner: %u sweeps completed. Retiring permanently to prevent memory bus contention.", sweepCount);
-            break;
+            LOG_INFO("PageScanner: %u sweeps completed. Resting in deep sleep until [F5] rescan or camera loss.", sweepCount);
+            {
+                std::unique_lock<std::mutex> lk(m_sleepMutex);
+                m_wakeCv.wait(lk, [this, MAX_SWEEPS_BEFORE_RETIRE] {
+                    return !m_scanRunning.load(std::memory_order_acquire) ||
+                           m_completedSweeps.load(std::memory_order_acquire) < MAX_SWEEPS_BEFORE_RETIRE;
+                });
+            }
+            if (!m_scanRunning) break;
+            sweepCount = m_completedSweeps.load(std::memory_order_acquire);
         }
+        m_explicitRescanRequested.store(false, std::memory_order_release);
 
         auto sweepStart = std::chrono::high_resolution_clock::now();
         size_t bytesScanned = 0;
+        size_t nextPaceBytes = 32ULL * 1024ULL * 1024ULL;
         int viewCandidates = 0;
         int projCandidates = 0;
         bool abortedEarly = false;
@@ -307,15 +350,36 @@ void PageScanner::ScanDynamicHeaps() {
 
         std::vector<MemoryMatrixCandidate> newDynamicCandidates;
         std::vector<uint8_t*> newCandidatePointers;
-        const size_t MAX_CANDIDATES_PER_SWEEP = 512;
+        int movedViewCandidates = 0;
+        int originViewCandidates = 0;
+        int compact3x4Candidates = 0;
+        uint64_t lastCompactAllocBase = 0;
+        int regionCompact3x4Count = 0;
+        constexpr int MAX_MOVED_VIEW_CANDIDATES = 512;
+        constexpr int MAX_COMPACT_3X4_CANDIDATES = 256;
+        constexpr int MAX_COMPACT_3X4_PER_PAGE = 4;
+        constexpr int MAX_COMPACT_3X4_PER_REGION = 4;
+        constexpr int MAX_ORIGIN_VIEW_CANDIDATES = 32;
+        constexpr int MAX_PROJ_CANDIDATES_PER_SWEEP = 64;
 
-        while (m_scanRunning && newDynamicCandidates.size() < MAX_CANDIDATES_PER_SWEEP) {
+        auto hasWorldTranslation = [](const float* m) -> bool {
+            const float r3 = std::fabs(m[12]) + std::fabs(m[13]) + std::fabs(m[14]);
+            const float c3 = std::fabs(m[3]) + std::fabs(m[7]) + std::fabs(m[11]);
+            return (r3 > 1.05f || c3 > 1.05f);
+        };
+        auto hasWorldTranslationD = [](const double* m) -> bool {
+            const double r3 = std::fabs(m[12]) + std::fabs(m[13]) + std::fabs(m[14]);
+            const double c3 = std::fabs(m[3]) + std::fabs(m[7]) + std::fabs(m[11]);
+            return (r3 > 1.05 || c3 > 1.05);
+        };
+
+        while (m_scanRunning && movedViewCandidates < MAX_MOVED_VIEW_CANDIDATES) {
             if (VirtualQuery(currentAddress, &mbi, sizeof(mbi)) == 0) break;
 
             // ── Mid-Sweep Abort Checks ──────────────────────────────────────
-            // Check every memory region (not just at loop top) so we abort
-            // within milliseconds of a lock event, not after 37 seconds.
-            if (IsCameraLocked()) {
+            // Allow at least 1 complete sweep to finish collecting all dynamic View matrices
+            // before mid-sweep camera-lock aborts engage.
+            if (sweepCount >= 1 && IsCameraLocked()) {
                 LOG_INFO("PageScanner: Camera locked mid-sweep. Aborting sweep to stop memory bus contention.");
                 abortedEarly = true;
                 break;
@@ -329,29 +393,67 @@ void PageScanner::ScanDynamicHeaps() {
                 break;
             }
 
-            bool isGuarded = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0;
+            bool isGuarded = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_WRITECOMBINE)) != 0;
             bool isReadable = (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-            if (mbi.State == MEM_COMMIT && !isGuarded && isReadable && 
-                (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED) &&
+            // Prioritize MEM_PRIVATE C++ object heaps; ignore huge >64MB mapped archive/VRAM regions
+            // that otherwise consume the entire sweep budget before reaching high heap addresses.
+            bool eligibleType = (mbi.Type == MEM_PRIVATE) || (mbi.Type == MEM_MAPPED && mbi.RegionSize <= 64ULL * 1024ULL * 1024ULL);
+            if (mbi.State == MEM_COMMIT && !isGuarded && isReadable &&
+                eligibleType &&
                 mbi.RegionSize > sizeof(double) * 16) {
+                const uint64_t curAllocBase = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+                if (curAllocBase != lastCompactAllocBase) {
+                    lastCompactAllocBase = curAllocBase;
+                    regionCompact3x4Count = 0;
+                }
                 uint8_t* scanStart = static_cast<uint8_t*>(mbi.BaseAddress);
                 uint8_t* scanEnd = scanStart + (mbi.RegionSize - sizeof(double) * 16);
                 
                 const size_t CHUNK_SIZE = 4096;
                 uint8_t buffer[CHUNK_SIZE];
                 
-                for (uint8_t* p = scanStart; p < scanEnd && newDynamicCandidates.size() < MAX_CANDIDATES_PER_SWEEP; p += CHUNK_SIZE) {
+                for (uint8_t* p = scanStart; p < scanEnd && movedViewCandidates < MAX_MOVED_VIEW_CANDIDATES; p += CHUNK_SIZE) {
+                    if (!m_scanRunning || (sweepCount >= 1 && IsCameraLocked())) {
+                        abortedEarly = true;
+                        break;
+                    }
                     size_t readSize = (std::min)(static_cast<size_t>(CHUNK_SIZE), static_cast<size_t>(scanEnd - p + sizeof(double)*16));
                     if (seh::SafeReadMemory(p, buffer, readSize)) {
                         bytesScanned += readSize;
+                        if (bytesScanned >= nextPaceBytes) {
+                            nextPaceBytes = bytesScanned + (32ULL * 1024ULL * 1024ULL);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                        int pageCompact3x4Count = 0;
                         
                         // 16-byte alignment step for matrix scans
-                        for (size_t i = 0; i + sizeof(float)*16 <= readSize && newDynamicCandidates.size() < MAX_CANDIDATES_PER_SWEEP; i += 16) {
+                        for (size_t i = 0; i + sizeof(float)*12 <= readSize && movedViewCandidates < MAX_MOVED_VIEW_CANDIDATES; i += 16) {
                             float* fmat = reinterpret_cast<float*>(buffer + i);
                             uint8_t* actualAddr = p + i;
 
-                            bool isView = IsValidViewMatrixFloat(fmat);
-                            bool isProj = !isView && IsValidProjectionMatrixFloat(fmat, m_targetFov);
+                            const bool hasFull16 = (i + sizeof(float)*16 <= readSize);
+                            bool isView = hasFull16 && IsValidViewMatrixFloat(fmat);
+                            bool isCompact3x4 = false;
+                            if (isView) {
+                                const bool moved = hasWorldTranslation(fmat);
+                                if (!moved && originViewCandidates >= MAX_ORIGIN_VIEW_CANDIDATES) {
+                                    isView = false;
+                                } else {
+                                    if (moved) ++movedViewCandidates; else ++originViewCandidates;
+                                }
+                            } else if (compact3x4Candidates < MAX_COMPACT_3X4_CANDIDATES &&
+                                       pageCompact3x4Count < MAX_COMPACT_3X4_PER_PAGE &&
+                                       regionCompact3x4Count < MAX_COMPACT_3X4_PER_REGION &&
+                                       IsValidCompact3x4ViewFloat(fmat)) {
+                                isView = true;
+                                isCompact3x4 = true;
+                                ++movedViewCandidates;
+                                ++compact3x4Candidates;
+                                ++pageCompact3x4Count;
+                                ++regionCompact3x4Count;
+                            }
+                            bool isProj = !isView && hasFull16 && (projCandidates < MAX_PROJ_CANDIDATES_PER_SWEEP) &&
+                                          IsValidProjectionMatrixFloat(fmat, m_targetFov);
 
                             if (isView || isProj) {
                                 MemoryMatrixCandidate cand;
@@ -359,6 +461,7 @@ void PageScanner::ScanDynamicHeaps() {
                                 cand.isDoublePrecision = false;
                                 cand.isViewMatrix = isView;
                                 cand.isProjectionMatrix = isProj;
+                                cand.isCompact3x4 = isCompact3x4;
 
                                 newDynamicCandidates.push_back(cand);
                                 newCandidatePointers.push_back(actualAddr);
@@ -366,10 +469,19 @@ void PageScanner::ScanDynamicHeaps() {
                             }
                             
                             // Check Double64 on 32-byte boundaries
-                            if (i % 32 == 0 && i + sizeof(double)*16 <= readSize && newDynamicCandidates.size() < MAX_CANDIDATES_PER_SWEEP) {
+                            if (i % 32 == 0 && i + sizeof(double)*16 <= readSize && movedViewCandidates < MAX_MOVED_VIEW_CANDIDATES) {
                                 double* dmat = reinterpret_cast<double*>(buffer + i);
                                 bool isViewD = IsValidViewMatrixDouble(dmat);
-                                bool isProjD = !isViewD && IsValidProjectionMatrixDouble(dmat, m_targetFov);
+                                if (isViewD) {
+                                    const bool movedD = hasWorldTranslationD(dmat);
+                                    if (!movedD && originViewCandidates >= MAX_ORIGIN_VIEW_CANDIDATES) {
+                                        isViewD = false;
+                                    } else {
+                                        if (movedD) ++movedViewCandidates; else ++originViewCandidates;
+                                    }
+                                }
+                                bool isProjD = !isViewD && (projCandidates < MAX_PROJ_CANDIDATES_PER_SWEEP) &&
+                                               IsValidProjectionMatrixDouble(dmat, m_targetFov);
 
                                 if (isViewD || isProjD) {
                                     MemoryMatrixCandidate cand;
@@ -382,6 +494,11 @@ void PageScanner::ScanDynamicHeaps() {
                                     newCandidatePointers.push_back(actualAddr);
                                     if (isViewD) viewCandidates++; else projCandidates++;
                                 }
+                            }
+
+                            // Advance past all 48 bytes of a matched 3x4 matrix so +16/+32 intra-matrix overlaps are never re-registered
+                            if (isCompact3x4) {
+                                i += 32;
                             }
                         }
                     }
@@ -417,7 +534,12 @@ void PageScanner::ScanDynamicHeaps() {
                         }
                     } else {
                         float mat[16];
-                        if (seh::SafeReadMemory(cached.address, mat, sizeof(mat)) && IsValidViewMatrixFloat(mat)) {
+                        if (cached.isCompact3x4) {
+                            if (seh::SafeReadMemory(cached.address, mat, sizeof(float) * 12) && IsValidCompact3x4ViewFloat(mat)) {
+                                newDynamicCandidates.insert(newDynamicCandidates.begin(), cached);
+                                newCandidatePointers.insert(newCandidatePointers.begin(), cached.address);
+                            }
+                        } else if (seh::SafeReadMemory(cached.address, mat, sizeof(mat)) && IsValidViewMatrixFloat(mat)) {
                             newDynamicCandidates.insert(newDynamicCandidates.begin(), cached);
                             newCandidatePointers.insert(newCandidatePointers.begin(), cached.address);
                         }
@@ -439,9 +561,10 @@ void PageScanner::ScanDynamicHeaps() {
             m_completedSweeps.fetch_add(1, std::memory_order_release);
         }
 
-        // Inter-sweep cooldown: 8 seconds between sweeps, but interruptible
-        // by camera lock (enters deep sleep above) or shutdown.
-        for (int i = 0; i < 80 && m_scanRunning && !IsCameraLocked(); ++i) {
+        // Inter-sweep cooldown: 15 seconds between sweeps, interruptible by camera lock,
+        // shutdown, or explicit [F5] RequestRescan().
+        for (int i = 0; i < 150 && m_scanRunning && !IsCameraLocked(); ++i) {
+            if (m_explicitRescanRequested.load(std::memory_order_acquire)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }

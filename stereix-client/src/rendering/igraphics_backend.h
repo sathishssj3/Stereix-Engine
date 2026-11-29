@@ -20,6 +20,19 @@ namespace openxr {
     class OpenXRFrameSubmitter;
 }
 
+struct BackendTelemetry {
+    float gpuStereoPassMs = 0.0f;
+    uint64_t dedicatedVramUsageBytes = 0;
+    uint64_t dedicatedVramBudgetBytes = 0;
+    uint64_t sharedVramUsageBytes = 0;
+    bool osrReady = false;
+    bool osrExecuted = false;
+    bool depthVerifiedForStereo = true;
+    bool dlssFrameGenDetected = false;
+    uint32_t frameDrawIndexedCount = 0;
+    uint32_t frameDepthClearCount = 0;
+};
+
 // Unified abstract interface for any graphics backend (DX11, DX12, Vulkan)
 class IGraphicsBackend {
 public:
@@ -75,6 +88,8 @@ public:
         bool shouldAttemptStereo,
         void* uiMaskHandle = nullptr
     ) = 0;
+
+    virtual BackendTelemetry GetBackendTelemetry() const { return BackendTelemetry{}; }
 };
 
 } // namespace vrinject

@@ -543,6 +543,110 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
     expect(telemetryMgr).toContain('sanitizeTelemetry(payload.message');
     expect(appTsx).toContain("injectState === 'ready' || injectState === 'injecting' || injectState === 'running'");
   });
+
+  test('v0.1.123 M1: Universal VR Foundation (Layer 1 ABI, DX12 barrier/UAV safety, Quest 3/VDXR, HUD & config sync)', () => {
+    const adapterAbi = readRepoFile('include', 'stereix', 'engine_adapter_abi.h');
+    const dx12ResMgr = readRepoFile('src', 'rendering', 'dx12', 'dx12_stereo_resource_manager.cpp');
+    const dx12Renderer = readRepoFile('src', 'rendering', 'dx12', 'dx12_stereo_renderer.cpp');
+    const dx12Hook = readRepoFile('src', 'hooks', 'dx12_hook.cpp');
+    const sceneClf = readRepoFile('src', 'vr', 'scene_mode_classifier.cpp');
+    const hudCtrl = readRepoFile('src', 'vr', 'hud_layer_controller.cpp');
+    const oxrMgr = readRepoFile('src', 'openxr', 'openxr_runtime_manager.cpp');
+    const inputMgr = readRepoFile('src', 'hooks', 'input_manager.cpp');
+    const shadersCmake = readRepoFile('cmake', 'Shaders.cmake');
+    const cfgCpp = readRepoFile('src', 'core', 'config_manager.cpp');
+    const typesTs = readRepoFile('launcher', 'src', 'types', 'index.ts');
+    const utilsTs = readRepoFile('launcher', 'electron', 'utils.ts');
+    const configMgrTs = readRepoFile('launcher', 'electron', 'configManager.ts');
+    const repoRoot = path.resolve(__dirname, '..', '..', '..');
+    const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'updates', 'manifest.json'), 'utf-8'));
+
+    // Layer 1 Universal ABI exists and never references third-party REFramework
+    expect(adapterAbi).toContain('STEREIX_ADAPTER_ABI_VERSION');
+    expect(adapterAbi).toContain('STEREIX_STEREO_TIER_1_NATIVE_DUAL');
+    expect(adapterAbi).toContain('RestoreOriginalState');
+    expect(adapterAbi.toLowerCase()).not.toContain('reframework');
+
+    // DX12 UAV resize race fix & command-list-deferred barrier safety (no blind DEPTH_WRITE force)
+    expect(dx12ResMgr).toContain('m_fenceManager->WaitForFenceValue(fenceValue)');
+    expect(dx12Renderer).not.toContain('ForceResourceState(depthTex, D3D12_RESOURCE_STATE_DEPTH_WRITE)');
+    expect(dx12Renderer).toContain('DX12BarrierBridge::TryGetTrackedResourceState');
+    expect(dx12Renderer).toContain('GetDeviceRemovedReason()');
+    expect(dx12Hook).toContain('hkResourceBarrier');
+
+    // Multi-signal Theater classifier & safe Original PC HUD separation gating
+    expect(sceneClf).toContain('nonGameplayScore >= 0.65f');
+    expect(hudCtrl).toContain('settings.hideOriginalHud && selectiveSeparationVerified');
+
+    // Quest 3 / VDXR OpenXR capabilities & 6DOF controller pose spaces
+    expect(oxrMgr).toContain('xrGetInstanceProperties');
+    expect(oxrMgr).toContain('xrEnumerateViewConfigurationViews');
+    expect(oxrMgr).toContain('XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME');
+    expect(inputMgr).toContain('/user/hand/left/input/grip/pose');
+    expect(inputMgr).toContain('xrGetCurrentInteractionProfile');
+
+    // Tier 3 OSR shader wired in CMake & OTA manifest
+    expect(shadersCmake).toContain('osr_stereo.hlsl');
+    expect(manifest.files).toContain('shaders/osr_stereo.hlsl');
+
+    // BUG-06 config sync across C++ and Launcher TS for Milestone 1 fields
+    for (const field of ['stereoModePreference', 'targetRefreshHz', 'showVrHud', 'hideOriginalHud', 'autoTheaterMode', 'seatedMode', 'enableDredDiagnostics']) {
+      expect(cfgCpp).toContain(field);
+      expect(typesTs).toContain(field);
+      expect(utilsTs).toContain(field);
+      expect(configMgrTs).toContain(field);
+    }
+  });
+
+  test('v0.1.124 BUG-34: In-headset ImGui menu sets DisplaySize & polls mouse/VR-View input BEFORE NewFrame()', () => {
+    const overlayCpp = readRepoFile('src', 'core', 'overlay_manager.cpp');
+    const imguiDx12 = readRepoFile('src', 'rendering', 'dx12', 'imgui_dx12_integration.cpp');
+    const inputHook = readRepoFile('src', 'hooks', 'input_hook.cpp');
+
+    // DisplaySize and hardware-polled mouse/click events MUST precede ImGui::NewFrame()
+    expect(overlayCpp.indexOf('io.DisplaySize = ImVec2(m_overrideWidth')).toBeLessThan(
+      overlayCpp.indexOf('ImGui::NewFrame();')
+    );
+    expect(overlayCpp.indexOf('io.AddMouseButtonEvent(b, down)')).toBeLessThan(
+      overlayCpp.indexOf('ImGui::NewFrame();')
+    );
+    expect(overlayCpp).toContain('foldSideBySide');
+    expect(overlayCpp).toContain('StereixTabBody');
+
+    // DX12 ImGui sets exact eye render target dimensions (no 16:9->eye stretch or click offset)
+    expect(imguiDx12).toContain('SetRenderTargetSize');
+    expect(imguiDx12).toContain('ClearRenderTargetSize');
+
+    // WndProc fallback subclassing + raw input mouse suppression while dashboard is open
+    expect(inputHook).toContain('SetWindowLongPtrW(hwnd, GWLP_WNDPROC');
+    expect(inputHook).toContain('CallWindowProcW(g_OriginalWndProc');
+  });
+
+  test('v0.1.150 RE Engine Layer 2 adapter gating and Onimusha REFramework cleanup', () => {
+    const injectionMgr = readRepoFile('launcher', 'electron', 'injectionManager.ts');
+    const cfgH = readRepoFile('src', 'core', 'config_manager.h');
+    const cfgCpp = readRepoFile('src', 'core', 'config_manager.cpp');
+    const cfgTs = readRepoFile('launcher', 'electron', 'configManager.ts');
+    const typesTs = readRepoFile('launcher', 'src', 'types', 'index.ts');
+    const utilsTs = readRepoFile('launcher', 'electron', 'utils.ts');
+    const reBridge = readRepoFile('adapters', 'reengine', 'stereix_re_bridge.cpp');
+    const onimushaProfile = JSON.parse(readRepoFile('profiles', 'custom_1794136173946_onimushawots.json'));
+
+    // enableLayer2Adapter defaults OFF everywhere and syncs across C++/TS (BUG-06)
+    expect(cfgH).toContain('bool enableLayer2Adapter = false;');
+    expect(cfgCpp).toContain('enableLayer2Adapter');
+    expect(cfgTs).toContain('enableLayer2Adapter: false');
+    expect(typesTs).toContain('enableLayer2Adapter');
+    expect(utilsTs).toContain('enableLayer2Adapter');
+    expect(onimushaProfile.enableLayer2Adapter).toBe(false);
+
+    // Layer 2 REFramework deployment is opt-in only and actively cleans stale artifacts when OFF
+    expect(injectionMgr).toContain('const allowReEngineLayer2 = activeConfig.enableLayer2Adapter === true;');
+    expect(injectionMgr).toContain('cleanReEngineLayer2Artifacts');
+
+    // Bridge never advertises active Layer 2 capabilities until TDB SDK + collision hook resolve cleanly
+    expect(reBridge).toContain('g_state.sdk.resolved && g_state.sdk.collisionHooked');
+  });
 });
 
 

@@ -205,8 +205,33 @@ bool OpenXRFrameSubmitter::LocateViews(XrSession session, XrSpace referenceSpace
         lastLeftFov_ = outLeftFov;
         lastRightPose_ = outRightPose;
         lastRightFov_ = outRightFov;
+
+        static uint64_t s_locateDiagCount = 0;
+        if ((s_locateDiagCount++ % 360ULL) == 0ULL) {
+            const float dx = outRightPose.position.x - outLeftPose.position.x;
+            const float dy = outRightPose.position.y - outLeftPose.position.y;
+            const float dz = outRightPose.position.z - outLeftPose.position.z;
+            const float ipd = std::sqrt(dx * dx + dy * dy + dz * dz);
+            LOG_INFO("[OXR-DIAG] LocateViews #%llu | IPD=%.4fm | L_pos=(%.4f,%.4f,%.4f) L_q=(%.3f,%.3f,%.3f,%.3f) | R_pos=(%.4f,%.4f,%.4f) R_q=(%.3f,%.3f,%.3f,%.3f)",
+                     s_locateDiagCount, ipd,
+                     outLeftPose.position.x, outLeftPose.position.y, outLeftPose.position.z,
+                     outLeftPose.orientation.x, outLeftPose.orientation.y, outLeftPose.orientation.z, outLeftPose.orientation.w,
+                     outRightPose.position.x, outRightPose.position.y, outRightPose.position.z,
+                     outRightPose.orientation.x, outRightPose.orientation.y, outRightPose.orientation.z, outRightPose.orientation.w);
+            LOG_INFO("[OXR-DIAG] FOV rad/tan | L_rad=(%.4f,%.4f,%.4f,%.4f) L_tan=(%.4f,%.4f,%.4f,%.4f) | R_rad=(%.4f,%.4f,%.4f,%.4f) R_tan=(%.4f,%.4f,%.4f,%.4f)",
+                     outLeftFov.angleLeft, outLeftFov.angleRight, outLeftFov.angleDown, outLeftFov.angleUp,
+                     std::tan(outLeftFov.angleLeft), std::tan(outLeftFov.angleRight), std::tan(outLeftFov.angleDown), std::tan(outLeftFov.angleUp),
+                     outRightFov.angleLeft, outRightFov.angleRight, outRightFov.angleDown, outRightFov.angleUp,
+                     std::tan(outRightFov.angleLeft), std::tan(outRightFov.angleRight), std::tan(outRightFov.angleDown), std::tan(outRightFov.angleUp));
+        }
         return true;
     } else {
+        static uint64_t s_locateFailCount = 0;
+        if ((s_locateFailCount++ % 360ULL) == 0ULL) {
+            LOG_WARN("[OXR-DIAG] LocateViews fallback #%llu (res=%d, count=%u, flags=0x%llX)",
+                     s_locateFailCount, static_cast<int>(res), viewCountOutput,
+                     static_cast<unsigned long long>(viewState.viewStateFlags));
+        }
         // Fallback to last known good pose
         outLeftPose = lastLeftPose_;
         outLeftFov = lastLeftFov_;
@@ -424,32 +449,15 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX11(
     layer.views = projectionViews;
 
     XrCompositionLayerQuad quadLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerQuad cinemaLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     const XrCompositionLayerBaseHeader* layers[2];
+    layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
     uint32_t layerCount = 1;
 
-    if (cinemaQuadConfig_.enabled) {
-        if (cinemaQuadConfig_.needsRecenter) {
-            RecenterCinemaQuad(lastLeftPose_);
-            cinemaQuadConfig_.needsRecenter = false;
-        }
-
-        cinemaLayer.layerFlags = 0; // Opaque layer
-        cinemaLayer.space = referenceSpace;
-        cinemaLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        cinemaLayer.subImage.swapchain = swapchainManager->GetLeftSwapchain();
-        cinemaLayer.subImage.imageArrayIndex = 0;
-        cinemaLayer.subImage.imageRect.offset = {0, 0};
-        cinemaLayer.subImage.imageRect.extent = extentOf(leftDest);
-        cinemaLayer.pose = cinemaQuadConfig_.pose;
-        cinemaLayer.size = {cinemaQuadConfig_.sizeX, cinemaQuadConfig_.sizeY};
-
-        layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cinemaLayer);
-    } else {
-        layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
-    }
-
-    if (hudQuadConfig_.enabled && hudQuadConfig_.swapchain != XR_NULL_HANDLE) {
+    // Menu/Pause mode renders a world-anchored Stereo-3D 16:9 floating cinema screen directly into
+    // OutLeftEye and OutRightEye (Projection layerCount=1), eliminating black screens on runtimes
+    // where XrCompositionLayerQuad overlays fail. Gameplay HUD still uses native OpenXR Quad when healthy.
+    if (!cinemaQuadConfig_.enabled && !quadLayerFallbackActive_ &&
+        hudQuadConfig_.enabled && hudQuadConfig_.swapchain != XR_NULL_HANDLE) {
         quadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         quadLayer.space = referenceSpace;
         quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -473,6 +481,13 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX11(
 
     XrResult res = xrEndFrame(session, &endInfo);
     if (XR_FAILED(res)) {
+        // OpenXR forbids calling xrEndFrame twice for one xrBeginFrame; latch fallback immediately
+        // so the very next frame submits Projection-only (layers=1) with in-shader stereo 3D HUD.
+        if (layerCount > 1 && !quadLayerFallbackActive_) {
+            quadLayerFallbackActive_ = true;
+            LOG_WARN("OpenXRFrameSubmitter: DX11 runtime rejected multi-layer Quad (res=%d); switching to Projection-only layers=1 + in-shader stereo HUD on next frame.",
+                     static_cast<int>(res));
+        }
         if (healthMonitor_) healthMonitor_->RecordFrameDropped();
         return false;
     }
@@ -592,33 +607,15 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX12(
     projectionLayer.views = projectionViews;
 
     XrCompositionLayerQuad quadLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerQuad cinemaLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     const XrCompositionLayerBaseHeader* layers[2];
+    layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
     uint32_t layerCount = 1;
 
-    if (cinemaQuadConfig_.enabled) {
-        if (cinemaQuadConfig_.needsRecenter) {
-            RecenterCinemaQuad(lastLeftPose_);
-            cinemaQuadConfig_.needsRecenter = false;
-        }
-
-        cinemaLayer.layerFlags = 0; // Opaque layer
-        cinemaLayer.space = referenceSpace;
-        cinemaLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        cinemaLayer.subImage.swapchain = swapchainManager->GetLeftSwapchain();
-        cinemaLayer.subImage.imageArrayIndex = 0;
-        cinemaLayer.subImage.imageRect.offset = {0, 0};
-        cinemaLayer.subImage.imageRect.extent.width = leftWidth;
-        cinemaLayer.subImage.imageRect.extent.height = leftHeight;
-        cinemaLayer.pose = cinemaQuadConfig_.pose;
-        cinemaLayer.size = {cinemaQuadConfig_.sizeX, cinemaQuadConfig_.sizeY};
-
-        layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cinemaLayer);
-    } else {
-        layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
-    }
-
-    if (hudQuadConfig_.enabled && hudQuadConfig_.swapchain != XR_NULL_HANDLE) {
+    // Menu/Pause mode renders a world-anchored Stereo-3D 16:9 floating cinema screen directly into
+    // OutLeftEye and OutRightEye (Projection layerCount=1), eliminating black screens on runtimes
+    // where XrCompositionLayerQuad overlays fail. Gameplay HUD still uses native OpenXR Quad when healthy.
+    if (!cinemaQuadConfig_.enabled && !quadLayerFallbackActive_ &&
+        hudQuadConfig_.enabled && hudQuadConfig_.swapchain != XR_NULL_HANDLE) {
         quadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         quadLayer.space = referenceSpace;
         quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -642,6 +639,19 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX12(
 
     XrResult res = xrEndFrame(session, &endInfo);
     if (XR_FAILED(res)) {
+        // OpenXR forbids calling xrEndFrame twice per xrBeginFrame; latch fallback immediately
+        // so the very next frame submits Projection-only (layers=1) + in-shader stereo 3D transparent HUD.
+        if (layerCount > 1 && !quadLayerFallbackActive_) {
+            quadLayerFallbackActive_ = true;
+            LOG_WARN("OpenXRFrameSubmitter: DX12 runtime rejected multi-layer Quad (res=%d); switching to Projection-only layers=1 + in-shader stereo 3D transparent HUD on next frame!",
+                     static_cast<int>(res));
+        } else {
+            static uint64_t s_endErrCount = 0;
+            if ((s_endErrCount++ % 90ULL) == 0ULL) {
+                LOG_WARN("OpenXRFrameSubmitter: xrEndFrame DX12 failed (res=%d, layers=%u, cinema=%d, hud=%d)",
+                         static_cast<int>(res), endInfo.layerCount, cinemaQuadConfig_.enabled ? 1 : 0, hudQuadConfig_.enabled ? 1 : 0);
+            }
+        }
         if (healthMonitor_) healthMonitor_->RecordFrameDropped();
         return false;
     }
@@ -764,33 +774,15 @@ bool OpenXRFrameSubmitter::ReleaseAndEndVulkan(
     projectionLayer.views = projectionViews;
 
     XrCompositionLayerQuad quadLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerQuad cinemaLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     const XrCompositionLayerBaseHeader* layers[2];
+    layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
     uint32_t layerCount = 1;
 
-    if (cinemaQuadConfig_.enabled) {
-        if (cinemaQuadConfig_.needsRecenter) {
-            RecenterCinemaQuad(lastLeftPose_);
-            cinemaQuadConfig_.needsRecenter = false;
-        }
-
-        cinemaLayer.layerFlags = 0; // Opaque layer
-        cinemaLayer.space = referenceSpace;
-        cinemaLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        cinemaLayer.subImage.swapchain = swapchainManager->GetLeftSwapchain();
-        cinemaLayer.subImage.imageArrayIndex = 0;
-        cinemaLayer.subImage.imageRect.offset = {0, 0};
-        cinemaLayer.subImage.imageRect.extent.width = leftWidth;
-        cinemaLayer.subImage.imageRect.extent.height = leftHeight;
-        cinemaLayer.pose = cinemaQuadConfig_.pose;
-        cinemaLayer.size = {cinemaQuadConfig_.sizeX, cinemaQuadConfig_.sizeY};
-
-        layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cinemaLayer);
-    } else {
-        layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
-    }
-
-    if (hudQuadConfig_.enabled && hudQuadConfig_.swapchain != XR_NULL_HANDLE) {
+    // Menu/Pause mode renders a world-anchored Stereo-3D 16:9 floating cinema screen directly into
+    // OutLeftEye and OutRightEye (Projection layerCount=1), eliminating black screens on runtimes
+    // where XrCompositionLayerQuad overlays fail. Gameplay HUD still uses native OpenXR Quad when healthy.
+    if (!cinemaQuadConfig_.enabled && !quadLayerFallbackActive_ &&
+        hudQuadConfig_.enabled && hudQuadConfig_.swapchain != XR_NULL_HANDLE) {
         quadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         quadLayer.space = referenceSpace;
         quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -814,6 +806,17 @@ bool OpenXRFrameSubmitter::ReleaseAndEndVulkan(
 
     XrResult res = xrEndFrame(session, &endInfo);
     if (XR_FAILED(res)) {
+        if (layerCount > 1 && !quadLayerFallbackActive_) {
+            quadLayerFallbackActive_ = true;
+            LOG_WARN("OpenXRFrameSubmitter: Vulkan runtime rejected multi-layer Quad (res=%d); switching to Projection-only layers=1 on next frame.",
+                     static_cast<int>(res));
+        } else {
+            static uint64_t s_endErrCount = 0;
+            if ((s_endErrCount++ % 90ULL) == 0ULL) {
+                LOG_WARN("OpenXRFrameSubmitter: xrEndFrame Vulkan failed (res=%d, layers=%u, cinema=%d, hud=%d)",
+                         static_cast<int>(res), endInfo.layerCount, cinemaQuadConfig_.enabled ? 1 : 0, hudQuadConfig_.enabled ? 1 : 0);
+            }
+        }
         if (healthMonitor_) healthMonitor_->RecordFrameDropped();
         return false;
     }
@@ -877,6 +880,15 @@ void OpenXRFrameSubmitter::SetHudQuadAnchored(XrSwapchain swapchain, uint32_t wi
     }
 }
 
+void OpenXRFrameSubmitter::SetHudQuadPose(XrSwapchain swapchain, uint32_t width, uint32_t height, const XrPosef& pose, float sizeX, float sizeY) {
+    hudQuadConfig_.enabled = (swapchain != XR_NULL_HANDLE && width > 0 && height > 0);
+    hudQuadConfig_.swapchain = swapchain;
+    hudQuadConfig_.width = width;
+    hudQuadConfig_.height = height;
+    hudQuadConfig_.pose = pose;
+    hudQuadConfig_.size = {sizeX, sizeY};
+}
+
 void OpenXRFrameSubmitter::ClearHudQuad() {
     hudQuadConfig_.enabled = false;
     hudQuadConfig_.swapchain = XR_NULL_HANDLE;
@@ -885,15 +897,32 @@ void OpenXRFrameSubmitter::ClearHudQuad() {
 }
 
 void OpenXRFrameSubmitter::SetCinemaQuad(bool enabled, float distance, float width, float height) {
-    cinemaQuadConfig_.enabled = enabled;
+    if (!enabled) {
+        cinemaQuadConfig_.enabled = false;
+        // GTAVXR pause_anchor reset: next time menu/pause opens, anchor fresh straight ahead of head
+        cinemaQuadConfig_.needsRecenter = true;
+        return;
+    }
+    cinemaQuadConfig_.enabled = true;
     if (distance >= 0.5f) {
         cinemaQuadConfig_.distance = distance;
     }
     float aspect = (height > 0.0f) ? (width / height) : (16.0f / 9.0f);
     if (aspect < 0.5f || aspect > 4.0f) aspect = 16.0f / 9.0f;
 
-    cinemaQuadConfig_.sizeX = 3.2f;
+    // GTAVXR frame_finish.inl sizing: 2.8m wide @ 2.0m distance (~70 deg H-FOV -> 100% of 16:9 menu crisp & visible)
+    cinemaQuadConfig_.sizeX = 2.8f * (cinemaQuadConfig_.distance / 2.0f);
     cinemaQuadConfig_.sizeY = cinemaQuadConfig_.sizeX / aspect;
+}
+
+void OpenXRFrameSubmitter::SetCinemaQuadPose(bool enabled, const XrPosef& pose, float sizeX, float sizeY) {
+    cinemaQuadConfig_.enabled = enabled;
+    cinemaQuadConfig_.pose = pose;
+    if (sizeX > 0.2f && sizeY > 0.2f) {
+        cinemaQuadConfig_.sizeX = sizeX;
+        cinemaQuadConfig_.sizeY = sizeY;
+    }
+    cinemaQuadConfig_.needsRecenter = false;
 }
 
 void OpenXRFrameSubmitter::RequestCinemaRecenter() {

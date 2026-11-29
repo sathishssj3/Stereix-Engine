@@ -17,6 +17,17 @@ const defaultVRConfig: VRConfig = {
   saturation: 1.0,
   brightness: 1.0,
   telemetryOptIn: false,
+  stereoModePreference: 'Auto',
+  targetRefreshHz: 72,
+  showVrHud: true,
+  hideOriginalHud: true,
+  hudScale: 1.0,
+  hudOpacity: 0.92,
+  hudYawDeadzoneDeg: 60.0,
+  autoTheaterMode: true,
+  seatedMode: true,
+  enableDredDiagnostics: false,
+  enableLayer2Adapter: false,
 };
 
 const curatedProfiles: Record<string, Partial<VRConfig>> = {
@@ -295,6 +306,17 @@ function loadProfilesFromDisk(): Record<string, Partial<VRConfig>> {
                   ipd: typeof data.ipd === 'number' ? data.ipd : undefined,
                   forceCinemaMode: typeof data.forceCinemaMode === 'boolean' ? data.forceCinemaMode : undefined,
                   theaterDistance: typeof data.theaterDistance === 'number' ? data.theaterDistance : undefined,
+                  stereoModePreference: typeof data.stereoModePreference === 'string' ? data.stereoModePreference : undefined,
+                  targetRefreshHz: typeof data.targetRefreshHz === 'number' ? data.targetRefreshHz : undefined,
+                  showVrHud: typeof data.showVrHud === 'boolean' ? data.showVrHud : undefined,
+                  hideOriginalHud: typeof data.hideOriginalHud === 'boolean' ? data.hideOriginalHud : undefined,
+                  hudScale: typeof data.hudScale === 'number' ? data.hudScale : undefined,
+                  hudOpacity: typeof data.hudOpacity === 'number' ? data.hudOpacity : undefined,
+                  hudYawDeadzoneDeg: typeof data.hudYawDeadzoneDeg === 'number' ? data.hudYawDeadzoneDeg : undefined,
+                  autoTheaterMode: typeof data.autoTheaterMode === 'boolean' ? data.autoTheaterMode : undefined,
+                  seatedMode: typeof data.seatedMode === 'boolean' ? data.seatedMode : undefined,
+                  enableDredDiagnostics: typeof data.enableDredDiagnostics === 'boolean' ? data.enableDredDiagnostics : undefined,
+                  enableLayer2Adapter: typeof data.enableLayer2Adapter === 'boolean' ? data.enableLayer2Adapter : undefined,
                   aiNotes: typeof data.aiNotes === 'string' ? data.aiNotes : undefined,
                 };
               }
@@ -433,6 +455,17 @@ ipcMain.handle('config:write', async (event, id: string, cfg: unknown) => {
       ipd: validCfg.ipd ?? baseProfile.ipd,
       forceCinemaMode: validCfg.forceCinemaMode ?? baseProfile.forceCinemaMode,
       theaterDistance: validCfg.theaterDistance ?? baseProfile.theaterDistance,
+      stereoModePreference: validCfg.stereoModePreference ?? baseProfile.stereoModePreference,
+      targetRefreshHz: validCfg.targetRefreshHz ?? baseProfile.targetRefreshHz,
+      showVrHud: validCfg.showVrHud ?? baseProfile.showVrHud,
+      hideOriginalHud: validCfg.hideOriginalHud ?? baseProfile.hideOriginalHud,
+      hudScale: validCfg.hudScale ?? baseProfile.hudScale,
+      hudOpacity: validCfg.hudOpacity ?? baseProfile.hudOpacity,
+      hudYawDeadzoneDeg: validCfg.hudYawDeadzoneDeg ?? baseProfile.hudYawDeadzoneDeg,
+      autoTheaterMode: validCfg.autoTheaterMode ?? baseProfile.autoTheaterMode,
+      seatedMode: validCfg.seatedMode ?? baseProfile.seatedMode,
+      enableDredDiagnostics: validCfg.enableDredDiagnostics ?? baseProfile.enableDredDiagnostics,
+      enableLayer2Adapter: validCfg.enableLayer2Adapter ?? baseProfile.enableLayer2Adapter,
       aiNotes: validCfg.aiNotes ?? baseProfile.aiNotes,
     };
 

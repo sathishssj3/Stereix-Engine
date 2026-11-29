@@ -49,6 +49,17 @@ export interface VRConfig {
   ipd?:                    number;
   forceCinemaMode?:        boolean;
   theaterDistance?:        number;
+  stereoModePreference?:   string;
+  targetRefreshHz?:        number;
+  showVrHud?:              boolean;
+  hideOriginalHud?:        boolean;
+  hudScale?:               number;
+  hudOpacity?:             number;
+  hudYawDeadzoneDeg?:      number;
+  autoTheaterMode?:        boolean;
+  seatedMode?:             boolean;
+  enableDredDiagnostics?:  boolean;
+  enableLayer2Adapter?:    boolean;
   aiNotes?:                string;
 }
 

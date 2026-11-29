@@ -83,6 +83,28 @@ export function validateConfig(cfg: unknown): VRConfig {
   if (c.theaterDistance !== undefined && Number.isFinite(Number(c.theaterDistance))) {
     res.theaterDistance = Math.max(1.0, Math.min(20.0, Number(c.theaterDistance)));
   }
+  if (typeof c.stereoModePreference === 'string') {
+    const allowedModes = new Set(['Auto', 'NativeDualEye', 'AER', 'OSR', 'DepthReproj', 'MonoTheater']);
+    res.stereoModePreference = allowedModes.has(c.stereoModePreference) ? c.stereoModePreference : 'Auto';
+  }
+  if (c.targetRefreshHz !== undefined && Number.isFinite(Number(c.targetRefreshHz))) {
+    res.targetRefreshHz = Math.max(60, Math.min(144, Math.round(Number(c.targetRefreshHz))));
+  }
+  if (typeof c.showVrHud === 'boolean') res.showVrHud = c.showVrHud;
+  if (typeof c.hideOriginalHud === 'boolean') res.hideOriginalHud = c.hideOriginalHud;
+  if (c.hudScale !== undefined && Number.isFinite(Number(c.hudScale))) {
+    res.hudScale = Math.max(0.5, Math.min(2.0, Number(c.hudScale)));
+  }
+  if (c.hudOpacity !== undefined && Number.isFinite(Number(c.hudOpacity))) {
+    res.hudOpacity = Math.max(0.1, Math.min(1.0, Number(c.hudOpacity)));
+  }
+  if (c.hudYawDeadzoneDeg !== undefined && Number.isFinite(Number(c.hudYawDeadzoneDeg))) {
+    res.hudYawDeadzoneDeg = Math.max(15.0, Math.min(90.0, Number(c.hudYawDeadzoneDeg)));
+  }
+  if (typeof c.autoTheaterMode === 'boolean') res.autoTheaterMode = c.autoTheaterMode;
+  if (typeof c.seatedMode === 'boolean') res.seatedMode = c.seatedMode;
+  if (typeof c.enableDredDiagnostics === 'boolean') res.enableDredDiagnostics = c.enableDredDiagnostics;
+  if (typeof c.enableLayer2Adapter === 'boolean') res.enableLayer2Adapter = c.enableLayer2Adapter;
   if (typeof c.aiNotes === 'string') res.aiNotes = c.aiNotes.slice(0, 2000);
   return res;
 }

@@ -43,6 +43,13 @@
       "skillPath": "skills/animate-expo/SKILL.md",
       "computedHash": "3cbc0a9466a1404de98bec73eb6789257556e632f82c58319308a64ff42a5771"
     },
+    "animated-chart": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/animated-chart/SKILL.md",
+      "computedHash": "bf7f8644e66c3f9101d582642fb21b4c409011144741784323e7fb946c25a077"
+    },
     "animation-micro-interaction-pack": {
       "source": "patricio0312rev/skills",
       "sourceType": "github",
@@ -103,6 +110,13 @@
       "skillPath": "skills/apple-design/SKILL.md",
       "computedHash": "118d450c2d6ca54fee5f56cf8883fa3231bc2d917bb8f5a3f87488162c55fac9"
     },
+    "apple-launch-film": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/apple-launch-film/SKILL.md",
+      "computedHash": "9d6c49377921c1607fadf188a28d7e863f64ad83ac06962b058b076795f5f90b"
+    },
     "artifact-sbom-publisher": {
       "source": "patricio0312rev/skills",
       "sourceType": "github",
@@ -162,6 +176,13 @@
       "sourceType": "github",
       "skillPath": ".claude/skills/brand/SKILL.md",
       "computedHash": "09bbdcf0bda27504561dae922ab0b17e614cfe14ea222b5aa4e90c1ef2b69652"
+    },
+    "brand-intake": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/brand-intake/SKILL.md",
+      "computedHash": "a4ab9773c4e82b9c7453aed3ca68442bdc705944f1a4e7c2ff89c9a0d394a848"
     },
     "brandkit": {
       "source": "Leonxlnx/taste-skill",
@@ -607,6 +628,13 @@
       "skillPath": "ai-engineering/langchain-workflow-builder/SKILL.md",
       "computedHash": "dfa4e98100b153020c06a62114ad54b264bb76ba0294d473c4c50764839f0bef"
     },
+    "launch-video": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/launch-video/SKILL.md",
+      "computedHash": "0122a7e03c22a51693ac2c59269d3a4337dbb4ee2f6bdc9625cb6b1087c2a12e"
+    },
     "llm-debugger": {
       "source": "patricio0312rev/skills",
       "sourceType": "github",
@@ -625,6 +653,13 @@
       "skillPath": "performance/load-test-scenario-builder/SKILL.md",
       "computedHash": "791fdd97f3d7d70100a32c7ae51bf6ab74050719f6e5700794a03c2d73ccc37e"
     },
+    "loop-cover": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/loop-cover/SKILL.md",
+      "computedHash": "2fcd6dc8dd4f8efa63bd2b068ba0d31b311c30ef2fa8b4caa09ca95d6b5ef384"
+    },
     "mcp-server-builder": {
       "source": "patricio0312rev/skills",
       "sourceType": "github",
@@ -642,6 +677,13 @@
       "sourceType": "github",
       "skillPath": "architecture/migration-planner/SKILL.md",
       "computedHash": "68e1e46ea28002d15e78d09d11348de94c94a5e6e33baef32f318c0d32ec5cf7"
+    },
+    "milestone-reveal": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/milestone-reveal/SKILL.md",
+      "computedHash": "99f107102ac218f40c294015c437ac68524416c8b6d962c9dba9dda4d9bf98a9"
     },
     "minimalist-ui": {
       "source": "Leonxlnx/taste-skill",
@@ -667,6 +709,13 @@
       "skillPath": "frontend/modal-drawer-system/SKILL.md",
       "computedHash": "e9447f4fd81343b63a5726e75769035785a3124d53189ae5d53ae0659f5e6a8a"
     },
+    "model-showdown": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/model-showdown/SKILL.md",
+      "computedHash": "c4c32be9c9816dff005c203dfa95c423df2aae70188800b4e6cfa1ee8dd6add4"
+    },
     "monorepo-ci-optimizer": {
       "source": "patricio0312rev/skills",
       "sourceType": "github",
@@ -679,11 +728,46 @@
       "skillPath": "foundation/monorepo-setup/SKILL.md",
       "computedHash": "59ac8245991daa31b9ac1586545b7e452535adfc5b98e5b74260cdc9abf8fe07"
     },
+    "motion-brief-writer": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/motion-brief-writer/SKILL.md",
+      "computedHash": "b2e846aaa2624bf95202ee290ba8a07eafadc4438911f382ce0f48d018236c13"
+    },
+    "motion-design": {
+      "source": "LottieFiles/motion-design-skill",
+      "commit": "d77a9fc8cb371cab1ba5420df5bfd232cd14c9bb",
+      "sourceType": "github",
+      "skillPath": "skills/motion-design/SKILL.md",
+      "computedHash": "be5bc38a720ec04b0c78ebf33b30e2bc8fde2d0cb3c5d4f37d383059d341802f"
+    },
+    "motion-effects": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/motion-effects/SKILL.md",
+      "computedHash": "665f2911af78d794d32cd18c2c775b76ff12699fbbb05d7954eb21bb4f2b2b33"
+    },
+    "motion-prompt-writer": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/motion-prompt-writer/SKILL.md",
+      "computedHash": "a984c4625eea48c3b3ec779b8418f3b1f72b60b912474c5e6b93948d6217b306"
+    },
     "multi-tenant-safety-checker": {
       "source": "patricio0312rev/skills",
       "sourceType": "github",
       "skillPath": "db-management/multi-tenant-safety-checker/SKILL.md",
       "computedHash": "4340754f2fb01f86b41e79f91924bc0b57776c4daf4e6d1905351ecbb4836947"
+    },
+    "newsletter-promo": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/newsletter-promo/SKILL.md",
+      "computedHash": "ab4f48303759b75528b0fbd09ba021bc01843b00561b1d5a75d2d69f6a0e0e19"
     },
     "nginx-config-optimizer": {
       "source": "patricio0312rev/skills",
@@ -852,6 +936,20 @@
       "sourceType": "github",
       "skillPath": "performance/redis-patterns/SKILL.md",
       "computedHash": "196edd7b160bcfee5f6bcd5f87e2ee7ece0eb355bff73d14e25d13c63d6fed87"
+    },
+    "reel-export": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/reel-export/SKILL.md",
+      "computedHash": "b1dc112e84eefb44000a2661ddb9d63b96ef0b6d26d0f3d6cc8e4c83de2d425d"
+    },
+    "reference-to-motion": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/reference-to-motion/SKILL.md",
+      "computedHash": "e090335adae1b0233d00fe2e341c19b0a02a18579af7b61765164655de45934f"
     },
     "release-automation-builder": {
       "source": "patricio0312rev/skills",
@@ -1051,6 +1149,13 @@
       "skillPath": "security/threat-model-generator/SKILL.md",
       "computedHash": "e5045dbaf962f705766b87df33bead2deb25927716b3559c65d56e3f177ea230"
     },
+    "title-sequence-3d": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/title-sequence-3d/SKILL.md",
+      "computedHash": "c22dae16fed38d03886e1e060f26fa5e70b0b33d318477a9394f9a63d090ec2a"
+    },
     "tool-function-schema-designer": {
       "source": "patricio0312rev/skills",
       "sourceType": "github",
@@ -1098,6 +1203,13 @@
       "sourceType": "github",
       "skillPath": "testing/visual-regression-tester/SKILL.md",
       "computedHash": "dad990e9ebc77ec20d1a04b97474fa16aadc16278ae3ce41b7e4e565ff420a6c"
+    },
+    "vox-explainer": {
+      "source": "charlie947/motion-graphics-skills",
+      "commit": "229022ebca76972e119e36ada23a1648d51665ab",
+      "sourceType": "github",
+      "skillPath": "skills/vox-explainer/SKILL.md",
+      "computedHash": "9f7033b698ad90313818325583b9bdf6db824fe1f385210d4a1b73db7c704676"
     },
     "vscode-rest-client-generator": {
       "source": "patricio0312rev/skills",

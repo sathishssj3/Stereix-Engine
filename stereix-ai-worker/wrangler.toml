@@ -1,0 +1,12 @@
+name = "stereix-ai-worker"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+compatibility_flags = ["nodejs_compat"]
+account_id = "c45a688aac0785d8ab89bdb4066a499a"
+
+[ai]
+binding = "AI"
+
+[vars]
+ENVIRONMENT = "production"
+DEFAULT_MODEL = "@cf/meta/llama-3.2-3b-instruct"

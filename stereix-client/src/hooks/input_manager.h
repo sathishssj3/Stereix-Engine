@@ -14,7 +14,24 @@ public:
     ~InputManager();
 
     bool Initialize(XrInstance instance, XrSession session);
-    void Update(XrSession session);
+    void Update(XrSession session, bool menuPointerActive = false);
+
+    // Locates L/R controller grip & aim 6DOF poses at the coherent OpenXR predictedDisplayTime
+    void LocateHandPoses(
+        XrSession session,
+        XrSpace referenceSpace,
+        XrTime displayTime,
+        XrPosef& outLeftGrip, bool& outLeftGripValid,
+        XrPosef& outRightGrip, bool& outRightGripValid,
+        XrPosef& outLeftAim, bool& outLeftAimValid,
+        XrPosef& outRightAim, bool& outRightAimValid);
+
+    // Queries & caches live OpenXR interaction profile path (verifies Quest 3 Touch Plus live)
+    const std::string& RefreshActiveInteractionProfile(XrInstance instance, XrSession session);
+    const std::string& GetActiveInteractionProfile() const { return m_activeInteractionProfile; }
+
+    // Rising-edge controller chord (Left Grip + Left Stick Click) for instant VR HUD Show/Hide
+    bool ConsumeVrHudToggleRequest();
 
     // Drives 6DOF/3DOF game camera look from live OpenXR headset orientation deltas
     void UpdateHeadTracking(const XrPosef& headPose, bool active);
@@ -48,22 +65,39 @@ private:
     XrAction m_actionThumbstickLeft = XR_NULL_HANDLE;
     XrAction m_actionThumbstickRight = XR_NULL_HANDLE;
     
-    // Pose action for controller tracking
-    XrAction m_poseAction = XR_NULL_HANDLE;
+    // Pose actions for 6DOF hand controller grip & aim tracking
+    XrAction m_actionGripPoseLeft = XR_NULL_HANDLE;
+    XrAction m_actionGripPoseRight = XR_NULL_HANDLE;
+    XrAction m_actionAimPoseLeft = XR_NULL_HANDLE;
+    XrAction m_actionAimPoseRight = XR_NULL_HANDLE;
     
     // P0.1: Haptic output actions for two-way rumble
     XrAction m_actionHapticLeft = XR_NULL_HANDLE;
     XrAction m_actionHapticRight = XR_NULL_HANDLE;
     
-    // Controller spaces
-    XrSpace m_leftHandSpace = XR_NULL_HANDLE;
-    XrSpace m_rightHandSpace = XR_NULL_HANDLE;
+    // Controller action spaces
+    XrSpace m_leftGripSpace = XR_NULL_HANDLE;
+    XrSpace m_rightGripSpace = XR_NULL_HANDLE;
+    XrSpace m_leftAimSpace = XR_NULL_HANDLE;
+    XrSpace m_rightAimSpace = XR_NULL_HANDLE;
+
+    XrPath m_leftHandPath = XR_NULL_PATH;
+    XrPath m_rightHandPath = XR_NULL_PATH;
+    std::string m_activeInteractionProfile = "Unbound";
+    bool m_loggedInteractionProfile = false;
+    bool m_vrHudToggleRequested = false;
+    bool m_prevHudChordHeld = false;
 
     // P0.1: Haptic feedback helper
     void ApplyHaptics(XrSession session, float leftAmplitude, float rightAmplitude);
+    void ApplyRightHapticClick(XrSession session, float amplitude, int64_t durationNs);
 
     // P0.1: D-Pad emulation state
     bool m_leftStickClickHeld = false;
+    bool m_menuLeftMouseHeld = false;
+    int  m_snapTurnDeg = 0; // [F9] cycle: 0 (Smooth) -> 30 -> 45 deg
+    bool m_f9WasDown = false;
+    bool m_snapTurnLatched = false;
 
     // Head-tracking orientation delta state
     XrPosef m_prevHeadPose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};

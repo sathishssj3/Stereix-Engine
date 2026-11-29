@@ -57,3 +57,39 @@ TEST_F(DepthLockTest, StateMachineWorks) {
     EXPECT_EQ(manager.GetState(), DepthLockState::LOCKED);
     EXPECT_EQ(manager.GetSnapshot().convention, DepthConvention::Standard);
 }
+
+TEST_F(DepthLockTest, CollectorPrunesInactiveCandidatesWithoutDroppingActive) {
+    auto* collector = SubsystemContext::Get().GetDepthCandidateCollector();
+    collector->Clear();
+
+    GraphicsResourceIdentity activeId{};
+    activeId.backend = GraphicsBackend::DX12;
+    activeId.nativeHandle = reinterpret_cast<void*>(0xAAAA);
+    activeId.width = 640;
+    activeId.height = 360;
+    activeId.format = 20;
+    activeId.arraySize = 1;
+    activeId.epoch.resourceGeneration = 1;
+
+    GraphicsResourceIdentity staleId{};
+    staleId.backend = GraphicsBackend::DX12;
+    staleId.nativeHandle = reinterpret_cast<void*>(0xBBBB);
+    staleId.width = 768;
+    staleId.height = 768;
+    staleId.format = 40;
+    staleId.arraySize = 4;
+    staleId.epoch.resourceGeneration = 2;
+
+    collector->OnOMSetRenderTargets(staleId);
+    collector->OnOMSetRenderTargets(activeId);
+    collector->OnFrameEnd(1);
+
+    for (uint64_t f = 2; f <= 40; ++f) {
+        collector->OnOMSetRenderTargets(activeId);
+        collector->OnFrameEnd(f);
+    }
+
+    auto snap = collector->GetCandidatesSnapshot();
+    ASSERT_EQ(snap.size(), 1u);
+    EXPECT_EQ(snap[0].identity.nativeHandle, activeId.nativeHandle);
+}

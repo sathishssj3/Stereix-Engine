@@ -1,6 +1,8 @@
 #include "core/frame_coordinator.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -40,7 +42,10 @@ struct FrameCoordinatorOxrInitState {
   std::atomic<bool> initInProgress{false};
   std::atomic<bool> shuttingDown{false};
   std::chrono::steady_clock::time_point lastInitAttempt{};
+  std::chrono::steady_clock::time_point lastFrameTime{};
   bool overlayInitialized = false;
+  bool refreshRateRequested = false;
+  bool forceRecenterNextFrame = false;
 };
 
 FrameCoordinator::FrameCoordinator()
@@ -141,7 +146,7 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
   }
   s_lastKeyboardToggle = keyboardPressed;
 
-  // Keyboard shortcut for Virtual Cinema Screen Recentering (F12 or Ctrl+Alt+R)
+  // Keyboard shortcut for Virtual Cinema & Pose Rig Recentering (F12 or Ctrl+Alt+R)
   static bool s_lastRecenterToggle = false;
   bool recenterPressed = ((GetAsyncKeyState(VK_F12) & 0x8000) != 0) ||
                          (((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
@@ -149,9 +154,35 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
                           ((GetAsyncKeyState('R') & 0x8000) != 0));
   if (recenterPressed && !s_lastRecenterToggle) {
       RequestCinemaRecenter();
-      LOG_INFO("FrameCoordinator: Virtual Cinema Screen recentered in front of headset gaze.");
+      if (m_oxrInitState) m_oxrInitState->forceRecenterNextFrame = true;
+      if (auto* orch = SubsystemContext::Get().GetVrOrchestrator()) {
+          orch->GetPoseRig().RequestRecenter();
+      }
+      LOG_INFO("FrameCoordinator: VR Pose Rig, HUD, and Virtual Cinema recentered.");
   }
   s_lastRecenterToggle = recenterPressed;
+
+  // Keyboard shortcut for VR Custom HUD Show/Hide toggle (F9 or Ctrl+H)
+  static bool s_lastHudToggle = false;
+  bool hudTogglePressed = ((GetAsyncKeyState(VK_F9) & 0x8000) != 0) ||
+                          (((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                           ((GetAsyncKeyState('H') & 0x8000) != 0));
+  if (hudTogglePressed && !s_lastHudToggle) {
+      if (auto* orch = SubsystemContext::Get().GetVrOrchestrator()) {
+          orch->ToggleVrHud();
+      }
+  }
+  s_lastHudToggle = hudTogglePressed;
+
+  // Keyboard shortcut for Theater Mode Override cycle (F10: Auto -> Force Theater -> Force VR)
+  static bool s_lastTheaterToggle = false;
+  bool theaterTogglePressed = ((GetAsyncKeyState(VK_F10) & 0x8000) != 0);
+  if (theaterTogglePressed && !s_lastTheaterToggle) {
+      if (auto* orch = SubsystemContext::Get().GetVrOrchestrator()) {
+          orch->CycleTheaterOverride();
+      }
+  }
+  s_lastTheaterToggle = theaterTogglePressed;
 
   // Camera and depth discovery - wrapped in try-catch because these subsystems
   // may crash on DX12 backends (they were designed for DX11). A crash here must
@@ -207,6 +238,19 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
               dynamicProjMatrix.m[3][3] = 0.0f;
           }
 
+          // Normalize any column-major projection matrix into canonical internal row-major form
+          if (std::abs(std::abs(dynamicProjMatrix.m[3][2]) - 1.0f) <= 0.05f &&
+              std::abs(dynamicProjMatrix.m[2][3]) < 0.05f &&
+              std::abs(dynamicProjMatrix.m[3][3]) <= 0.01f) {
+              Matrix4x4 transposed{};
+              for (int r = 0; r < 4; ++r) {
+                  for (int c = 0; c < 4; ++c) {
+                      transposed.m[r][c] = dynamicProjMatrix.m[c][r];
+                  }
+              }
+              dynamicProjMatrix = transposed;
+          }
+
           bestCandidate.projection = dynamicProjMatrix;
           bestCandidate.valid = true;
           bestCandidate.temporalScore = 1.0f;
@@ -224,7 +268,7 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
               // Successfully classified from matrix
           }
 
-          bestCandidate.rowMajor = rowMajor;
+          bestCandidate.rowMajor = true; // Normalized to canonical internal row-major above
           bestCandidate.reversedZ = reverseZ;
           bestCandidate.isLeftHanded = (dynamicProjMatrix.m[2][3] > 0.0f);
 
@@ -262,17 +306,29 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
       camSnapshot = SubsystemContext::Get().GetCameraLockManager()->GetSnapshot();
       m_stateMonitor.UpdateCameraHealth(camSnapshot.IsValid());
 
-      // Notify PageScanner of camera lock state transitions to control adaptive sleep.
-      // This drives the scanner to 0 MB/s memory bandwidth when tracking is stable.
+      if (auto* orch = SubsystemContext::Get().GetVrOrchestrator()) {
+        const auto* cfgMgr = SubsystemContext::Get().GetConfig();
+        const bool rowMajorMem = cfgMgr ? cfgMgr->GetConfig().rowMajorMatrices : true;
+        orch->UpdateLockedCameraMemory(
+            m_deltaTracker.GetLockedViewAddress(),
+            m_deltaTracker.GetLockedProjAddress(),
+            m_deltaTracker.IsLockedDoublePrecision(),
+            camSnapshot.isLeftHanded,
+            rowMajorMem,
+            m_deltaTracker.GetSiblingViewAddresses(),
+            m_deltaTracker.IsLockedCompact3x4());
+      }
+
+      // Notify PageScanner ONLY when CameraDeltaTracker actually has a verified data-space camera lock
+      // (never put PageScanner to sleep solely on a fallback GPU-CBV heuristic lock while addr == nullptr!).
       {
-        auto lockState = SubsystemContext::Get().GetCameraLockManager()->GetState();
-        bool isLockedNow = (lockState == CameraLockState::LOCKED);
-        if (isLockedNow && !m_prevCameraLocked) {
+        bool isDataSpaceLockedNow = m_deltaTracker.IsLocked();
+        if (isDataSpaceLockedNow && !m_prevCameraLocked) {
           SubsystemContext::Get().GetPageScanner()->NotifyCameraLocked();
-        } else if (!isLockedNow && m_prevCameraLocked) {
+        } else if (!isDataSpaceLockedNow && m_prevCameraLocked) {
           SubsystemContext::Get().GetPageScanner()->NotifyCameraLost();
         }
-        m_prevCameraLocked = isLockedNow;
+        m_prevCameraLocked = isDataSpaceLockedNow;
       }
     }
 
@@ -406,6 +462,21 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
       } else {
           LOG_INFO("FrameCoordinator: OpenXR session created successfully. Initializing Input Manager...");
           m_inputManager.Initialize(m_oxrRuntime->GetInstance(), m_oxrRuntime->GetSession());
+          if (const auto* cfgMgr = SubsystemContext::Get().GetConfig()) {
+              const auto& c = cfgMgr->GetConfig();
+              if (c.targetRefreshHz > 0 && m_oxrInitState && !m_oxrInitState->refreshRateRequested) {
+                  m_oxrRuntime->RequestDisplayRefreshRate(static_cast<float>(c.targetRefreshHz));
+                  m_oxrInitState->refreshRateRequested = true;
+              }
+          }
+          if (auto* orch = SubsystemContext::Get().GetVrOrchestrator()) {
+              orch->UpdateRuntimeInfo(
+                  m_oxrRuntime->GetRuntimeName(),
+                  m_oxrRuntime->GetSystemName(),
+                  m_oxrRuntime->GetRecommendedEyeWidth(),
+                  m_oxrRuntime->GetRecommendedEyeHeight(),
+                  m_oxrRuntime->GetActiveRefreshRateHz());
+          }
       }
     }
   }
@@ -428,33 +499,84 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
   }
 
   if (xrReady) {
-    // Phase 9: Update virtual gamepad input from VR controllers
-    m_inputManager.Update(m_oxrRuntime->GetSession());
+    // Phase 9: Update virtual gamepad input + VR laser Trigger click / Snap Turn
+    auto* vrOrch = SubsystemContext::Get().GetVrOrchestrator();
+    const bool menuPtrActive = vrOrch &&
+                               vrOrch->GetPoseRig().IsMenuPointerActive() &&
+                               vrOrch->GetPoseRig().IsMenuPointerInBounds();
+    m_inputManager.Update(m_oxrRuntime->GetSession(), menuPtrActive);
+    if (vrOrch) {
+        if (m_inputManager.ConsumeVrHudToggleRequest()) {
+            vrOrch->ToggleVrHud();
+        }
+        const std::string& profile = m_inputManager.RefreshActiveInteractionProfile(
+            m_oxrRuntime->GetInstance(), m_oxrRuntime->GetSession());
+        vrOrch->UpdateInteractionProfile(profile);
+    }
 
     if (m_graphicsBackend && (m_graphicsBackend->Healthy() || m_graphicsBackend->GetState() == StereoRendererState::DEGRADED)) {
 
       // ==============================================
       // OPENXR FRAME SUBMISSION & RENDER
       // ==============================================
-      if (m_oxrSwapchain && m_currentSnapshot.width > 0 && m_currentSnapshot.height > 0 &&
-          (m_oxrSwapchain->GetWidth() != m_currentSnapshot.width || m_oxrSwapchain->GetHeight() != m_currentSnapshot.height)) {
-          LOG_INFO("FrameCoordinator: Viewport resized from %ux%u to %ux%u. Recreating OpenXR swapchain.",
-                   m_oxrSwapchain->GetWidth(), m_oxrSwapchain->GetHeight(), m_currentSnapshot.width, m_currentSnapshot.height);
+      const auto* cfgMgrPre = SubsystemContext::Get().GetConfig();
+      const VRConfig activeCfg = cfgMgrPre ? cfgMgrPre->GetConfig() : VRConfig{};
+
+      // Compute target OpenXR swapchain dimensions: honor recommended headset eye dims when enabled
+      uint32_t targetSwapW = m_currentSnapshot.width;
+      uint32_t targetSwapH = m_currentSnapshot.height;
+      if (activeCfg.useRecommendedResolution &&
+          m_oxrRuntime->GetRecommendedEyeWidth() >= 640u &&
+          m_oxrRuntime->GetRecommendedEyeHeight() >= 640u) {
+          float resScale = (std::max)(0.5f, (std::min)(1.5f, activeCfg.resolutionScale));
+          uint32_t rw = static_cast<uint32_t>(static_cast<float>(m_oxrRuntime->GetRecommendedEyeWidth()) * resScale);
+          uint32_t rh = static_cast<uint32_t>(static_cast<float>(m_oxrRuntime->GetRecommendedEyeHeight()) * resScale);
+          rw = (std::max)(640u, (std::min)(4096u, (rw + 7u) & ~7u));
+          rh = (std::max)(640u, (std::min)(4096u, (rh + 7u) & ~7u));
+          targetSwapW = rw;
+          targetSwapH = rh;
+      }
+
+      if (m_oxrSwapchain && targetSwapW > 0 && targetSwapH > 0 &&
+          (m_oxrSwapchain->GetWidth() != targetSwapW || m_oxrSwapchain->GetHeight() != targetSwapH)) {
+          LOG_INFO("FrameCoordinator: Target eye resolution changed from %ux%u to %ux%u. Recreating OpenXR swapchain.",
+                   m_oxrSwapchain->GetWidth(), m_oxrSwapchain->GetHeight(), targetSwapW, targetSwapH);
           m_oxrSwapchain.reset();
       }
 
-      if (!m_oxrSwapchain) {
+      if (!m_oxrSwapchain && targetSwapW > 0 && targetSwapH > 0) {
         int64_t targetFormat = openxr::OpenXRSwapchainManager::SelectOptimalFormat(
             m_oxrRuntime->GetSession(), m_currentSnapshot.backend, m_currentSnapshot.format);
-        LOG_INFO("[OK] Stereo Pipeline: Dual-Eye Swapchain Created (%ux%u, Format: %lld)",
-                 m_currentSnapshot.width, m_currentSnapshot.height, targetFormat);
+        LOG_INFO("[OK] Stereo Pipeline: Dual-Eye Swapchain Created (%ux%u, Recommended=%ux%u, Format: %lld)",
+                 targetSwapW, targetSwapH,
+                 m_oxrRuntime->GetRecommendedEyeWidth(), m_oxrRuntime->GetRecommendedEyeHeight(),
+                 targetFormat);
         m_oxrSwapchain = std::make_unique<openxr::OpenXRSwapchainManager>(
             m_oxrHealthMonitor.get());
         if (!m_oxrSwapchain->Initialize(
-            m_oxrRuntime->GetSession(), targetFormat, m_currentSnapshot.width,
-            m_currentSnapshot.height, m_currentSnapshot.backend)) {
+            m_oxrRuntime->GetSession(), targetFormat, targetSwapW,
+            targetSwapH, m_currentSnapshot.backend)) {
             LOG_ERROR("FrameCoordinator: OpenXR swapchain creation FAILED with format %lld!", targetFormat);
             m_oxrSwapchain.reset();
+        } else {
+            // Initialize dedicated floating VR HUD quad swapchain in 8-bit RGBA sRGB (full 8-bit alpha,
+            // never 10-bit R10G10B10A2's 2-bit alpha!) matching game swapchain dimensions.
+            const uint32_t hudSwapW = (m_currentSnapshot.width >= 640u && m_currentSnapshot.width <= 4096u)
+                ? m_currentSnapshot.width : 1280u;
+            const uint32_t hudSwapH = (m_currentSnapshot.height >= 360u && m_currentSnapshot.height <= 4096u)
+                ? m_currentSnapshot.height : 720u;
+            const int64_t hudFormat = openxr::OpenXRSwapchainManager::SelectOptimalFormat(
+                m_oxrRuntime->GetSession(), m_currentSnapshot.backend, 29 /* DXGI_FORMAT_R8G8B8A8_UNORM_SRGB */);
+            if (m_oxrSwapchain->CreateHudSwapchain(
+                m_oxrRuntime->GetSession(), hudFormat, hudSwapW, hudSwapH, m_currentSnapshot.backend)) {
+                LOG_INFO("[OK] HUD Pipeline: Dedicated 8-bit RGBA OpenXR HUD Swapchain Created (%ux%u, Format: %lld)",
+                         hudSwapW, hudSwapH, hudFormat);
+            } else {
+                LOG_WARN("FrameCoordinator: Failed to create 8-bit RGBA HUD swapchain (Format: %lld), retrying with eye format %lld.",
+                         hudFormat, targetFormat);
+                m_oxrSwapchain->CreateHudSwapchain(
+                    m_oxrRuntime->GetSession(), targetFormat, hudSwapW, hudSwapH, m_currentSnapshot.backend);
+            }
         }
       }
       if (!m_oxrSwapchain) {
@@ -470,12 +592,8 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
 
       StereoParams params;
       params.convergence = 0.5f;
-      const auto* cfgMgr = SubsystemContext::Get().GetConfig();
-      if (cfgMgr) {
-          const auto& c = cfgMgr->GetConfig();
-          if (c.ipd > 0.0f) params.ipd = c.ipd;
-          if (c.convergence > 0.0f) params.convergence = c.convergence;
-      }
+      if (activeCfg.ipd > 0.0f) params.ipd = activeCfg.ipd;
+      if (activeCfg.convergence > 0.0f) params.convergence = activeCfg.convergence;
 
       if (m_aiScheduler) {
           ai::AIJob aiJob;
@@ -507,10 +625,167 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
       m_cachedHeadsetPose.position.y = 0.5f * (m_currentSnapshot.leftPose.position.y + m_currentSnapshot.rightPose.position.y);
       m_cachedHeadsetPose.position.z = 0.5f * (m_currentSnapshot.leftPose.position.z + m_currentSnapshot.rightPose.position.z);
 
-      // Drive native game camera head-look when in active 3D gameplay (paused in menus & overlay)
+      // Milestone 1: Publish coherent HMD + eye + hand poses and run SceneModeClassifier + HudLayerController
+      bool theaterActiveNow = activeCfg.forceCinemaMode;
+      if (vrOrch && m_oxrSubmitter) {
+          auto nowTp = std::chrono::steady_clock::now();
+          float dtSec = 1.0f / 72.0f;
+          if (m_oxrInitState && m_oxrInitState->lastFrameTime.time_since_epoch().count() != 0) {
+              dtSec = std::chrono::duration<float>(nowTp - m_oxrInitState->lastFrameTime).count();
+              if (dtSec < 0.001f || dtSec > 0.25f) dtSec = 1.0f / 72.0f;
+          }
+          if (m_oxrInitState) m_oxrInitState->lastFrameTime = nowTp;
+
+          const XrTime displayTime = m_oxrSubmitter->GetPredictedDisplayTime();
+          XrPosef lGrip{}, rGrip{}, lAim{}, rAim{};
+          bool lGripOk = false, rGripOk = false, lAimOk = false, rAimOk = false;
+          m_inputManager.LocateHandPoses(
+              m_oxrRuntime->GetSession(),
+              m_oxrRuntime->GetReferenceSpace(activeCfg.seatedMode),
+              displayTime,
+              lGrip, lGripOk, rGrip, rGripOk, lAim, lAimOk, rAim, rAimOk);
+
+          auto toPose6 = [](const XrPosef& xp, bool valid) -> StereixPose6DOF {
+              StereixPose6DOF p{};
+              p.qx = xp.orientation.x; p.qy = xp.orientation.y; p.qz = xp.orientation.z; p.qw = xp.orientation.w;
+              p.px = xp.position.x; p.py = xp.position.y; p.pz = xp.position.z;
+              p.validFlags = valid ? 3u : 0u;
+              return p;
+          };
+          auto toFovTan = [](const XrFovf& f) -> StereixFovTangents {
+              StereixFovTangents t{};
+              t.tanLeft  = std::tan(f.angleLeft);
+              t.tanRight = std::tan(f.angleRight);
+              t.tanDown  = std::tan(f.angleDown);
+              t.tanUp    = std::tan(f.angleUp);
+              return t;
+          };
+
+          VrHandPoseState leftHand{};
+          leftHand.gripPose = toPose6(lGrip, lGripOk);
+          leftHand.aimPose  = toPose6(lAim, lAimOk);
+          leftHand.isTracked = lGripOk || lAimOk;
+
+          VrHandPoseState rightHand{};
+          rightHand.gripPose = toPose6(rGrip, rGripOk);
+          rightHand.aimPose  = toPose6(rAim, rAimOk);
+          rightHand.isTracked = rGripOk || rAimOk;
+
+          vrOrch->GetPoseRig().PublishFrame(
+              static_cast<int64_t>(displayTime),
+              toPose6(m_currentSnapshot.leftPose, true),
+              toFovTan(m_currentSnapshot.leftFov),
+              toPose6(m_currentSnapshot.rightPose, true),
+              toFovTan(m_currentSnapshot.rightFov),
+              leftHand,
+              rightHand,
+              activeCfg.seatedMode);
+
+          const BackendTelemetry bTel = m_graphicsBackend->GetBackendTelemetry();
+          vrOrch->UpdatePerformanceTelemetry(
+              dtSec * 1000.0f,
+              bTel.gpuStereoPassMs,
+              bTel.dedicatedVramUsageBytes,
+              bTel.dedicatedVramBudgetBytes,
+              bTel.sharedVramUsageBytes);
+          vrOrch->SetDlssFrameGenWarning(bTel.dlssFrameGenDetected);
+
+          CURSORINFO ci{};
+          ci.cbSize = sizeof(CURSORINFO);
+          const bool cursorVisible = (GetCursorInfo(&ci) != FALSE) && ((ci.flags & CURSOR_SHOWING) != 0);
+
+          SceneClassifierInputs sIn{};
+          sIn.dtSeconds = dtSec;
+          sIn.depthClearCount = bTel.frameDepthClearCount;
+          sIn.draw3DCount = bTel.frameDrawIndexedCount;
+          sIn.hasValidCameraLock = camSnapshot.IsValid();
+          sIn.cursorVisibleInGame = cursorVisible;
+          sIn.autoTheaterEnabled = activeCfg.autoTheaterMode;
+          if (activeCfg.forceCinemaMode) {
+              sIn.manualOverride = TheaterOverrideMode::FORCE_THEATER;
+          }
+
+          HudLayerSettings hSet{};
+          hSet.showVrHud = activeCfg.showVrHud;
+          hSet.hideOriginalHud = activeCfg.hideOriginalHud;
+          hSet.distanceMeters = activeCfg.hudDistance;
+          hSet.scale = activeCfg.hudScale;
+          hSet.opacity = activeCfg.hudOpacity;
+          hSet.curvature = activeCfg.hudCurvature;
+          hSet.yawDeadzoneDeg = activeCfg.hudYawDeadzoneDeg * 0.5f;
+
+          const float vpAspect = (m_currentSnapshot.height > 0)
+              ? (static_cast<float>(m_currentSnapshot.width) / static_cast<float>(m_currentSnapshot.height))
+              : (16.0f / 9.0f);
+          bool forceRec = false;
+          if (m_oxrInitState && m_oxrInitState->forceRecenterNextFrame) {
+              forceRec = true;
+              m_oxrInitState->forceRecenterNextFrame = false;
+          }
+
+          SceneClassifierOutput sOut{};
+          CinemaAnchorPose cinemaAnchor{};
+          HudLayerOutput hOut{};
+          StereixStereoTier activeTier = STEREIX_STEREO_TIER_5_MONO_THEATER;
+      if (vrOrch) {
+          const FirstPersonPreset fppBefore = vrOrch->GetFirstPersonPreset();
+          vrOrch->UpdateFrame(
+              m_globalFrameCounter, sIn, hSet,
+              activeCfg.stereoModePreference,
+              depthSnapshot.IsValid() && bTel.depthVerifiedForStereo,
+              bTel.osrReady && bTel.osrExecuted,
+              vpAspect,
+              activeCfg.theaterDistance,
+              forceRec,
+              sOut, cinemaAnchor, hOut, activeTier);
+          if (vrOrch->GetFirstPersonPreset() != fppBefore &&
+              !m_deltaTracker.GetLockedViewAddress()) {
+              SubsystemContext::Get().GetPageScanner()->RequestRescan();
+          }
+          if (vrOrch->GetFirstPersonPreset() != FirstPersonPreset::OffThirdPerson &&
+              vrOrch->GetFppNonPersistingStreak() >= 90u &&
+              m_deltaTracker.GetLockedViewAddress() != nullptr) {
+              LOG_WARN("[L2-CAM-FPP] Evicting non-persisting camera matrix %p (overwritten before render) — searching for persistent transform.",
+                       m_deltaTracker.GetLockedViewAddress());
+              m_deltaTracker.RejectLockedAddress(2400ULL);
+              m_prevCameraLocked = false;
+              SubsystemContext::Get().GetPageScanner()->NotifyCameraLost();
+          }
+      }
+
+          theaterActiveNow = (sOut.mode == SceneDisplayMode::THEATER_2D);
+          if (theaterActiveNow && cinemaAnchor.valid) {
+              XrPosef cPose{
+                  {cinemaAnchor.pose.qx, cinemaAnchor.pose.qy, cinemaAnchor.pose.qz, cinemaAnchor.pose.qw},
+                  {cinemaAnchor.pose.px, cinemaAnchor.pose.py, cinemaAnchor.pose.pz}};
+              const float cDist = (activeCfg.theaterDistance >= 1.0f) ? activeCfg.theaterDistance : 2.0f;
+              const float cW = 2.8f * (cDist / 2.0f);
+              const float cH = cW / ((vpAspect >= 0.5f && vpAspect <= 4.0f) ? vpAspect : (16.0f / 9.0f));
+              m_oxrSubmitter->SetCinemaQuadPose(true, cPose, cW, cH);
+          }
+
+          if (hOut.renderVrHudLayer && m_oxrSwapchain->GetHudSwapchain() != XR_NULL_HANDLE &&
+              m_aiScheduler && m_aiScheduler->GetLatestUIMask() != nullptr) {
+              XrPosef hPose{
+                  {hOut.quadPose.qx, hOut.quadPose.qy, hOut.quadPose.qz, hOut.quadPose.qw},
+                  {hOut.quadPose.px, hOut.quadPose.py, hOut.quadPose.pz}};
+              m_oxrSubmitter->SetHudQuadPose(
+                  m_oxrSwapchain->GetHudSwapchain(),
+                  m_oxrSwapchain->GetHudWidth(),
+                  m_oxrSwapchain->GetHudHeight(),
+                  hPose, hOut.quadWidthMeters, hOut.quadHeightMeters);
+          }
+      }
+
+      // Drive native game camera head-look when in active 3D gameplay (paused in menus, Theater, overlay, or when Layer 2 owns 6DOF orientation)
+      bool external6DofActive = false;
+      if (auto* vrOrch = SubsystemContext::Get().GetVrOrchestrator()) {
+          const auto snap = vrOrch->GetTelemetrySnapshot();
+          external6DofActive = vrOrch->IsExternalPluginConnected() && snap.inGame6DofActive;
+      }
       m_inputManager.UpdateHeadTracking(
           m_cachedHeadsetPose,
-          m_lastCompatibility.shouldAttemptStereo || camSnapshot.IsValid());
+          !theaterActiveNow && !external6DofActive && (m_lastCompatibility.shouldAttemptStereo || camSnapshot.IsValid()));
 
       m_stateMonitor.UpdateOpenXrHealth(true);
     } else {

@@ -174,3 +174,74 @@ TEST_F(DX12StressTest, Render100kFramesWithoutLeaks) {
     
     std::cout << "Completed " << FRAME_COUNT << " frames. Tearing down device and checking live objects." << std::endl;
 }
+
+TEST_F(DX12StressTest, OsrReconstructorDispatchesCleanlyOnHardwareGpu) {
+    DX12OsrReconstructor osr;
+    ASSERT_TRUE(osr.Initialize(device.Get()));
+    ASSERT_TRUE(osr.IsReady());
+
+    DX12FenceManager fenceMgr;
+    ASSERT_TRUE(fenceMgr.Initialize(device.Get()));
+
+    const UINT w = 320;
+    const UINT h = 180;
+    D3D12_HEAP_PROPERTIES heapProps{};
+    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC colorDesc{};
+    colorDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    colorDesc.Width = w;
+    colorDesc.Height = h;
+    colorDesc.DepthOrArraySize = 1;
+    colorDesc.MipLevels = 1;
+    colorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    colorDesc.SampleDesc.Count = 1;
+    colorDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    ComPtr<ID3D12Resource> srcColor, outLeft, outRight;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &colorDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&srcColor)));
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &colorDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outLeft)));
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &colorDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outRight)));
+
+    D3D12_RESOURCE_DESC depthDesc = colorDesc;
+    depthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    D3D12_CLEAR_VALUE clearVal{};
+    clearVal.Format = DXGI_FORMAT_D32_FLOAT;
+    clearVal.DepthStencil.Depth = 1.0f;
+    ComPtr<ID3D12Resource> srcDepth;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &depthDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &clearVal, IID_PPV_ARGS(&srcDepth)));
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)));
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList)));
+
+    DX12OsrDispatchParams params{};
+    params.gameAspect = static_cast<float>(w) / static_cast<float>(h);
+    params.halfIpdMeters = 0.032f;
+    params.depthStrength = 1.0f;
+    params.isReversedZ = true;
+
+    for (uint32_t slot = 0; slot < 3; ++slot) {
+        if (slot > 0) {
+            ASSERT_HRESULT_SUCCEEDED(alloc->Reset());
+            ASSERT_HRESULT_SUCCEEDED(cmdList->Reset(alloc.Get(), nullptr));
+        }
+        EXPECT_TRUE(osr.Dispatch(
+            cmdList.Get(), slot,
+            srcColor.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+            srcDepth.Get(), DXGI_FORMAT_R32_FLOAT,
+            outLeft.Get(), outRight.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+            w, h, params, &fenceMgr));
+        ASSERT_HRESULT_SUCCEEDED(cmdList->Close());
+        ID3D12CommandList* lists[] = { cmdList.Get() };
+        commandQueue->ExecuteCommandLists(1, lists);
+        const uint64_t fv = fenceMgr.Signal(commandQueue.Get());
+        fenceMgr.WaitForFenceValue(fv);
+        EXPECT_HRESULT_SUCCEEDED(device->GetDeviceRemovedReason());
+    }
+
+    osr.Shutdown();
+    fenceMgr.Shutdown();
+}

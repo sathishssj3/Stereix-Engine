@@ -103,6 +103,15 @@
       "maximum": 2.0,
       "default": 1.0,
       "description": "Brightness scaling factor."
+    },
+    "enableLayer2Adapter": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in flag to deploy optional Layer 2 engine adapter host binaries for verified titles only."
+    },
+    "aiNotes": {
+      "type": "string",
+      "description": "Curated diagnostic notes for the profile."
     }
   },
   "additionalProperties": false

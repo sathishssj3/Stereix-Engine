@@ -96,6 +96,10 @@ module.exports = {
       from: '../profiles',
       to:   'profiles'
     },
+    {
+      from: '../build/bin/adapters',
+      to:   'adapters'
+    },
   ],
 
   publish: {

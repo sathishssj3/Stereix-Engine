@@ -54,10 +54,15 @@ void ImGuiDX12Integration::Render(ID3D12Device* device, ID3D12GraphicsCommandLis
     ID3D12DescriptorHeap* heaps[] = { m_srvDescHeap.Get() };
     cmdList->SetDescriptorHeaps(1, heaps);
 
-    // Generate ImGui DrawData ONCE per frame
+    // Generate ImGui DrawData ONCE per frame at exact eye render-target resolution (prevents aspect stretch & click offset)
+    const D3D12_RESOURCE_DESC leftDesc = leftDest->GetDesc();
+    OverlayManager::GetInstance().SetRenderTargetSize(
+        static_cast<float>(leftDesc.Width),
+        static_cast<float>(leftDesc.Height));
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     OverlayManager::GetInstance().Render();
+    OverlayManager::GetInstance().ClearRenderTargetSize();
     ImDrawData* drawData = ImGui::GetDrawData();
 
     if (drawData && drawData->TotalVtxCount > 0) {

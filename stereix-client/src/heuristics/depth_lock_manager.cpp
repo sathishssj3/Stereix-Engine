@@ -7,6 +7,9 @@
 #include "heuristics/reverse_z_detector.h"
 #include "core/subsystem_context.h"
 #include "core/logger.h"
+#include <algorithm>
+#include <cstdio>
+#include <string>
 
 namespace vrinject {
 
@@ -28,11 +31,16 @@ void DepthLockManager::OnFrameEnd(uint64_t frameNumber, uint32_t deviceGeneratio
     }
 
     auto candidates = SubsystemContext::Get().GetDepthCandidateCollector()->GetCandidatesSnapshot();
+    const size_t rawCandidatesCount = candidates.size();
     
+    size_t validAfterValidateCount = 0;
     for (auto& cand : candidates) {
         DepthClassifier::Classify(cand);
         DepthValidator::Validate(cand, swapchainWidth, swapchainHeight);
         DepthDeltaTracker::Track(cand, frameNumber);
+        if (cand.valid) {
+            ++validAfterValidateCount;
+        }
     }
     
     DepthRankingEngine::Rank(candidates);
@@ -98,6 +106,67 @@ void DepthLockManager::OnFrameEnd(uint64_t frameNumber, uint32_t deviceGeneratio
                 m_snapshot = DepthSnapshot();
             }
             break;
+    }
+
+    if (m_state != DepthLockState::LOCKED) {
+        static uint64_t s_lastUnlockedDiagFrame = 0;
+        if (s_lastUnlockedDiagFrame == 0 || frameNumber >= s_lastUnlockedDiagFrame + 90ULL) {
+            s_lastUnlockedDiagFrame = frameNumber;
+            const DepthCandidate* sampleCand = nullptr;
+            std::string candSummary;
+            if (!candidates.empty()) {
+                // Sort diagnostic copy so valid/non-array/aspect-matched/larger candidates appear first
+                // (prevents square shadow cascade arrays like 768x768 from hiding scene depth buffers)
+                std::vector<const DepthCandidate*> ranked;
+                ranked.reserve(candidates.size());
+                for (const auto& c : candidates) ranked.push_back(&c);
+                std::sort(ranked.begin(), ranked.end(), [](const DepthCandidate* a, const DepthCandidate* b) {
+                    if (a->valid != b->valid) return a->valid > b->valid;
+                    const bool aArr = (a->identity.arraySize > 2);
+                    const bool bArr = (b->identity.arraySize > 2);
+                    if (aArr != bArr) return !aArr;
+                    const bool aSq = (a->identity.width == a->identity.height);
+                    const bool bSq = (b->identity.width == b->identity.height);
+                    if (aSq != bSq) return !aSq;
+                    const uint64_t aArea = static_cast<uint64_t>(a->identity.width) * a->identity.height;
+                    const uint64_t bArea = static_cast<uint64_t>(b->identity.width) * b->identity.height;
+                    if (aArea != bArea) return aArea > bArea;
+                    return a->bindCount > b->bindCount;
+                });
+                sampleCand = ranked[0];
+
+                // Summarize up to 4 distinct (w x h, fmt, arr, reason) entries
+                int shown = 0;
+                for (const DepthCandidate* c : ranked) {
+                    char entry[128];
+                    std::snprintf(entry, sizeof(entry), "%ux%u/f%lld/a%u/b%u(%s)",
+                                  c->identity.width, c->identity.height,
+                                  static_cast<long long>(c->identity.format),
+                                  c->identity.arraySize, c->bindCount,
+                                  c->rejectionReason ? c->rejectionReason : (c->valid ? "ok" : "rej"));
+                    if (candSummary.find(entry) == std::string::npos) {
+                        if (!candSummary.empty()) candSummary += ", ";
+                        candSummary += entry;
+                        if (++shown >= 4) break;
+                    }
+                }
+            }
+            if (sampleCand) {
+                LOG_INFO("[DEPTH-DIAG] state=%d frame=%llu swap=%ux%u raw=%zu valid=%zu top=(%ux%u fmt=%lld arr=%u clears=%u binds=%u conf=%.1f reason=%s) | cands=[%s]",
+                         static_cast<int>(m_state), static_cast<unsigned long long>(frameNumber),
+                         swapchainWidth, swapchainHeight, rawCandidatesCount, validAfterValidateCount,
+                         sampleCand->identity.width, sampleCand->identity.height,
+                         static_cast<long long>(sampleCand->identity.format),
+                         sampleCand->identity.arraySize,
+                         sampleCand->clearCount, sampleCand->bindCount, sampleCand->confidence,
+                         sampleCand->rejectionReason ? sampleCand->rejectionReason : (sampleCand->valid ? "valid_below_lock" : "unknown"),
+                         candSummary.c_str());
+            } else {
+                LOG_INFO("[DEPTH-DIAG] state=%d frame=%llu swap=%ux%u raw=0 valid=0 (no DSV bindings observed)",
+                         static_cast<int>(m_state), static_cast<unsigned long long>(frameNumber),
+                         swapchainWidth, swapchainHeight);
+            }
+        }
     }
 }
 

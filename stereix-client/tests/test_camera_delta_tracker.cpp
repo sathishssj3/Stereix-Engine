@@ -44,6 +44,22 @@ TEST(CameraDeltaTrackerTest, ViewMatrixValidationFloat) {
         0.0f,   0.0f,   0.0f, 1.0f
     };
     EXPECT_FALSE(PageScanner::IsValidViewMatrixFloat(nonOrthogonal));
+
+    // Compact 3x4 (48-byte) RE Engine matrix where [15] is the next matrix's Tx (not 1.0)
+    float compact3x4[12] = {
+        0.92f,  0.40f, -0.04f,  1.06f,
+       -0.39f,  0.91f,  0.15f, 36.89f,
+        0.09f, -0.12f,  0.99f,-24.98f
+    };
+    EXPECT_TRUE(PageScanner::IsValidCompact3x4ViewFloat(compact3x4));
+
+    // Compact 3x4 with zero/near-zero translation must be rejected to avoid false positives
+    float originCompact3x4[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f
+    };
+    EXPECT_FALSE(PageScanner::IsValidCompact3x4ViewFloat(originCompact3x4));
 }
 
 TEST(CameraDeltaTrackerTest, ViewMatrixValidationDouble) {

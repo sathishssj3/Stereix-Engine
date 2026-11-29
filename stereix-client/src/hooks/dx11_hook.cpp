@@ -190,7 +190,12 @@ HRESULT ProcessPresent(SwapChainType* pSwapChain, OriginalFunc originalFunc, boo
                 capturedQueue = DXGIFactoryHook::GetCapturedCommandQueue();
             }
             if (!capturedQueue) {
-                LOG_WARN("DX11Hook: No valid ID3D12CommandQueue available for DX12 presentation!");
+                static std::atomic<uint64_t> s_missingQueueWarns{0};
+                const uint64_t warnIdx = s_missingQueueWarns.fetch_add(1, std::memory_order_relaxed);
+                if (warnIdx == 0 || (warnIdx % 120ULL) == 0ULL) {
+                    LOG_WARN("DX11Hook: No valid ID3D12CommandQueue available for DX12 presentation (count=%llu, waiting for ExecuteCommandLists).",
+                             static_cast<unsigned long long>(warnIdx + 1));
+                }
             }
             snapshot = Dx12LifecycleManager::Get().ProcessPresent(
                 baseSwapChain, capturedQueue.Get(), hr);

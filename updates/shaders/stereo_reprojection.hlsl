@@ -29,7 +29,7 @@ VK_BINDING(0) cbuffer StereoConstants : register(b0)
     uint CurvedHudEnabled;
     float HudDistance;
     float HudCurvature;
-    float _pad0;
+    float HorizontalPanBias;
 
     float ComfortVignetteRadius;
     float ComfortVignetteFeather;
@@ -38,8 +38,8 @@ VK_BINDING(0) cbuffer StereoConstants : register(b0)
 
     float HorizonRollCorrection;
     float HorizonLockStrength;
-    float _pad1;
-    float _pad2;
+    float FloatingHudOpacity;
+    float FloatingHudScale;
 
     // OpenXR Per-Eye Asymmetric FOV Tangents & Stereo Calibration
     float4 LeftEyeFovTan;        // (tanLeft, tanRight, tanDown, tanUp)
@@ -52,11 +52,36 @@ VK_BINDING(0) cbuffer StereoConstants : register(b0)
     uint IsLeftHanded;           // 1 = LH (+Z fwd), 0 = RH (-Z fwd)
     float NearPlane;             // Camera near plane (meters)
     float FarPlane;              // Camera far plane (meters)
+    uint ColorWidth;             // Source game color width
+    uint ColorHeight;            // Source game color height
+    uint DepthWidth;             // Source game depth width (may be pre-upscale, e.g. 1280x720)
+    uint DepthHeight;            // Source game depth height
+    float MenuYawDelta;          // Head yaw relative to anchored menu pose (radians)
+    float MenuPitchDelta;        // Head pitch relative to anchored menu pose (radians)
+    uint UiOverlayMode;          // 0=off, 1=sRGB UNORM transparent UI in t2, 2=hardware-linearized SRGB UI in t2
+    float UiOverlayAspect;       // Transparent UI RT aspect ratio (e.g. 1280/720 = 1.7778)
+    uint UiPanelCurvedMenu;      // 1 = translucent Pause/Settings menu curved floating over live 3D world
+    uint LaserActive;            // 1 = volumetric stereo 3D blue hand laser pointer + hit dot
+    float LaserOriginX;
+    float LaserOriginY;
+    float LaserOriginZ;
+    float LaserHitX;
+    float LaserHitY;
+    float LaserHitZ;
 };
 
 VK_BINDING(1) Texture2D<float4> GameColor : register(t0);
 VK_BINDING(2) Texture2D<float> GameDepth : register(t1);
+#if !defined(VULKAN)
+Texture2D<float4> UiOverlay : register(t2);
+#endif
 VK_BINDING(3) SamplerState LinearSampler : register(s0);
+#if defined(VULKAN)
+#define DEPTH_SAMPLER LinearSampler
+#else
+SamplerState PointSampler : register(s1);
+#define DEPTH_SAMPLER PointSampler
+#endif
 
 VK_BINDING(4) RWTexture2D<float4> OutLeftEye : register(u0);
 VK_BINDING(5) RWTexture2D<float4> OutRightEye : register(u1);
@@ -124,24 +149,29 @@ float3 WorldPositionFromDepth(float2 uv, float depth)
     return worldSpacePosition.xyz / worldSpacePosition.w;
 }
 
-// 8-tap bilateral edge-aware push-pull hole inpainter for disoccluded stereo regions
-float4 InpaintDisocclusion(int2 p, float refDepth, float4 fallbackColor, uint w, uint h)
+// 8-tap bilateral edge-aware push-pull hole inpainter for disoccluded stereo regions.
+// Uses UV-normalized point sampling on GameDepth so pre-upscale depth buffers (e.g. 1280x720)
+// map accurately onto full-resolution color/eye buffers with zero out-of-bounds reads.
+float4 InpaintDisocclusion(float2 centerUV, float refDepth, float4 fallbackColor, uint w, uint h)
 {
     float4 sumColor = float4(0, 0, 0, 0);
     float totalWeight = 0.0001f;
-    
-    const int2 offsets[8] = {
-        int2(-1, -1), int2(0, -1), int2(1, -1),
-        int2(-1,  0),              int2(1,  0),
-        int2(-1,  1), int2(0,  1), int2(1,  1)
+
+    float2 stepUV = float2(
+        2.0f / max((float)(ColorWidth > 0 ? ColorWidth : w), 1.0f),
+        2.0f / max((float)(ColorHeight > 0 ? ColorHeight : h), 1.0f));
+
+    const float2 offsets[8] = {
+        float2(-1.0f, -1.0f), float2(0.0f, -1.0f), float2(1.0f, -1.0f),
+        float2(-1.0f,  0.0f),                      float2(1.0f,  0.0f),
+        float2(-1.0f,  1.0f), float2(0.0f,  1.0f), float2(1.0f,  1.0f)
     };
     
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
-        int2 neighborPos = clamp(p + offsets[i] * 2, int2(0, 0), int2(w - 1, h - 1));
-        float2 neighborUV = float2(((float)neighborPos.x + 0.5f) / (float)w, ((float)neighborPos.y + 0.5f) / (float)h);
-        float neighborDepth = GameDepth.Load(int3(neighborPos, 0));
+        float2 neighborUV = saturate(centerUV + offsets[i] * stepUV);
+        float neighborDepth = GameDepth.SampleLevel(DEPTH_SAMPLER, neighborUV, 0).r;
         float4 neighborColor = GameColor.SampleLevel(LinearSampler, neighborUV, 0);
         
         // Prefer deeper background pixels to fill disocclusions cleanly (respects Reverse-Z vs Standard-Z)
@@ -309,6 +339,42 @@ float LinearizeDepthMeters(float d, uint isReversedZ, float zn, float zf)
     return clamp(z, n, f);
 }
 
+// Aspect-matched full-immersion VR framing:
+// In normal VR mode (TheaterModeWeight == 0), fills 100% of the headset's vertical lens FOV
+// with exact 1:1 unstretched game aspect ratio (eliminating small 2D letterbox black bars while
+// keeping 0.00 deg optical-center binocular alignment). When TheaterModeWeight > 0, blends
+// smoothly into a centered floating cinema screen.
+void ComputeEffectiveGameTan(
+    float4 eyeFovTan,
+    float baseGameTanX,
+    float baseGameTanY,
+    float theaterWeight,
+    out float outTanX,
+    out float outTanY)
+{
+    float gameAspect = (ColorWidth > 0 && ColorHeight > 0)
+        ? ((float)ColorWidth / (float)ColorHeight)
+        : (baseGameTanX / max(baseGameTanY, 0.25f));
+    gameAspect = clamp(gameAspect, 0.5f, 3.5f);
+
+    float eyeHalfTanY = ((eyeFovTan.w - eyeFovTan.z) > 0.01f)
+        ? (0.5f * (eyeFovTan.w - eyeFovTan.z))
+        : baseGameTanY;
+
+    // Full-FOV VR gameplay framing: fills 100% of vertical lens height at 1:1 unstretched aspect
+    // (zero top/bottom black bars). Pause / Main Menus automatically transition via TheaterModeWeight
+    // to the Curved Floating 16:9 Screen (100% horizontal visibility).
+    float immersiveTanY = max(baseGameTanY, eyeHalfTanY);
+    float immersiveTanX = immersiveTanY * gameAspect;
+
+    float theaterTanX = baseGameTanX * 0.72f;
+    float theaterTanY = baseGameTanY * 0.72f;
+
+    float w = saturate(theaterWeight);
+    outTanX = lerp(immersiveTanX, theaterTanX, w);
+    outTanY = lerp(immersiveTanY, theaterTanY, w);
+}
+
 // Exact orthoscopic backward-gather 3D stereo reprojection for a single OpenXR eye.
 // eyeSign = -1.0f for Left Eye, +1.0f for Right Eye.
 float4 ReprojectEye3D(
@@ -324,10 +390,14 @@ float4 ReprojectEye3D(
     out bool outInBounds)
 {
     float4 ambientVoid = float4(0.012f, 0.012f, 0.016f, 1.0f);
-    float2 eyeRay = EyeUvToTanRay(sampleUV, eyeFovTan, gameTanX, gameTanY);
-    float2 baseMonoUV = RayToGameUV(eyeRay, gameTanX, gameTanY);
+    float effTanX, effTanY;
+    ComputeEffectiveGameTan(eyeFovTan, gameTanX, gameTanY, TheaterModeWeight, effTanX, effTanY);
 
-    // Early reject rays well outside the game's frustum (preserves exact 16:9 FOV without stretching)
+    float2 eyeRay = EyeUvToTanRay(sampleUV, eyeFovTan, effTanX, effTanY);
+    float2 baseMonoUV = RayToGameUV(eyeRay, effTanX, effTanY);
+    baseMonoUV.x += clamp(HorizontalPanBias, -0.18f, 0.18f) * (1.0f - saturate(TheaterModeWeight));
+
+    // Early reject rays well outside the game's frustum (preserves exact aspect without stretching)
     if (baseMonoUV.x < -0.15f || baseMonoUV.x > 1.15f || baseMonoUV.y < -0.05f || baseMonoUV.y > 1.05f)
     {
         outFinalUV = baseMonoUV;
@@ -336,7 +406,7 @@ float4 ReprojectEye3D(
     }
 
     float2 estUV = saturate(baseMonoUV);
-    float baseDepthRaw = GameDepth.SampleLevel(LinearSampler, estUV, 0).r;
+    float baseDepthRaw = GameDepth.SampleLevel(DEPTH_SAMPLER, estUV, 0).r;
     float baseZ = LinearizeDepthMeters(baseDepthRaw, IsReversedZ, nearP, farP);
     float finalZ = baseZ;
     float hudDist = max(HudDistance, 1.8f);
@@ -347,7 +417,7 @@ float4 ReprojectEye3D(
     for (int iter = 0; iter < 4; ++iter)
     {
         float2 clampedUV = saturate(estUV);
-        float d = GameDepth.SampleLevel(LinearSampler, clampedUV, 0).r;
+        float d = GameDepth.SampleLevel(DEPTH_SAMPLER, clampedUV, 0).r;
 
         bool isNearHud = (IsReversedZ != 0) ? (d >= 0.9995f) : (d <= 0.0001f);
         bool isFarSky  = (IsReversedZ != 0) ? (d <= 0.0001f) : (d >= 0.9995f);
@@ -371,12 +441,12 @@ float4 ReprojectEye3D(
         }
 
         finalZ = z;
-        float2 targetUV = RayToGameUV(float2(eyeRay.x + shiftTan, eyeRay.y), gameTanX, gameTanY);
+        float2 targetUV = RayToGameUV(float2(eyeRay.x + shiftTan, eyeRay.y), effTanX, effTanY);
         estUV = lerp(estUV, targetUV, 0.72f);
     }
 
     // Optional cylindrical HUD curvature for near-plane UI elements
-    float finalDepthRaw = GameDepth.SampleLevel(LinearSampler, saturate(estUV), 0).r;
+    float finalDepthRaw = GameDepth.SampleLevel(DEPTH_SAMPLER, saturate(estUV), 0).r;
     bool finalIsHud = (IsReversedZ != 0) ? (finalDepthRaw >= 0.9995f) : (finalDepthRaw <= 0.0001f);
     if (finalIsHud && CurvedHudEnabled != 0)
     {
@@ -395,8 +465,7 @@ float4 ReprojectEye3D(
         // synthesize the occluded edge from deeper neighboring background pixels.
         if (!finalIsHud && finalZ < baseZ * 0.45f && baseZ < farP * 0.95f)
         {
-            int2 srcPixel = clamp(int2(estUV * float2((float)Width, (float)Height)), int2(0, 0), int2((int)Width - 1, (int)Height - 1));
-            col = InpaintDisocclusion(srcPixel, finalDepthRaw, col, Width, Height);
+            col = InpaintDisocclusion(estUV, finalDepthRaw, col, Width, Height);
         }
         return col;
     }
@@ -407,14 +476,223 @@ float4 ReprojectEye3D(
     {
         outInBounds = true;
         float2 edgeUV = saturate(baseMonoUV);
-        int2 edgePixel = clamp(int2(edgeUV * float2((float)Width, (float)Height)), int2(0, 0), int2((int)Width - 1, (int)Height - 1));
         float4 edgeFallback = GameColor.SampleLevel(LinearSampler, edgeUV, 0);
         edgeFallback.a = 1.0f;
-        return InpaintDisocclusion(edgePixel, baseDepthRaw, edgeFallback, Width, Height);
+        return InpaintDisocclusion(edgeUV, baseDepthRaw, edgeFallback, Width, Height);
     }
 
     outInBounds = false;
     return ambientVoid;
+}
+
+// World-anchored Stereo-3D Floating 16:9 Cinema Menu Screen (GTAVXR 2.8m x 1.575m @ 2.0m geometry).
+// Renders cleanly onto BOTH eye buffers (Projection layerCount=1) with exact orthoscopic binocular
+// depth and zero edge cropping across Splash, Autosave, Title, Loading, and Pause Menus.
+float4 SampleFloatingMenuScreen(
+    float2 eyeRay,
+    float eyeSign,
+    float halfIpd,
+    float gameAspect,
+    float menuDist,
+    float yawDelta,
+    float pitchDelta)
+{
+    float3 theaterVoid = float3(0.036f, 0.038f, 0.046f);
+    float3 d = float3(eyeRay.x, eyeRay.y, -1.0f);
+
+    if (abs(pitchDelta) > 0.0001f)
+    {
+        float cp = cos(pitchDelta);
+        float sp = sin(pitchDelta);
+        float ny = d.y * cp - d.z * sp;
+        float nz = d.y * sp + d.z * cp;
+        d.y = ny;
+        d.z = nz;
+    }
+    if (abs(yawDelta) > 0.0001f)
+    {
+        float cy = cos(yawDelta);
+        float sy = sin(yawDelta);
+        float nx = d.x * cy + d.z * sy;
+        float nz = -d.x * sy + d.z * cy;
+        d.x = nx;
+        d.z = nz;
+    }
+
+    if (d.z >= -0.05f)
+        return float4(theaterVoid, 0.0f);
+
+    float dist = clamp(menuDist, 1.2f, 5.0f);
+    float aspect = clamp(gameAspect, 0.5f, 3.5f);
+    float screenW = 2.8f * (dist / 2.0f);
+    float screenH = screenW / aspect;
+
+    // Natural curved cinema surface without sci-fi border outlines
+    float raySlopeX = d.x / max(-d.z, 0.05f);
+    float zCurve = dist * (1.0f - 0.06f * clamp(raySlopeX * raySlopeX, 0.0f, 1.0f));
+    float t = -zCurve / d.z;
+    float hitX = eyeSign * halfIpd + d.x * t;
+    float hitY = d.y * t;
+
+    float2 menuUv = float2(
+        0.5f + hitX / screenW,
+        0.5f - hitY / screenH);
+
+    if (menuUv.x >= 0.0f && menuUv.x <= 1.0f && menuUv.y >= 0.0f && menuUv.y <= 1.0f)
+    {
+        float3 rgb = GameColor.SampleLevel(LinearSampler, menuUv, 0).rgb;
+        float edgeDist = min(min(menuUv.x, 1.0f - menuUv.x), min(menuUv.y, 1.0f - menuUv.y));
+        float edgeMask = smoothstep(0.0f, 0.006f, edgeDist);
+        return float4(lerp(theaterVoid, rgb, edgeMask), 1.0f);
+    }
+
+    return float4(theaterVoid, 0.0f);
+}
+
+// Pure-transparent Stereo-3D Floating VR HUD & Curved Floating Translucent Pause/Settings Menu
+float3 CompositeTransparentVrHud(
+    float3 sceneRgb,
+    float2 eyeRay,
+    float eyeSign,
+    float halfIpd,
+    float fallbackAspect)
+{
+#if defined(VULKAN)
+    return sceneRgb;
+#else
+    if (UiOverlayMode == 0u || FloatingHudOpacity <= 0.01f)
+        return sceneRgb;
+
+    float uiAspect = (UiOverlayAspect > 0.4f && UiOverlayAspect < 4.0f) ? UiOverlayAspect : fallbackAspect;
+    bool isCurvedMenu = (UiPanelCurvedMenu != 0u);
+
+    float3 d = float3(eyeRay.x, eyeRay.y, -1.0f);
+    if (isCurvedMenu)
+    {
+        sceneRgb *= 0.72f;
+        if (abs(MenuPitchDelta) > 0.0001f)
+        {
+            float cp = cos(MenuPitchDelta);
+            float sp = sin(MenuPitchDelta);
+            float ny = d.y * cp - d.z * sp;
+            float nz = d.y * sp + d.z * cp;
+            d.y = ny;
+            d.z = nz;
+        }
+        if (abs(MenuYawDelta) > 0.0001f)
+        {
+            float cy = cos(MenuYawDelta);
+            float sy = sin(MenuYawDelta);
+            float nx = d.x * cy + d.z * sy;
+            float nz = -d.x * sy + d.z * cy;
+            d.x = nx;
+            d.z = nz;
+        }
+        if (d.z >= -0.05f)
+            return sceneRgb;
+    }
+
+    float baseHudDist = (HudDistance >= 0.8f && HudDistance <= 4.0f) ? HudDistance : (isCurvedMenu ? 1.75f : 1.55f);
+    float hudDist = isCurvedMenu ? clamp(baseHudDist, 1.35f, 2.8f) : clamp(baseHudDist, 0.8f, 4.0f);
+    float rawScale = (FloatingHudScale >= 0.4f && FloatingHudScale <= 2.0f) ? FloatingHudScale : 1.0f;
+    float hudScale = isCurvedMenu ? clamp(rawScale, 0.70f, 1.35f) : clamp(rawScale, 0.50f, 1.50f);
+    float hudW = isCurvedMenu ? (2.85f * (hudDist / 1.75f) * hudScale) : (2.72f * (hudDist / 1.55f) * hudScale);
+    float hudH = hudW / uiAspect;
+
+    float curv = isCurvedMenu ? 0.28f : ((CurvedHudEnabled != 0u) ? clamp(HudCurvature, 0.0f, 0.42f) : 0.0f);
+    float raySlopeX = d.x / max(-d.z, 0.05f);
+    float zEff = hudDist * (1.0f - 0.16f * curv * clamp(raySlopeX * raySlopeX, 0.0f, 1.0f));
+
+    float t = -zEff / d.z;
+    float hitX = eyeSign * halfIpd + d.x * t;
+    float hitY = d.y * t;
+    float2 hudUv = float2(
+        0.5f + hitX / hudW,
+        0.5f - hitY / hudH);
+
+    if (hudUv.x < 0.0f || hudUv.x > 1.0f || hudUv.y < 0.0f || hudUv.y > 1.0f)
+        return sceneRgb;
+
+    float4 uiSample = UiOverlay.SampleLevel(LinearSampler, hudUv, 0);
+    if (uiSample.a < 0.002f && dot(uiSample.rgb, uiSample.rgb) < 0.000001f)
+        return sceneRgb;
+
+    float3 uiRgb = uiSample.rgb;
+    if (SrgbCorrection != 0u)
+    {
+        uiRgb = ApplySrgbTransfer(uiRgb);
+    }
+    else if (UiOverlayMode == 2u)
+    {
+        uiRgb = pow(max(uiRgb, 0.0f), 1.0f / 2.2f);
+    }
+
+    float hudOp = isCurvedMenu ? lerp(0.96f, 1.0f, smoothstep(0.85f, 0.99f, uiSample.a)) : saturate(FloatingHudOpacity);
+    float edgeDist = min(min(hudUv.x, 1.0f - hudUv.x), min(hudUv.y, 1.0f - hudUv.y));
+    float borderWeight = isCurvedMenu
+        ? smoothstep(0.0f, 0.008f, edgeDist)
+        : lerp(1.0f, smoothstep(0.0f, 0.03f, edgeDist), smoothstep(0.65f, 0.35f, uiSample.a));
+    float effOp = hudOp * borderWeight;
+    float effA = saturate(uiSample.a * effOp);
+    return saturate(sceneRgb * (1.0f - effA) + uiRgb * effOp);
+#endif
+}
+
+// Analytical Stereoscopic 3D Volumetric Blue Hand Laser Pointer + Impact Reticle Dot
+float3 CompositeVrLaserPointer(float3 rgb, float2 eyeRay, float eyeSign, float halfIpd)
+{
+    if (LaserActive == 0u)
+        return rgb;
+
+    float3 O = float3(eyeSign * halfIpd, 0.0f, 0.0f);
+    float3 D = normalize(float3(eyeRay.x, eyeRay.y, -1.0f));
+    float3 A = float3(LaserOriginX, LaserOriginY, LaserOriginZ);
+    float3 B = float3(LaserHitX, LaserHitY, LaserHitZ);
+    float3 v = B - A;
+    float c = dot(v, v);
+    if (c < 0.0004f)
+        return rgb;
+
+    float3 w0 = O - A;
+    float b = dot(D, v);
+    float d = dot(D, w0);
+    float e = dot(v, w0);
+    float denom = max(c - b * b, 1e-6f);
+    float tc = saturate((e - b * d) / denom);
+    float3 closestSeg = A + v * tc;
+    float sc = max(dot(closestSeg - O, D), 0.06f);
+    float3 closestRay = O + D * sc;
+    float distSeg = length(closestRay - closestSeg);
+
+    float rCore = lerp(0.0014f, 0.0024f, tc);
+    float rGlow = rCore * 3.6f;
+    float core = exp(-(distSeg * distSeg) / (rCore * rCore));
+    float halo = exp(-(distSeg * distSeg) / (rGlow * rGlow));
+
+    float scHit = max(dot(B - O, D), 0.06f);
+    float distHit = length((O + D * scHit) - B);
+    float dotCore = exp(-(distHit * distHit) / (0.0068f * 0.0068f));
+    float dotHalo = exp(-(distHit * distHit) / (0.018f * 0.018f));
+
+    float scEmit = max(dot(A - O, D), 0.06f);
+    float distEmit = length((O + D * scEmit) - A);
+    float emitGlow = exp(-(distEmit * distEmit) / (0.011f * 0.011f));
+
+    float3 beamCol = float3(0.48f, 0.68f, 0.90f);
+    float3 goldDotCol = float3(0.96f, 0.86f, 0.62f);
+    float3 whiteCol = float3(0.98f, 0.96f, 0.92f);
+    if (SrgbCorrection != 0)
+    {
+        beamCol = ApplySrgbTransfer(beamCol);
+        goldDotCol = ApplySrgbTransfer(goldDotCol);
+        whiteCol = ApplySrgbTransfer(whiteCol);
+    }
+
+    float3 addGlow =
+        beamCol    * (halo * 0.55f + emitGlow * 0.35f) +
+        goldDotCol * (dotHalo * 0.72f) +
+        whiteCol   * (core * 0.85f + dotCore * 1.15f);
+    return saturate(rgb + addGlow);
 }
 
 [numthreads(8, 8, 1)]
@@ -429,31 +707,67 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     // P2: Apply Horizon Lock roll stabilization
     float2 sampleUV = ApplyHorizonLock(uv, HorizonRollCorrection, HorizonLockStrength);
 
-    float aspect = (Height > 0) ? ((float)Width / (float)Height) : (16.0f / 9.0f);
+    float gameAspect = (ColorWidth > 0 && ColorHeight > 0)
+        ? ((float)ColorWidth / (float)ColorHeight)
+        : (16.0f / 9.0f);
     float gameTanX = (GameTanHalfFovX > 0.25f) ? GameTanHalfFovX : 1.0f;
-    float gameTanY = (GameTanHalfFovY > 0.25f) ? GameTanHalfFovY : (gameTanX / max(aspect, 0.5f));
+    float gameTanY = (GameTanHalfFovY > 0.25f) ? GameTanHalfFovY : (gameTanX / max(gameAspect, 0.5f));
     float halfIpd  = (StereoIpd > 0.01f && StereoIpd < 0.15f) ? (StereoIpd * 0.5f) : 0.032f;
     float nearP    = (NearPlane > 0.001f) ? NearPlane : 0.1f;
     float farP     = (FarPlane > nearP) ? FarPlane : 1000.0f;
 
+    float menuW = saturate(TheaterModeWeight);
+
+    // World-anchored Stereo-3D Floating 16:9 Cinema Menu Screen (GTAVXR 2.8m x 1.575m @ 2.0m geometry):
+    // Renders onto BOTH eyes (Projection layerCount=1) so Splash, Autosave, Title, Pause, and [F8]
+    // Menu screens are always crisp, uncropped, and immune to runtime XrCompositionLayerQuad failures.
+    if (menuW >= 0.50f)
+    {
+        float menuDist = (TheaterDistance >= 1.2f && TheaterDistance <= 5.0f) ? TheaterDistance : 2.0f;
+        float2 leftMenuRay  = EyeUvToTanRay(uv, LeftEyeFovTan,  gameTanX, gameTanY);
+        float2 rightMenuRay = EyeUvToTanRay(uv, RightEyeFovTan, gameTanX, gameTanY);
+
+        float4 leftMenu  = SampleFloatingMenuScreen(leftMenuRay,  -1.0f, halfIpd, gameAspect, menuDist, MenuYawDelta, MenuPitchDelta);
+        float4 rightMenu = SampleFloatingMenuScreen(rightMenuRay, +1.0f, halfIpd, gameAspect, menuDist, MenuYawDelta, MenuPitchDelta);
+
+        float3 leftRgb  = (leftMenu.a  > 0.5f) ? ApplyPerceptualGrading(leftMenu.rgb,  Contrast, Saturation, Brightness) : leftMenu.rgb;
+        float3 rightRgb = (rightMenu.a > 0.5f) ? ApplyPerceptualGrading(rightMenu.rgb, Contrast, Saturation, Brightness) : rightMenu.rgb;
+        if (SrgbCorrection != 0)
+        {
+            leftRgb  = ApplySrgbTransfer(leftRgb);
+            rightRgb = ApplySrgbTransfer(rightRgb);
+        }
+        if (LaserActive != 0u)
+        {
+            leftRgb  = CompositeVrLaserPointer(leftRgb,  leftMenuRay,  -1.0f, halfIpd);
+            rightRgb = CompositeVrLaserPointer(rightRgb, rightMenuRay, +1.0f, halfIpd);
+        }
+        OutLeftEye[pixelPos]  = float4(leftRgb,  1.0f);
+        OutRightEye[pixelPos] = float4(rightRgb, 1.0f);
+        return;
+    }
+
     if (ShouldAttemptStereo == 0)
     {
-        // Asymmetric-FOV optical-center aligned 2D presentation for menus, loading screens,
-        // and non-stereo fallback. Maps each eye's exact OpenXR FOV ray into the game's
-        // symmetric screen at comfortable virtual distance (~2.5m) with zero double vision.
-        float menuScale = lerp(0.90f, 0.72f, saturate(TheaterModeWeight));
+        float4 leftColor = float4(0.012f, 0.012f, 0.016f, 1.0f);
+        float4 rightColor = float4(0.012f, 0.012f, 0.016f, 1.0f);
+
+        float leftEffTanX, leftEffTanY;
+        float rightEffTanX, rightEffTanY;
+        ComputeEffectiveGameTan(LeftEyeFovTan,  gameTanX, gameTanY, 0.0f, leftEffTanX,  leftEffTanY);
+        ComputeEffectiveGameTan(RightEyeFovTan, gameTanX, gameTanY, 0.0f, rightEffTanX, rightEffTanY);
+
         float menuDist  = max(TheaterDistance, 2.5f);
-        float menuConv  = halfIpd / menuDist; // Gentle physical convergence (~0.7 deg inward)
+        float menuConv  = halfIpd / menuDist;
+        float panU      = clamp(HorizontalPanBias, -0.18f, 0.18f);
 
-        float2 leftRay  = EyeUvToTanRay(sampleUV, LeftEyeFovTan,  gameTanX, gameTanY);
-        float2 rightRay = EyeUvToTanRay(sampleUV, RightEyeFovTan, gameTanX, gameTanY);
+        float2 leftRay  = EyeUvToTanRay(sampleUV, LeftEyeFovTan,  leftEffTanX,  leftEffTanY);
+        float2 rightRay = EyeUvToTanRay(sampleUV, RightEyeFovTan, rightEffTanX, rightEffTanY);
 
-        float2 leftUV  = RayToGameUV(float2(leftRay.x  - menuConv, leftRay.y),  gameTanX * menuScale, gameTanY * menuScale);
-        float2 rightUV = RayToGameUV(float2(rightRay.x + menuConv, rightRay.y), gameTanX * menuScale, gameTanY * menuScale);
-
-        float4 cinemaVoid = float4(0.012f, 0.012f, 0.016f, 1.0f);
-        float4 leftColor = cinemaVoid;
-        float4 rightColor = cinemaVoid;
+        float2 leftUV  = RayToGameUV(float2(leftRay.x  - menuConv, leftRay.y),  leftEffTanX,  leftEffTanY);
+        float2 rightUV = RayToGameUV(float2(rightRay.x + menuConv, rightRay.y), rightEffTanX, rightEffTanY);
+        leftUV.x  += panU;
+        rightUV.x += panU;
 
         if (leftUV.x >= 0.0f && leftUV.x <= 1.0f && leftUV.y >= 0.0f && leftUV.y <= 1.0f)
         {
@@ -482,6 +796,17 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             rightColor.rgb *= vAlpha;
         }
 
+        if (UiOverlayMode != 0u)
+        {
+            leftColor.rgb  = CompositeTransparentVrHud(leftColor.rgb,  leftRay,  -1.0f, halfIpd, gameAspect);
+            rightColor.rgb = CompositeTransparentVrHud(rightColor.rgb, rightRay, +1.0f, halfIpd, gameAspect);
+        }
+        if (LaserActive != 0u)
+        {
+            leftColor.rgb  = CompositeVrLaserPointer(leftColor.rgb,  leftRay,  -1.0f, halfIpd);
+            rightColor.rgb = CompositeVrLaserPointer(rightColor.rgb, rightRay, +1.0f, halfIpd);
+        }
+
         leftColor.a = 1.0f;
         rightColor.a = 1.0f;
 
@@ -490,8 +815,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    // Scale stereo depth strength smoothly with user Convergence setting (3.5m = 1.0x reference)
-    float depthStrength = clamp(3.5f / max(StereoConvergence, 0.5f), 0.35f, 1.85f);
+    // Preserve physical orthoscopic IPD strength without crushing at default convergence=10m
+    // (5.0m = 1.0x reference, bounded smoothly to [0.75x, 1.65x] across user focus distances)
+    float depthStrength = (StereoConvergence > 0.5f)
+        ? clamp(sqrt(5.0f / StereoConvergence), 0.75f, 1.65f)
+        : 1.0f;
     float effectiveHalfIpd = halfIpd * depthStrength;
 
     float2 leftFinalUV = float2(0.5f, 0.5f);
@@ -532,6 +860,23 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         float vAlpha = ComputeVignetteAlpha(uv, ComfortVignetteRadius, ComfortVignetteFeather);
         leftColor.rgb *= vAlpha;
         rightColor.rgb *= vAlpha;
+    }
+
+    // Pure-transparent Stereo-3D Floating VR HUD / Curved Menu & 3D Blue Hand Laser Pointer
+    if (UiOverlayMode != 0u || LaserActive != 0u)
+    {
+        float2 leftHudRay  = EyeUvToTanRay(uv, LeftEyeFovTan,  gameTanX, gameTanY);
+        float2 rightHudRay = EyeUvToTanRay(uv, RightEyeFovTan, gameTanX, gameTanY);
+        if (UiOverlayMode != 0u)
+        {
+            leftColor.rgb  = CompositeTransparentVrHud(leftColor.rgb,  leftHudRay,  -1.0f, halfIpd, gameAspect);
+            rightColor.rgb = CompositeTransparentVrHud(rightColor.rgb, rightHudRay, +1.0f, halfIpd, gameAspect);
+        }
+        if (LaserActive != 0u)
+        {
+            leftColor.rgb  = CompositeVrLaserPointer(leftColor.rgb,  leftHudRay,  -1.0f, halfIpd);
+            rightColor.rgb = CompositeVrLaserPointer(rightColor.rgb, rightHudRay, +1.0f, halfIpd);
+        }
     }
 
     leftColor.a = 1.0f;

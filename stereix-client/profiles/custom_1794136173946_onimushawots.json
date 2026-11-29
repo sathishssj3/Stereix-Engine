@@ -13,6 +13,7 @@
   "depthSubmission": false,
   "rawInputMode": true,
   "autoInjectOnLaunch": true,
+  "enableLayer2Adapter": false,
   "ipd": 0.064,
   "convergence": 3.2,
   "contrast": 1,

@@ -102,6 +102,17 @@ for (const bin of binariesToSync) {
     }
   }
 }
+const reBridgeSrc = path.join(rootDir, 'build', 'bin', 'adapters', 'reengine', 'stereix_re_bridge.dll');
+if (fs.existsSync(reBridgeSrc)) {
+  const reAdapterDst = path.join(installedResourcesDir, 'adapters', 'reengine');
+  fs.mkdirSync(reAdapterDst, { recursive: true });
+  try {
+    fs.copyFileSync(reBridgeSrc, path.join(reAdapterDst, 'stereix_re_bridge.dll'));
+    console.log(`[PatchLauncher] Synced adapters/reengine/stereix_re_bridge.dll -> ${reAdapterDst}`);
+  } catch (e) {
+    console.warn('[PatchLauncher] Could not copy stereix_re_bridge.dll:', e.message);
+  }
+}
 
 // 8. Clean up temp folder
 try {

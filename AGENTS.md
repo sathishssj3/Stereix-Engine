@@ -59,3 +59,11 @@ Monorepo: a root CMake orchestrator builds the C++ engine from `nexvr-client/` (
 ## CI
 
 - `.github/workflows/release.yml`: builds Debug+Release on push/PR to `main` (docs/** and `*.md` are path-ignored), runs CodeQL (Release only), non-fatal cppcheck, and the coupling ratchets (fatal). The tag-triggered release job (installer upload) needs the C++ build to succeed first.
+
+## Token-Efficient Workflow
+
+- **Targeted iteration**: During active debugging/edits, build only affected targets (e.g. `cmake --build build --config Release --target vrinject test_<name>`) and run only the relevant `build/bin/test_<name>.exe`. Save full `ctest`, `npm run sync:assets`, `npm run test:ci`, `graphify update .`, and `scripts/check_coupling.ps1` for final sign-off or version bumps.
+- **Targeted log & file reads**: Filter `latest_session.log` / `vrinject.log` for `[DEPTH-DIAG]`, `[STEREO-DIAG]`, `[CAM-DIAG]`, and `ERROR`/`WARN` instead of printing full logs; use `codegraph explore` or line-ranged `read_file` instead of whole-file reads.
+- **Clarify before guessing**: If a screenshot or short prompt has ambiguous intent, ask one brief question (`ask_question`) before running multi-step exploration or edits.
+- **Concise output**: Keep status reports and answers tight; avoid repeating unchanged context.
+

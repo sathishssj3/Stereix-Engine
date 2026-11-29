@@ -1,4 +1,5 @@
 #include "rendering/stereo/stereo_camera_generator.h"
+#include "core/logger.h"
 #include <cmath>
 #include <algorithm>
 
@@ -182,6 +183,28 @@ void StereoCameraGenerator::Generate(const RenderFrameSnapshot& renderSnapshot,
 
     outLeftEye.eyePosition = extractPos(outLeftEye.view);
     outRightEye.eyePosition = extractPos(outRightEye.view);
+
+    static uint64_t s_camGenDiagCount = 0;
+    if ((s_camGenDiagCount++ % 360ULL) == 0ULL) {
+        const float sepX = outRightEye.eyePosition.x - outLeftEye.eyePosition.x;
+        const float sepY = outRightEye.eyePosition.y - outLeftEye.eyePosition.y;
+        const float sepZ = outRightEye.eyePosition.z - outLeftEye.eyePosition.z;
+        const float sepDist = std::sqrt(sepX * sepX + sepY * sepY + sepZ * sepZ);
+        LOG_INFO("[CAM-DIAG] StereoGen #%llu | camValid=%d conf=%.2f LH=%d revZ=%d hasView=%d | oxrIPD=%.4fm targetIPD=%.4fm eyeSep=%.4fm | L_eye=(%.3f,%.3f,%.3f) R_eye=(%.3f,%.3f,%.3f)",
+                 s_camGenDiagCount, camera.IsValid() ? 1 : 0, camera.confidence,
+                 camera.isLeftHanded ? 1 : 0, camera.reversedZ ? 1 : 0, hasValidGameView ? 1 : 0,
+                 measuredIpd, targetIpd, sepDist,
+                 outLeftEye.eyePosition.x, outLeftEye.eyePosition.y, outLeftEye.eyePosition.z,
+                 outRightEye.eyePosition.x, outRightEye.eyePosition.y, outRightEye.eyePosition.z);
+        LOG_INFO("[CAM-DIAG] Proj/View | L_proj=(m00=%.3f,m11=%.3f,m20=%.4f,m21=%.4f,m22=%.4f,m32=%.4f) | R_proj=(m00=%.3f,m11=%.3f,m20=%.4f,m21=%.4f,m22=%.4f,m32=%.4f) | gameProj=(m00=%.3f,m11=%.3f)",
+                 outLeftEye.projection.m[0][0], outLeftEye.projection.m[1][1],
+                 outLeftEye.projection.m[2][0], outLeftEye.projection.m[2][1],
+                 outLeftEye.projection.m[2][2], outLeftEye.projection.m[3][2],
+                 outRightEye.projection.m[0][0], outRightEye.projection.m[1][1],
+                 outRightEye.projection.m[2][0], outRightEye.projection.m[2][1],
+                 outRightEye.projection.m[2][2], outRightEye.projection.m[3][2],
+                 camera.projection.m[0][0], camera.projection.m[1][1]);
+    }
 }
 
 } // namespace vrinject

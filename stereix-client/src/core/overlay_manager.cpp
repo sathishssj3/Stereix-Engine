@@ -2,8 +2,10 @@
 #include "core/logger.h"
 #include "core/config_manager.h"
 #include "core/subsystem_context.h"
+#include "hooks/input_hook.h"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
+#include <algorithm>
 
 // Forward declare Win32 message handler from imgui_impl_win32.cpp
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -229,20 +231,100 @@ void OverlayManager::FeedGamepadInput(const XINPUT_GAMEPAD& pad) {
 void OverlayManager::Render() {
     if (!m_initialized) return;
 
-    // Start Dear ImGui frame
-    ImGui::NewFrame();
-    
+    // 1. Set exact DisplaySize BEFORE ImGui::NewFrame() (setting it after NewFrame breaks hit-testing & clipping!)
     ImGuiIO& io = ImGui::GetIO();
     RECT clientRect = {};
     if (m_overrideWidth > 0.0f && m_overrideHeight > 0.0f) {
         io.DisplaySize = ImVec2(m_overrideWidth, m_overrideHeight);
     } else if (m_hwnd && GetClientRect(m_hwnd, &clientRect) && (clientRect.right > clientRect.left)) {
-        io.DisplaySize = ImVec2((float)(clientRect.right - clientRect.left), (float)(clientRect.bottom - clientRect.top));
+        io.DisplaySize = ImVec2(static_cast<float>(clientRect.right - clientRect.left),
+                                static_cast<float>(clientRect.bottom - clientRect.top));
     } else if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) {
         io.DisplaySize = ImVec2(1920.0f, 1080.0f);
     }
 
+    // 2. Hardware-polled mouse + click + keyboard input BEFORE ImGui::NewFrame() (BUG-34):
+    //    Guarantees clicks, drags, and tab selection ALWAYS work even when a game's Raw Input or
+    //    WndProc chain drops WM_LBUTTONDOWN, AND maps clicks inside SteamVR's Display VR View
+    //    (both Single-Eye and Side-by-Side Both-Eyes) directly onto the dashboard coordinates.
+    static bool s_wasVisible = false;
+    static bool s_prevMouseDown[3] = { false, false, false };
+    static bool s_prevNavKeys[8] = {};
+    if (m_isVisible) {
+        POINT pt = {};
+        if (GetCursorPos(&pt)) {
+            HWND realFg = InputHook::GetInstance().GetRealForegroundWindow();
+            HWND mapHwnd = m_hwnd;
+            bool foldSideBySide = false;
+            if (realFg && realFg != m_hwnd && InputHook::IsVerifiedVrMirrorWindow(realFg)) {
+                mapHwnd = realFg;
+                RECT fgRect = {};
+                if (GetClientRect(realFg, &fgRect) && (fgRect.bottom > fgRect.top)) {
+                    float fgAspect = static_cast<float>(fgRect.right - fgRect.left) /
+                                     static_cast<float>(fgRect.bottom - fgRect.top);
+                    foldSideBySide = (fgAspect > 1.55f); // SteamVR "Both Eyes" side-by-side VR View
+                }
+            }
+
+            if (mapHwnd && GetClientRect(mapHwnd, &clientRect) &&
+                (clientRect.right > clientRect.left) && (clientRect.bottom > clientRect.top)) {
+                POINT clientPt = pt;
+                ScreenToClient(mapHwnd, &clientPt);
+                float u = static_cast<float>(clientPt.x) / static_cast<float>(clientRect.right - clientRect.left);
+                float v = static_cast<float>(clientPt.y) / static_cast<float>(clientRect.bottom - clientRect.top);
+                if (foldSideBySide) {
+                    u = (u >= 0.5f) ? ((u - 0.5f) * 2.0f) : (u * 2.0f);
+                }
+                u = (std::max)(0.0f, (std::min)(1.0f, u));
+                v = (std::max)(0.0f, (std::min)(1.0f, v));
+                io.AddMousePosEvent(u * io.DisplaySize.x, v * io.DisplaySize.y);
+            }
+        }
+
+        const int vks[3] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+        for (int b = 0; b < 3; ++b) {
+            bool down = (GetAsyncKeyState(vks[b]) & 0x8000) != 0;
+            if (down != s_prevMouseDown[b] || !s_wasVisible) {
+                io.AddMouseButtonEvent(b, down);
+                s_prevMouseDown[b] = down;
+            }
+        }
+
+        // Poll keyboard navigation keys so arrow keys / Enter / Space / Tab / Esc always work
+        struct NavKeyMap { int vk; ImGuiKey key; };
+        static constexpr NavKeyMap kNavKeys[8] = {
+            { VK_UP, ImGuiKey_UpArrow },
+            { VK_DOWN, ImGuiKey_DownArrow },
+            { VK_LEFT, ImGuiKey_LeftArrow },
+            { VK_RIGHT, ImGuiKey_RightArrow },
+            { VK_RETURN, ImGuiKey_Enter },
+            { VK_SPACE, ImGuiKey_Space },
+            { VK_TAB, ImGuiKey_Tab },
+            { VK_ESCAPE, ImGuiKey_Escape }
+        };
+        for (int k = 0; k < 8; ++k) {
+            bool down = (GetAsyncKeyState(kNavKeys[k].vk) & 0x8000) != 0;
+            if (down != s_prevNavKeys[k]) {
+                io.AddKeyEvent(kNavKeys[k].key, down);
+                s_prevNavKeys[k] = down;
+            }
+        }
+    } else if (s_wasVisible) {
+        for (int b = 0; b < 3; ++b) {
+            if (s_prevMouseDown[b]) {
+                io.AddMouseButtonEvent(b, false);
+                s_prevMouseDown[b] = false;
+            }
+        }
+        for (int k = 0; k < 8; ++k) s_prevNavKeys[k] = false;
+    }
+    const bool justOpened = m_isVisible && !s_wasVisible;
+    s_wasVisible = m_isVisible;
+
     io.MouseDrawCursor = m_isVisible;
+
+    // Start Dear ImGui frame AFTER DisplaySize & input events are populated!
+    ImGui::NewFrame();
 
     if (!m_isVisible) {
         ImGui::EndFrame();
@@ -256,9 +338,9 @@ void OverlayManager::Render() {
     }
     auto& cfg = cfgManager->GetConfigMutable();
 
-    // Perfectly center the VR menu in the player's direct field of view
-    const float winW = 860.0f;
-    const float winH = 680.0f;
+    // Perfectly center the VR menu inside the active eye/HUD DisplaySize without clipping
+    const float winW = (std::min)(940.0f, (std::max)(600.0f, io.DisplaySize.x - 40.0f));
+    const float winH = (std::min)(760.0f, (std::max)(480.0f, io.DisplaySize.y - 40.0f));
     float posX = (io.DisplaySize.x - winW) * 0.5f;
     float posY = (io.DisplaySize.y - winH) * 0.5f;
     if (posX < 10.0f) posX = 10.0f;
@@ -266,22 +348,34 @@ void OverlayManager::Render() {
 
     ImGui::SetNextWindowPos(ImVec2(posX, posY), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(winW, winH), ImGuiCond_Always);
+    if (justOpened) {
+        ImGui::SetNextWindowFocus();
+    }
 
     ImGuiWindowFlags winFlags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
 
-    if (ImGui::Begin("NexVR  |  In-Headset VR Dashboard", &m_isVisible, winFlags)) {
-        // Top status badge
-        ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "NexVR Engine Active");
+    if (ImGui::Begin("Stereix Engine  |  In-Headset VR Dashboard", &m_isVisible, winFlags)) {
+        auto* vrOrch = SubsystemContext::Get().GetVrOrchestrator();
+        const VrTelemetrySnapshot tel = vrOrch ? vrOrch->GetTelemetrySnapshot() : VrTelemetrySnapshot{};
+
+        // Top status badge (truthful active tier & runtime)
+        ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Stereix Engine");
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "  ● Full 3D Stereo VR");
+        ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "  |  %s", VrSessionOrchestrator::StereoTierName(tel.activeStereoTier));
         ImGui::SameLine();
         ImGui::TextDisabled("  |  Close: B / L3+R3 / HOME");
+        if (tel.dlssFrameGenWarning) {
+            ImGui::TextColored(ImVec4(1.00f, 0.65f, 0.15f, 1.0f),
+                "WARNING: DLSS Frame Generation detected — disable Frame Gen in-game for stable VR pacing.");
+        }
 
         ImGui::Spacing();
 
+        // Scrollable body region so the bottom action bar is ALWAYS pinned and never clipped!
+        if (ImGui::BeginChild("StereixTabBody", ImVec2(0.0f, -68.0f), false)) {
         if (ImGui::BeginTabBar("NexVRMainTabs")) {
             // TAB 1: Launcher VR Settings (Bidirectionally synced with vrinject.json)
-            if (ImGui::BeginTabItem("  VR Settings  ")) {
+            if (ImGui::BeginTabItem(" VR Settings ")) {
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Display & Graphics");
                 ImGui::Separator();
@@ -367,7 +461,7 @@ void OverlayManager::Render() {
             }
 
             // TAB 2: 3D Depth & Comfort
-            if (ImGui::BeginTabItem("  3D Depth & Comfort  ")) {
+            if (ImGui::BeginTabItem(" 3D Depth ")) {
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Stereoscopic Depth Controls");
                 ImGui::Separator();
@@ -483,7 +577,103 @@ void OverlayManager::Render() {
             }
 
             // TAB: Comfort & HUD (P0.2 / P1.1 / P1.2 / P2)
-            if (ImGui::BeginTabItem("  Comfort & HUD  ")) {
+            if (ImGui::BeginTabItem(" Comfort & HUD ")) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Custom VR HUD & Original Game HUD Visibility");
+                ImGui::Separator();
+
+                bool showVrHud = cfg.showVrHud;
+                if (ImGui::Checkbox("Show Custom VR HUD (Default ON) [F9 / L-Grip+L3]", &showVrHud)) {
+                    cfg.showVrHud = showVrHud;
+                    cfgManager->Save();
+                }
+                if (vrOrch) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(vrOrch->IsVrHudToggleActive() ? "Hide VR HUD Now" : "Show VR HUD Now")) {
+                        vrOrch->ToggleVrHud();
+                    }
+                }
+
+                bool hideOrigHud = cfg.hideOriginalHud;
+                if (ImGui::Checkbox("Hide Original PC HUD (Only When Selective Separation Verified)", &hideOrigHud)) {
+                    cfg.hideOriginalHud = hideOrigHud;
+                    cfgManager->Save();
+                }
+                if (vrOrch) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(vrOrch->IsOriginalHudHideRequested() ? "Show Original HUD" : "Hide Original HUD")) {
+                        vrOrch->ToggleOriginalHud();
+                    }
+                    if (!tel.hudSeparationVerified) {
+                        ImGui::TextDisabled("Status: Original PC HUD preserved untouched (selective isolation not yet verified for this title).");
+                    } else {
+                        ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f),
+                            "Status: Original PC HUD %s (selective isolation & restoration verified).",
+                            tel.originalHudHidden ? "HIDDEN" : "VISIBLE");
+                    }
+                }
+
+                float hudDeadzone = cfg.hudYawDeadzoneDeg;
+                ImGui::Text("HUD Lazy-Follow Deadzone: %.0f deg", hudDeadzone);
+                if (ImGui::SliderFloat("##hudDeadzone", &hudDeadzone, 15.0f, 90.0f, "%.0f deg")) {
+                    cfg.hudYawDeadzoneDeg = hudDeadzone;
+                    cfgManager->Save();
+                }
+                float hudScaleVal = cfg.hudScale;
+                ImGui::Text("VR HUD Scale: %.2fx", hudScaleVal);
+                if (ImGui::SliderFloat("##hudScale", &hudScaleVal, 0.65f, 1.35f, "%.2fx")) {
+                    cfg.hudScale = hudScaleVal;
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    cfgManager->Save();
+                }
+
+                float hudOpacityVal = cfg.hudOpacity;
+                ImGui::Text("VR HUD Opacity: %.0f%%", hudOpacityVal * 100.0f);
+                if (ImGui::SliderFloat("##hudOpacity", &hudOpacityVal, 0.25f, 1.0f, "%.2f")) {
+                    cfg.hudOpacity = hudOpacityVal;
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    cfgManager->Save();
+                }
+
+                float panBiasPct = cfg.horizontalPanBias * 100.0f;
+                ImGui::Text("Character Framing Pan: %+.1f%%", panBiasPct);
+                if (ImGui::SliderFloat("##panBias", &panBiasPct, -15.0f, 15.0f, "%+.1f%%")) {
+                    cfg.horizontalPanBias = panBiasPct * 0.01f;
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    cfgManager->Save();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Center 0%##btnPanZero")) {
+                    cfg.horizontalPanBias = 0.0f;
+                    cfgManager->Save();
+                }
+                ImGui::TextDisabled("Centers over-the-shoulder characters in Full-FOV VR; set 0%% for First-Person view.");
+
+                if (vrOrch) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "First-Person VR & Katana Viewmodel");
+                    if (ImGui::Button("Cycle FPP Camera [F5]")) {
+                        const_cast<VrSessionOrchestrator*>(vrOrch)->CycleFirstPersonCamera();
+                    }
+                    ImGui::SameLine();
+                    ImGui::Text("Mode: %s", DataSpaceCameraAdapter::PresetName(vrOrch->GetFirstPersonPreset()));
+                    bool vmOn = vrOrch->IsFppViewmodelEnabled();
+                    if (ImGui::Checkbox("Render STEREIX 3D Katana & Hands Viewmodel [F4]", &vmOn)) {
+                        const_cast<VrSessionOrchestrator*>(vrOrch)->ToggleFppViewmodel();
+                    }
+                    ImGui::TextDisabled("FPP Katana renders in true per-eye 3D stereo when external skeletal culling is unavailable.");
+                }
+
+                bool autoMenu = cfg.autoTheaterMode;
+                if (ImGui::Checkbox("Auto Curved Pause & Main Menu Screen [F8 Peek]", &autoMenu)) {
+                    cfg.autoTheaterMode = autoMenu;
+                    cfgManager->Save();
+                }
+                ImGui::TextDisabled("Automatically zooms out to a curved floating 16:9 screen when menus/cursor open (zero cropped options).");
+
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Floating Curved HUD");
                 ImGui::Separator();
@@ -612,30 +802,35 @@ void OverlayManager::Render() {
                         cfg.horizonLockStrength = hStr;
                         cfgManager->Save();
                     }
-                    ImGui::TextDisabled("100% = fully locked horizon, lower values allow subtle roll.");
+                    ImGui::TextDisabled("100%% = fully locked horizon, lower values allow subtle roll.");
                 }
 
                 ImGui::EndTabItem();
             }
 
             // TAB 2: Performance & Graphics
-            if (ImGui::BeginTabItem("  Graphics & Performance  ")) {
+            if (ImGui::BeginTabItem(" Performance ")) {
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Resolution & Quality");
                 ImGui::Separator();
 
-                float resScale = cfg.resolutionScale;
+                static float s_pendingResScale = -1.0f;
+                if (s_pendingResScale < 0.0f) s_pendingResScale = cfg.resolutionScale;
+                float resScale = s_pendingResScale;
                 ImGui::Text("VR Render Sharpness: %.0f%%", resScale * 100.0f);
-                if (ImGui::SliderFloat("##resScale", &resScale, 0.70f, 1.50f, "%.2fx")) {
-                    cfg.resolutionScale = resScale;
+                ImGui::SliderFloat("##resScale", &resScale, 0.70f, 1.50f, "%.2fx");
+                s_pendingResScale = resScale;
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    cfg.resolutionScale = s_pendingResScale;
                     cfgManager->Save();
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Reset 100%")) {
+                    s_pendingResScale = 1.0f;
                     cfg.resolutionScale = 1.0f;
                     cfgManager->Save();
                 }
-                ImGui::TextDisabled("Adjust render resolution. 100% is balanced, 120%+ is ultra sharp on high-end GPUs.");
+                ImGui::TextDisabled("Adjust render resolution. 100%% is balanced, 120%%+ is ultra sharp on high-end GPUs.");
 
                 ImGui::Spacing();
 
@@ -647,20 +842,42 @@ void OverlayManager::Render() {
                 ImGui::TextDisabled("Fills newly revealed background pixels during head movement to eliminate edge shimmering.");
 
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Live Headset Telemetry");
+                ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Live Headset, Stereo Tier & VRAM Telemetry");
                 ImGui::Separator();
 
-                float fps = io.Framerate > 0.0f ? io.Framerate : 90.0f;
+                ImGui::Text("OpenXR Runtime: %s  |  Headset: %s", tel.activeOpenXrRuntime.c_str(), tel.activeSystemName.c_str());
+                ImGui::Text("Controller Profile: %s", tel.activeInteractionProfile.c_str());
+                ImGui::Text("Recommended Eye: %ux%u  |  Active Refresh: %.1f Hz (Target: %d Hz)",
+                            tel.recommendedEyeWidth, tel.recommendedEyeHeight, tel.activeRefreshHz, cfg.targetRefreshHz);
+                ImGui::Text("Active Stereo Tier: %s", VrSessionOrchestrator::StereoTierName(tel.activeStereoTier));
+                ImGui::Text("Camera Control: %s", VrSessionOrchestrator::CameraModeName(tel.activeCameraMode));
+                ImGui::Text("Dedicated VRAM: %.1f / %.1f MB  |  Shared VRAM: %.1f MB",
+                            static_cast<double>(tel.dedicatedVramUsageBytes) / (1024.0 * 1024.0),
+                            static_cast<double>(tel.dedicatedVramBudgetBytes) / (1024.0 * 1024.0),
+                            static_cast<double>(tel.sharedVramUsageBytes) / (1024.0 * 1024.0));
+
+                float targetMs = (cfg.targetRefreshHz > 0) ? (1000.0f / static_cast<float>(cfg.targetRefreshHz)) : 13.89f;
+                float fps = io.Framerate > 0.0f ? io.Framerate : static_cast<float>(cfg.targetRefreshHz);
                 float ms = 1000.0f / fps;
-                ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "Framerate: %.1f FPS  |  Frame Time: %.2f ms (Target: 11.1 ms)", fps, ms);
-                ImGui::ProgressBar(ms / 11.1f, ImVec2(-1, 24), "Frame Budget");
-                ImGui::TextDisabled("DirectX 12 stereo injection pipeline running smoothly on GPU.");
+                ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f),
+                    "Framerate: %.1f FPS  |  CPU Frame: %.2f ms  |  GPU Stereo Pass: %.2f ms (Target: %.2f ms)",
+                    fps, tel.cpuFrameMs > 0.0f ? tel.cpuFrameMs : ms, tel.gpuStereoPassMs, targetMs);
+                ImGui::ProgressBar(ms / targetMs, ImVec2(-1, 24), "Frame Budget");
+
+                ImGui::Spacing();
+                ImGui::Text("Target Refresh Rate:");
+                ImGui::SameLine();
+                if (ImGui::Button("72 Hz (Recommended)")) { cfg.targetRefreshHz = 72; cfgManager->Save(); }
+                ImGui::SameLine();
+                if (ImGui::Button("80 Hz")) { cfg.targetRefreshHz = 80; cfgManager->Save(); }
+                ImGui::SameLine();
+                if (ImGui::Button("90 Hz")) { cfg.targetRefreshHz = 90; cfgManager->Save(); }
 
                 ImGui::EndTabItem();
             }
 
             // TAB 4: Controls & Help
-            if (ImGui::BeginTabItem("  Controls & Shortcuts  ")) {
+            if (ImGui::BeginTabItem(" Controls ")) {
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Quick Controls & Shortcuts");
                 ImGui::Separator();
@@ -710,6 +927,8 @@ void OverlayManager::Render() {
 
             ImGui::EndTabBar();
         }
+        }
+        ImGui::EndChild();
 
         // Bottom Action Bar (Pinned and visible from every tab)
         ImGui::Spacing();
@@ -724,7 +943,7 @@ void OverlayManager::Render() {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.55f, 0.22f, 0.28f, 0.95f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.25f, 0.32f, 1.00f));
 
-        if (ImGui::Button("  ↺  Reset to Recommended Defaults  ", ImVec2(btnWidth, 46))) {
+        if (ImGui::Button("  Reset to Recommended Defaults  ", ImVec2(btnWidth, 46))) {
             cfg.ipd = 0.064f;
             cfg.convergence = 10.0f;
             cfg.vrScaleFactor = 100.0f;
@@ -759,7 +978,7 @@ void OverlayManager::Render() {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.08f, 0.58f, 0.95f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.00f, 0.75f, 1.00f, 1.00f));
 
-        if (ImGui::Button("  ▶  Resume Game (B / L3+R3 / HOME)  ", ImVec2(btnWidth, 46))) {
+        if (ImGui::Button("  Resume Game (B / L3+R3 / HOME)  ", ImVec2(btnWidth, 46))) {
             m_isVisible = false;
         }
 

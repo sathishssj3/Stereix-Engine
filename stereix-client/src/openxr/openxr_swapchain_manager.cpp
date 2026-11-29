@@ -34,7 +34,7 @@ bool OpenXRSwapchainManager::CreateSwapchain(XrSession session, int64_t format, 
     createInfo.mipCount = 1;
     createInfo.faceCount = 1;
     createInfo.sampleCount = 1;
-    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
 
     XrResult res = xrCreateSwapchain(session, &createInfo, &outSwapchain);
     if (XR_FAILED(res)) {
@@ -295,9 +295,13 @@ int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsB
         return 43; // fallback: VK_FORMAT_R8G8B8A8_SRGB
     } else {
         std::vector<int64_t> familyPreference;
-        if (gameFormat == 28 || gameFormat == 29) {
+        if (gameFormat == 29) {
+            familyPreference = {29, 28};
+        } else if (gameFormat == 28) {
             familyPreference = {28, 29};
-        } else if (gameFormat == 87 || gameFormat == 91) {
+        } else if (gameFormat == 91) {
+            familyPreference = {91, 87};
+        } else if (gameFormat == 87) {
             familyPreference = {87, 91};
         } else if (gameFormat == 24) {
             familyPreference = {24};

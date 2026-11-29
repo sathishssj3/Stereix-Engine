@@ -27,9 +27,9 @@ TEST(Dx12ResizeAndQueueCaptureTest, ScopedCaptureSuppressionNestingAndReset) {
 }
 
 TEST(Dx12ResizeAndQueueCaptureTest, StereoResourceManagerRingBufferAndNullFenceHandleResize) {
-    // HIGH-08: Ring buffer constants and null-safe HandleResize when fence manager is absent
+    // HIGH-08: Ring buffer constants (1 CBV + 3 SRV [Color, Depth, UiOverlay] + 2 UAV = 6) and null-safe HandleResize
     EXPECT_EQ(DX12StereoResourceManager::MAX_FRAMES_IN_FLIGHT, 3u);
-    EXPECT_EQ(DX12StereoResourceManager::DESCRIPTORS_PER_FRAME, 5u);
+    EXPECT_EQ(DX12StereoResourceManager::DESCRIPTORS_PER_FRAME, 6u);
 
     DX12StereoResourceManager mgr;
     EXPECT_FALSE(mgr.HandleResize(1920, 1080));

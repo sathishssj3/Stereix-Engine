@@ -13,7 +13,8 @@ enum class EngineType {
     Unknown,
     UnrealEngine4,
     UnrealEngine5,
-    Unity
+    Unity,
+    REEngine
 };
 
 struct EngineTuningProfile {

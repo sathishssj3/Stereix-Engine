@@ -37,6 +37,7 @@ public:
     void StopBackgroundCapture();
     void SetTargetHwnd(HWND hwnd);
     HWND GetTargetHwnd() const { return m_targetHwnd.load(std::memory_order_acquire); }
+    HWND GetRealForegroundWindow() const;
     bool IsCaptureActive() const { return m_captureActive; }
 
     // Verifies whether a foreground window belongs to a known VR mirror/compositor process (HIGH-04)
@@ -100,6 +101,7 @@ private:
     void* m_targetSetCursor = nullptr;
     void* m_targetGetRawInputData = nullptr;
     void* m_targetWndProc = nullptr;
+    bool m_wndProcSubclassed = false;
 
     // Background Capture Support
     std::thread m_captureThread;

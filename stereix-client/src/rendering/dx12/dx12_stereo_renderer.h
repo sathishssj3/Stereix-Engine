@@ -10,6 +10,11 @@
 #include "rendering/dx12/dx12_resource_state_tracker.h"
 #include "rendering/dx12/dx12_stereo_resource_manager.h"
 #include "rendering/dx12/dx12_lifecycle_manager.h"
+#include "rendering/dx12/dx12_gpu_profiler.h"
+#include "rendering/dx12/dx12_dred_diagnostics.h"
+#include "rendering/dx12/dx12_osr_reconstructor.h"
+#include "rendering/dx12/dx12_fpp_viewmodel.h"
+#include <memory>
 
 namespace vrinject {
 
@@ -39,18 +44,38 @@ public:
         ID3D12Resource* oxrRightDest = nullptr,
         bool shouldAttemptStereo = true,
         ID3D12Resource* uiMask = nullptr,
-        ID3D12Resource* oxrHudDest = nullptr);
+        ID3D12Resource* oxrHudDest = nullptr,
+        DX12GpuProfiler* gpuProfiler = nullptr,
+        DX12DredDiagnostics* dredDiagnostics = nullptr,
+        DX12OsrReconstructor* osrReconstructor = nullptr,
+        const DX12OsrDispatchParams* osrParams = nullptr,
+        bool* outOsrExecuted = nullptr,
+        bool renderFppViewmodel = false,
+        const VrFramePosePacket* fppPosePacket = nullptr);
+
+    // Returns the latest zero-stall 16-point interior alpha probe result for uiMask.
+    // outOpaqueSamples counts pixels with alpha >= 48/255 (opaque screens + translucent menu backdrops);
+    // outSolidSamples counts pixels with alpha >= 200/255.
+    bool GetLastUiAlphaCoverage(uint32_t& outOpaqueSamples, uint32_t& outSolidSamples, uint32_t& outTotalSamples) const;
 
 private:
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 3;
+    static constexpr uint32_t UI_PROBE_SAMPLE_COUNT = 16;
+    static constexpr UINT64 UI_PROBE_SAMPLE_STRIDE = 512; // D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_commandAllocators[MAX_FRAMES_IN_FLIGHT];
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> m_commandLists[MAX_FRAMES_IN_FLIGHT];
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_uiProbeReadback[MAX_FRAMES_IN_FLIGHT];
+    bool m_uiProbePending[MAX_FRAMES_IN_FLIGHT] = {false, false, false};
+    uint32_t m_lastUiOpaqueSamples = 0;
+    uint32_t m_lastUiSolidSamples = 0;
+    bool m_lastUiProbeValid = false;
     uint64_t m_frameFences[MAX_FRAMES_IN_FLIGHT] = {0, 0, 0};
     uint32_t m_currentFrameIndex = 0;
     bool m_hasPreparedSlot = false;
     uint32_t m_preparedSlotIndex = 0;
     
     mutable std::mutex m_mutex;
+    std::unique_ptr<DX12FppViewmodelRenderer> m_fppViewmodel;
     
     bool m_isDegraded = false;
 };

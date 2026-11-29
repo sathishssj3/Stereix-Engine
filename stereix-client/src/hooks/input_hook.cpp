@@ -68,9 +68,13 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
 
     if (g_OriginalWndProc) {
-        return g_OriginalWndProc(hwnd, msg, wParam, lParam);
+        return CallWindowProcW(g_OriginalWndProc, hwnd, msg, wParam, lParam);
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+HWND InputHook::GetRealForegroundWindow() const {
+    return OriginalGetForegroundWindow ? OriginalGetForegroundWindow() : GetForegroundWindow();
 }
 
 HWND WINAPI HookedGetForegroundWindow() {
@@ -141,8 +145,16 @@ UINT WINAPI HookedGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pD
         UINT res = OriginalGetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
         if (res != (UINT)-1 && pData && uiCommand == RID_INPUT && pcbSize && *pcbSize >= sizeof(RAWINPUT)) {
             RAWINPUT* ri = reinterpret_cast<RAWINPUT*>(pData);
-            if (ri->header.dwType == RIM_TYPEMOUSE && (ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
-                InputHook::GetInstance().RecordPhysicalMouseDelta(ri->data.mouse.lLastX, ri->data.mouse.lLastY);
+            if (ri->header.dwType == RIM_TYPEMOUSE) {
+                if (OverlayManager::GetInstance().IsOverlayVisible()) {
+                    // Prevent raw mouse movement/clicks from leaking into the game while clicking the VR Dashboard
+                    ri->data.mouse.lLastX = 0;
+                    ri->data.mouse.lLastY = 0;
+                    ri->data.mouse.usButtonFlags = 0;
+                    ri->data.mouse.usButtonData = 0;
+                } else if ((ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                    InputHook::GetInstance().RecordPhysicalMouseDelta(ri->data.mouse.lLastX, ri->data.mouse.lLastY);
+                }
             }
         }
         return res;
@@ -265,6 +277,13 @@ void InputHook::Shutdown() {
             target = nullptr;
         }
     };
+    if (m_wndProcSubclassed && g_OriginalWndProc) {
+        HWND hwnd = m_targetHwnd.load(std::memory_order_acquire);
+        if (hwnd && IsWindow(hwnd)) {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_OriginalWndProc));
+        }
+        m_wndProcSubclassed = false;
+    }
     removeHook(m_targetWndProc);
     removeHook(m_targetXInputGetState);
     removeHook(m_targetXInputSetState);
@@ -474,12 +493,20 @@ void InputHook::SetTargetHwnd(HWND hwnd) {
     m_targetHwnd.store(hwnd, std::memory_order_release);
     LOG_DEBUG("InputHook: Target game window HWND set to: %p", hwnd);
     
-    WNDPROC currentWndProc = (WNDPROC)GetWindowLongPtr(hwnd, GWLP_WNDPROC);
-    if (currentWndProc && currentWndProc != (WNDPROC)&HookedWndProc && !g_OriginalWndProc) {
-        if (MH_CreateHook((LPVOID)currentWndProc, (LPVOID)&HookedWndProc, (reinterpret_cast<LPVOID*>(&g_OriginalWndProc))) == MH_OK) {
-            m_targetWndProc = (void*)currentWndProc;
-            MH_EnableHook((LPVOID)currentWndProc);
-            LOG_DEBUG("InputHook: Successfully hooked WndProc via MinHook.");
+    WNDPROC currentWndProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+    if (currentWndProc && currentWndProc != &HookedWndProc && !g_OriginalWndProc) {
+        if (MH_CreateHook(reinterpret_cast<LPVOID>(currentWndProc), reinterpret_cast<LPVOID>(&HookedWndProc), reinterpret_cast<LPVOID*>(&g_OriginalWndProc)) == MH_OK) {
+            m_targetWndProc = reinterpret_cast<void*>(currentWndProc);
+            MH_EnableHook(reinterpret_cast<LPVOID>(currentWndProc));
+            LOG_INFO("InputHook: Hooked WndProc via MinHook (%p).", currentWndProc);
+        } else {
+            // Fallback to Win32 subclassing when MinHook cannot patch short/trampoline WndProcs (e.g. RE Engine / Steam Overlay)
+            WNDPROC prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&HookedWndProc)));
+            if (prev && prev != &HookedWndProc) {
+                g_OriginalWndProc = prev;
+                m_wndProcSubclassed = true;
+                LOG_INFO("InputHook: Subclassed WndProc via SetWindowLongPtrW (%p).", prev);
+            }
         }
     }
 }

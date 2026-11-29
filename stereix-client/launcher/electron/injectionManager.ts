@@ -87,6 +87,83 @@ export function pickPreferredAsset(canonicalPath: string, otaPath: string, minSi
   }
 }
 
+const REFRAMEWORK_RUNTIME_ARTIFACTS = [
+  're2_fw_config.txt',
+  'ref_ui.ini',
+  're2_framework_log.txt',
+  'reframework_accessed_files.txt',
+  'reframework_faulty_files.txt',
+  'reframework_loose_files.txt',
+];
+
+function cleanReEngineLayer2Artifacts(
+  dir: string,
+  ownedFiles: Set<string> | null,
+  opts: { bundledDinputHash?: string; onlyIfOwnedOrMatched?: boolean } = {}
+): number {
+  const bridgeDst = path.join(dir, 'reframework', 'plugins', 'stereix_re_bridge.dll');
+  const hostDst = path.join(dir, 'dinput8.dll');
+  const hasStereixBridge = fs.existsSync(bridgeDst) && !fs.lstatSync(bridgeDst).isSymbolicLink();
+
+  let hasBundledDinput = false;
+  if (opts.bundledDinputHash && fs.existsSync(hostDst)) {
+    try {
+      if (!fs.lstatSync(hostDst).isSymbolicLink()) {
+        const h = crypto.createHash('sha256').update(fs.readFileSync(hostDst)).digest('hex').toLowerCase();
+        hasBundledDinput = (h === opts.bundledDinputHash);
+      }
+    } catch {}
+  }
+
+  const ownsBridge = Boolean(ownedFiles?.has('reframework/plugins/stereix_re_bridge.dll'));
+  const ownsDinput = Boolean(ownedFiles?.has('dinput8.dll'));
+  const ownsFwCfg = Boolean(ownedFiles?.has('re2_fw_config.txt'));
+  const stereixOwned = ownsDinput || ownsBridge || ownsFwCfg || hasStereixBridge || hasBundledDinput;
+  if (opts.onlyIfOwnedOrMatched && !stereixOwned) {
+    return 0;
+  }
+
+  let removed = 0;
+  const safeUnlink = (targetPath: string) => {
+    try {
+      if (fs.existsSync(targetPath) && !fs.lstatSync(targetPath).isSymbolicLink()) {
+        fs.unlinkSync(targetPath);
+        removed++;
+      }
+    } catch {}
+  };
+
+  if (ownsBridge || hasStereixBridge) {
+    safeUnlink(bridgeDst);
+  }
+  if (ownsDinput || hasBundledDinput || hasStereixBridge) {
+    safeUnlink(hostDst);
+  }
+  if (stereixOwned || ownedFiles?.has('re2_fw_config.txt')) {
+    for (const artifactFile of REFRAMEWORK_RUNTIME_ARTIFACTS) {
+      safeUnlink(path.join(dir, artifactFile));
+    }
+  }
+  if (stereixOwned) {
+    for (const subDir of ['_storage_', 'reframework']) {
+      const targetSub = path.join(dir, subDir);
+      try {
+        if (fs.existsSync(targetSub) && !fs.lstatSync(targetSub).isSymbolicLink()) {
+          if (subDir === '_storage_' || hasStereixBridge || ownsBridge) {
+            fs.rmSync(targetSub, { recursive: true, force: true });
+            removed++;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  ownedFiles?.delete('dinput8.dll');
+  ownedFiles?.delete('re2_fw_config.txt');
+  ownedFiles?.delete('reframework/plugins/stereix_re_bridge.dll');
+  return removed;
+}
+
 async function terminatePid(pid: number, force = false): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
   const args = ['/PID', String(pid)];
@@ -767,9 +844,8 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
         }
       }
 
-      for (const [d, owned] of ownershipByDir.entries()) {
-        saveOwnership(d, owned);
-      }
+      // Layer 2 RE Engine adapter deployment/cleanup runs after activeConfig is resolved below
+      // so opt-in gating (enableLayer2Adapter) and stale-artifact cleanup are authoritative.
 
       // Ensure vrinject.json configuration is synchronized across all target binary directories
       const rootConfigPath = path.join(installPath, 'vrinject.json');
@@ -908,12 +984,103 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
             ...(baseProfile.contrast !== undefined ? { contrast: baseProfile.contrast } : (cur.contrast !== undefined ? { contrast: cur.contrast } : {})),
             ...(baseProfile.saturation !== undefined ? { saturation: baseProfile.saturation } : (cur.saturation !== undefined ? { saturation: cur.saturation } : {})),
             ...(baseProfile.brightness !== undefined ? { brightness: baseProfile.brightness } : (cur.brightness !== undefined ? { brightness: cur.brightness } : {})),
+            ...(baseProfile.enableLayer2Adapter !== undefined
+              ? { enableLayer2Adapter: Boolean(baseProfile.enableLayer2Adapter) }
+              : (cur.enableLayer2Adapter !== undefined ? { enableLayer2Adapter: Boolean(cur.enableLayer2Adapter) } : {})),
           };
         } catch {}
       }
 
       delete activeConfig.telemetryOptIn; // M-6: Ensure planted vrinject.json or profile never overrides telemetry consent
       activeSessionConfig = activeConfig;
+
+      // Companion Layer 2 RE Engine adapter gating & stale REFramework cleanup.
+      // Only deploy when activeConfig.enableLayer2Adapter === true (opt-in for verified titles);
+      // otherwise remove any Stereix-deployed REFramework artifacts so protected RE Engine titles
+      // (such as OnimushaWotS tdb_ver=82) do not suffer anti-tamper GPU MMU faults / VEH conflicts.
+      const allowReEngineLayer2 = activeConfig.enableLayer2Adapter === true;
+      const adapterCandidates = [
+        path.join(canonicalBinSourceDir, 'adapters', 'reengine'),
+        path.join(process.resourcesPath, 'adapters', 'reengine'),
+      ];
+      const reAdapterDir = adapterCandidates.find((p) => fs.existsSync(p));
+      let bundledDinputHash = '';
+      if (reAdapterDir) {
+        const bundledDinput = path.join(reAdapterDir, 'dinput8.dll');
+        if (fs.existsSync(bundledDinput)) {
+          try {
+            bundledDinputHash = crypto.createHash('sha256').update(fs.readFileSync(bundledDinput)).digest('hex').toLowerCase();
+          } catch {}
+        }
+      }
+
+      for (const d of targetDirs) {
+        const isReEngineDir =
+          fs.existsSync(path.join(d, 're_chunk_000.pak')) ||
+          fs.existsSync(path.join(d, 'shader.cache2')) ||
+          fs.existsSync(path.join(d, 'piplinelist.bin'));
+        if (!isReEngineDir) continue;
+
+        const owned = ownershipByDir.get(d)!;
+        if (allowReEngineLayer2 && reAdapterDir) {
+          const pluginSrc = path.join(reAdapterDir, 'stereix_re_bridge.dll');
+          if (fs.existsSync(pluginSrc)) {
+            try {
+              const pluginsDir = path.join(d, 'reframework', 'plugins');
+              fs.mkdirSync(pluginsDir, { recursive: true });
+              const pluginDst = path.join(pluginsDir, 'stereix_re_bridge.dll');
+              if (!fs.existsSync(pluginDst) || owned.files.has('reframework/plugins/stereix_re_bridge.dll')) {
+                fs.copyFileSync(pluginSrc, pluginDst);
+                owned.files.add('reframework/plugins/stereix_re_bridge.dll');
+                console.info(`Deployed RE Engine Layer 2 bridge to ${pluginDst}`);
+              }
+            } catch (e) {
+              console.warn(`Could not deploy stereix_re_bridge.dll to ${d}: ${e}`);
+            }
+          }
+
+          const hostSrc = path.join(reAdapterDir, 'dinput8.dll');
+          if (fs.existsSync(hostSrc)) {
+            try {
+              const hostDst = path.join(d, 'dinput8.dll');
+              if (!fs.existsSync(hostDst) || owned.files.has('dinput8.dll')) {
+                fs.copyFileSync(hostSrc, hostDst);
+                owned.files.add('dinput8.dll');
+                console.info(`Deployed RE Engine plugin host dinput8.dll to ${d}`);
+              }
+            } catch (e) {
+              console.warn(`Could not deploy dinput8.dll to ${d}: ${e}`);
+            }
+          }
+
+          const fwCfgDst = path.join(d, 're2_fw_config.txt');
+          if (!fs.existsSync(fwCfgDst)) {
+            try {
+              fs.writeFileSync(
+                fwCfgDst,
+                'REFrameworkConfig_MenuOpen=false\nREFrameworkConfig_RememberMenuState=true\n',
+                'utf-8'
+              );
+              owned.files.add('re2_fw_config.txt');
+            } catch {}
+          }
+        } else {
+          const cleanedCount = cleanReEngineLayer2Artifacts(d, owned.files, {
+            bundledDinputHash,
+            onlyIfOwnedOrMatched: true,
+          });
+          if (cleanedCount > 0) {
+            emitLogLine(
+              event,
+              `[Injector] Cleaned ${cleanedCount} Layer 2 REFramework artifact(s) from ${d} (Layer 1 DX12/OpenXR mode active).`
+            );
+          }
+        }
+      }
+
+      for (const [d, owned] of ownershipByDir.entries()) {
+        saveOwnership(d, owned);
+      }
 
       if (Object.keys(activeConfig).length > 0) {
         try {
@@ -1410,6 +1577,7 @@ ipcMain.handle('inject:uninstall', async (event, id: string) => {
           }
         }
       }
+      removedCount += cleanReEngineLayer2Artifacts(dir, ownedFiles, { onlyIfOwnedOrMatched: true });
       if (fs.existsSync(ownershipManifestPath)) {
         try {
           if (!fs.lstatSync(ownershipManifestPath).isSymbolicLink()) {

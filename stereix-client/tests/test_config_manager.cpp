@@ -184,6 +184,20 @@ TEST_F(ConfigManagerTest, HierarchicalParentDirectoryDiscovery) {
     EXPECT_TRUE(result);
     EXPECT_FLOAT_EQ(config.GetConfig().ipd, 0.075f);
     EXPECT_FLOAT_EQ(config.GetConfig().convergence, 18.0f);
+    EXPECT_FALSE(config.GetConfig().enableLayer2Adapter);
+}
+
+TEST_F(ConfigManagerTest, Layer2AdapterDefaultsOffAndRoundTrips) {
+    vrinject::ConfigManager& config = (*vrinject::SubsystemContext::Get().GetConfig());
+    ASSERT_TRUE(config.Load(testDir.string()));
+    EXPECT_FALSE(config.GetConfig().enableLayer2Adapter);
+
+    config.GetConfigMutable().enableLayer2Adapter = true;
+    ASSERT_TRUE(config.Save());
+
+    vrinject::ConfigManager reloaded;
+    ASSERT_TRUE(reloaded.Load(testDir.string()));
+    EXPECT_TRUE(reloaded.GetConfig().enableLayer2Adapter);
 }
 
 TEST_F(ConfigManagerTest, PerGameEngineProfileOverrides) {

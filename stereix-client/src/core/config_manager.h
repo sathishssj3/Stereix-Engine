@@ -57,6 +57,20 @@ struct VRConfig {
     // P2: 6DOF Camera Decoupling & Horizon Lock
     bool horizonLock = false;             // Lock camera roll to gravity (stabilize horizon)
     float horizonLockStrength = 0.85f;    // Blend factor for roll dampening [0, 1]
+
+    // Milestone 1: Universal VR Foundation controls (synced with Launcher TS)
+    std::string stereoModePreference = "Auto"; // "Auto", "NativeDualEye", "AER", "OSR", "DepthReproj", "MonoTheater"
+    int targetRefreshHz = 72;                  // Locked stability target (72 / 80 / 90 Hz)
+    bool showVrHud = true;                     // Custom VR HUD default ON
+    bool hideOriginalHud = true;               // Hide PC HUD ONLY when selective isolation+restore is verified
+    float hudScale = 1.0f;                     // Custom VR HUD size multiplier [0.5, 2.0]
+    float hudOpacity = 0.92f;                  // Custom VR HUD opacity [0.1, 1.0]
+    float hudYawDeadzoneDeg = 60.0f;           // Lazy-follow yaw deadzone cone [15, 90 deg]
+    bool autoTheaterMode = true;               // Multi-signal automatic Theater fallback (menus/cutscenes)
+    float horizontalPanBias = 0.0f;            // Optional horizontal pan offset in Full-FOV gameplay [-0.18, 0.18]
+    bool seatedMode = true;                    // LOCAL (seated) vs STAGE (standing) reference space
+    bool enableDredDiagnostics = false;        // Opt-in DX12 DRED breadcrumbs/page-fault diagnostics
+    bool enableLayer2Adapter = false;          // Opt-in Layer 2 engine adapter deployment (verified titles only)
 };
 
 class ConfigManager {

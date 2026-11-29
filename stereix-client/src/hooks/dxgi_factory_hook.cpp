@@ -9,6 +9,8 @@
 #include "heuristics/depth_lock_manager.h"
 #include "heuristics/depth_candidate_collector.h"
 #include "rendering/dx12/dx12_descriptor_tracker.h"
+#include "rendering/dx12/dx12_command_state_tracker.h"
+#include "rendering/dx12/dx12_ui_surface_tracker.h"
 #include <atomic>
 #include <mutex>
 
@@ -52,11 +54,31 @@ HRESULT __stdcall hkCreateSwapChain(IDXGIFactory* pFactory, IUnknown* pDevice, D
         return OriginalCreateSwapChain(pFactory, pDevice, pDesc, ppSwapChain);
     }
 
+    // Extract DX12 device identity (if any) before resetting swapchain so device-scoped
+    // DSV descriptors & barrier states survive same-device swapchain recreations (e.g. RE Engine).
+    Microsoft::WRL::ComPtr<ID3D12Device> incomingDx12Device;
+    if (pDevice) {
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> probeQueue;
+        if (SUCCEEDED(pDevice->QueryInterface(__uuidof(ID3D12CommandQueue), (void**)&probeQueue)) && probeQueue) {
+            probeQueue->GetDevice(IID_PPV_ARGS(&incomingDx12Device));
+        } else {
+            pDevice->QueryInterface(IID_PPV_ARGS(&incomingDx12Device));
+        }
+    }
+
     // Release any existing swapchain references held by the engine so DXGI can destroy the previous swapchain
     vrinject::Dx12LifecycleManager::Get().ResetSwapchain();
     vrinject::Dx11LifecycleManager::Get().ResetSwapchain();
     vrinject::DX11Hook::InvalidateCachedSwapchain();
-    vrinject::Dx12DescriptorTracker::Get().Clear();
+    if (vrinject::Dx12DescriptorTracker::Get().ClearIfDeviceChanged(incomingDx12Device.Get())) {
+        vrinject::DX12BarrierBridge::Clear();
+        vrinject::DX12UiSurfaceBridge::ClearIfDeviceChanged(incomingDx12Device.Get());
+        LOG_INFO("DXGIFactoryHook: CreateSwapChain on new ID3D12Device %p — cleared stale DSV, RTV & barrier trackers.", incomingDx12Device.Get());
+    } else {
+        vrinject::DX12UiSurfaceBridge::ClearIfDeviceChanged(incomingDx12Device.Get());
+        LOG_INFO("DXGIFactoryHook: CreateSwapChain on same ID3D12Device %p — preserved %zu tracked DSV descriptors.",
+                 incomingDx12Device.Get(), vrinject::Dx12DescriptorTracker::Get().GetTrackedDescriptorCount());
+    }
     auto* depthCollector = vrinject::SubsystemContext::Get().GetDepthCandidateCollector();
     if (depthCollector) {
         depthCollector->Clear();
@@ -115,11 +137,31 @@ HRESULT __stdcall hkCreateSwapChainForHwnd(IDXGIFactory2* pFactory, IUnknown* pD
         return OriginalCreateSwapChainForHwnd(pFactory, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     }
 
+    // Extract DX12 device identity (if any) before resetting swapchain so device-scoped
+    // DSV descriptors & barrier states survive same-device swapchain recreations (e.g. RE Engine).
+    Microsoft::WRL::ComPtr<ID3D12Device> incomingDx12Device;
+    if (pDevice) {
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> probeQueue;
+        if (SUCCEEDED(pDevice->QueryInterface(__uuidof(ID3D12CommandQueue), (void**)&probeQueue)) && probeQueue) {
+            probeQueue->GetDevice(IID_PPV_ARGS(&incomingDx12Device));
+        } else {
+            pDevice->QueryInterface(IID_PPV_ARGS(&incomingDx12Device));
+        }
+    }
+
     // Release any existing swapchain references held by the engine so DXGI can destroy the previous swapchain
     vrinject::Dx12LifecycleManager::Get().ResetSwapchain();
     vrinject::Dx11LifecycleManager::Get().ResetSwapchain();
     vrinject::DX11Hook::InvalidateCachedSwapchain();
-    vrinject::Dx12DescriptorTracker::Get().Clear();
+    if (vrinject::Dx12DescriptorTracker::Get().ClearIfDeviceChanged(incomingDx12Device.Get())) {
+        vrinject::DX12BarrierBridge::Clear();
+        vrinject::DX12UiSurfaceBridge::ClearIfDeviceChanged(incomingDx12Device.Get());
+        LOG_INFO("DXGIFactoryHook: CreateSwapChain on new ID3D12Device %p — cleared stale DSV, RTV & barrier trackers.", incomingDx12Device.Get());
+    } else {
+        vrinject::DX12UiSurfaceBridge::ClearIfDeviceChanged(incomingDx12Device.Get());
+        LOG_INFO("DXGIFactoryHook: CreateSwapChain on same ID3D12Device %p — preserved %zu tracked DSV descriptors.",
+                 incomingDx12Device.Get(), vrinject::Dx12DescriptorTracker::Get().GetTrackedDescriptorCount());
+    }
     auto* depthCollector = vrinject::SubsystemContext::Get().GetDepthCandidateCollector();
     if (depthCollector) {
         depthCollector->Clear();

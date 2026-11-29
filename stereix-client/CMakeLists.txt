@@ -138,6 +138,7 @@ if(MSVC)
 endif()
 
 target_include_directories(vrinject PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${MINHOOK_INCLUDE_DIR}
     ${ONNXRUNTIME_INCLUDE_DIR}
@@ -260,6 +261,9 @@ add_library(NexVRCore STATIC
     ${IMGUI_SOURCES}
 )
 
+target_include_directories(NexVRCore PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
 target_include_directories(NexVRCore PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${MINHOOK_INCLUDE_DIR}
@@ -280,5 +284,40 @@ add_executable(test_openxr_harness ${CMAKE_CURRENT_SOURCE_DIR}/tests/harness/tes
 target_include_directories(test_openxr_harness PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR} ${GTEST_INCLUDE_DIRS} ${OPENXR_INCLUDE_DIR} ${MINHOOK_INCLUDE_DIR} ${Vulkan_INCLUDE_DIRS})
 target_link_libraries(test_openxr_harness PRIVATE NexVRCore d3d11 gtest_main)
 add_test(NAME test_openxr_harness COMMAND test_openxr_harness)
+
+# M0 Foundational Standalone VR Testbed (non-shipping executable; excluded from installer/OTA)
+add_executable(stereix_vr_testbed ${CMAKE_CURRENT_SOURCE_DIR}/tests/testbed/stereix_vr_testbed.cpp)
+target_include_directories(stereix_vr_testbed PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${OPENXR_INCLUDE_DIR}
+    ${JSON_INCLUDE_DIR}
+)
+target_link_libraries(stereix_vr_testbed PRIVATE NexVRCore d3d12 dxgi openxr_loader Vulkan::Vulkan)
+add_dependencies(stereix_vr_testbed compile_shaders copy_shaders_for_dx12)
+
+# Stereix Layer 2 RE Engine companion adapter plugin (loaded by optional RE Engine host)
+add_library(stereix_re_bridge SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/reengine/stereix_re_bridge.cpp
+)
+target_include_directories(stereix_re_bridge PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/reengine
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/reengine/include
+)
+target_compile_definitions(stereix_re_bridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+set_target_properties(stereix_re_bridge PROPERTIES
+    OUTPUT_NAME "stereix_re_bridge"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/adapters/reengine"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/adapters/reengine"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/adapters/reengine"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}/bin/adapters/reengine"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}/bin/adapters/reengine"
+)
+add_custom_command(TARGET stereix_re_bridge POST_BUILD
+    COMMAND powershell -NonInteractive -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_BINARY_DIR}/sign_target.ps1" "$<TARGET_FILE:stereix_re_bridge>"
+    COMMENT "Signing stereix_re_bridge.dll"
+)
 
 include(cmake/Testing.cmake)

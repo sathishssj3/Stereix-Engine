@@ -19,6 +19,7 @@ struct MemoryMatrixCandidate {
     bool isDoublePrecision = false;
     bool isViewMatrix = false;
     bool isProjectionMatrix = false;
+    bool isCompact3x4 = false;
 };
 
 class PageScanner {
@@ -42,12 +43,14 @@ public:
     static bool IsValidProjectionMatrixFloat(const float* mat, float targetFov = 90.0f);
     static bool IsValidProjectionMatrixDouble(const double* mat, float targetFov = 90.0f);
     static bool IsValidViewMatrixFloat(const float* mat);
+    static bool IsValidCompact3x4ViewFloat(const float* mat12);
     static bool IsValidViewMatrixDouble(const double* mat);
 
-    // Called by FrameCoordinator when camera tracking is locked/lost.
+    // Called by FrameCoordinator when data-space camera tracking is locked/lost.
     // These control the adaptive sleep to avoid 2+ GB memory bus contention.
     void NotifyCameraLocked();
     void NotifyCameraLost();
+    void RequestRescan();
 
     PageScanner() = default;
     ~PageScanner() { StopDynamicScan(); }
@@ -81,6 +84,7 @@ private:
 
     // Completed sweep counter — after enough sweeps with a lock, scanner retires permanently.
     std::atomic<uint32_t> m_completedSweeps{0};
+    std::atomic<bool> m_explicitRescanRequested{false};
 
     std::mutex m_candidatesMutex;
     std::vector<MemoryMatrixCandidate> m_cachedCandidates;

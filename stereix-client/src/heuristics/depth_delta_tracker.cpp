@@ -15,6 +15,7 @@ void DepthDeltaTracker::Track(DepthCandidate& candidate, uint64_t currentFrame) 
         if (framesSinceSeen > 5) {
             candidate.temporalStabilityScore = 0.0f; // Stale
             candidate.valid = false; // Destroyed or inactive depth buffer - disqualify from selection
+            candidate.rejectionReason = "stale_frames";
         } else {
             candidate.temporalStabilityScore = 1.0f - (static_cast<float>(framesSinceSeen) / 10.0f);
         }

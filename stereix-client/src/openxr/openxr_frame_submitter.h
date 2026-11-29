@@ -76,6 +76,7 @@ public:
 
     SubmitterState GetState() const { return state_; }
     void ResetState() { state_ = SubmitterState::WAIT_FRAME; }
+    XrTime GetPredictedDisplayTime() const { return currentFrameState_.predictedDisplayTime; }
 
     // Non-blocking shutdown signal so FrameCoordinator can destroy the OpenXR session
     // (unblocking any active xrWaitFrame) before joining the pacing thread (HIGH-09).
@@ -101,13 +102,20 @@ public:
 
     void SetHudQuad(XrSwapchain swapchain, uint32_t width, uint32_t height, float distance = 0.95f, float sizeX = 1.2f, float sizeY = 0.675f);
     void SetHudQuadAnchored(XrSwapchain swapchain, uint32_t width, uint32_t height, const XrPosef& headPose, bool recenter, float distance = 1.45f, float sizeX = 1.35f, float sizeY = 0.76f);
+    void SetHudQuadPose(XrSwapchain swapchain, uint32_t width, uint32_t height, const XrPosef& pose, float sizeX, float sizeY);
     void ClearHudQuad();
     const HudQuadConfig& GetHudQuadConfig() const { return hudQuadConfig_; }
 
     void SetCinemaQuad(bool enabled, float distance = 2.5f, float width = 1920.0f, float height = 1080.0f);
+    void SetCinemaQuadPose(bool enabled, const XrPosef& pose, float sizeX, float sizeY);
     void RequestCinemaRecenter();
     void RecenterCinemaQuad(const XrPosef& headPose);
     const CinemaQuadConfig& GetCinemaQuadConfig() const { return cinemaQuadConfig_; }
+
+    // True when the active OpenXR runtime rejected multi-layer Quad submission (e.g. wedged SteamVR overlay)
+    // and we automatically fell back to Projection-only (layers=1) with in-shader stereo 3D HUD/Menu rendering.
+    bool IsQuadLayerFallbackActive() const { return quadLayerFallbackActive_; }
+    void ResetQuadLayerFallback() { quadLayerFallbackActive_ = false; }
 
 private:
     bool LocateViews(XrSession session, XrSpace referenceSpace, 
@@ -150,6 +158,7 @@ private:
     bool pacingInFlight_ = false;
     bool pacingFrameReady_ = false;
     bool pacingFailed_ = false;
+    bool quadLayerFallbackActive_ = false;
 };
 
 } // namespace openxr

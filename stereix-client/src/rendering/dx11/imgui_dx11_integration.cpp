@@ -131,11 +131,15 @@ void ImGuiDX11Integration::Render(ID3D11Device* device, ID3D11DeviceContext* con
     vp.TopLeftY = 0.0f;
     context->RSSetViewports(1, &vp);
 
-    // Generate ImGui DrawData EXACTLY ONCE per frame
+    // Generate ImGui DrawData EXACTLY ONCE per frame at exact eye render-target dimensions
+    OverlayManager::GetInstance().SetRenderTargetSize(
+        static_cast<float>(texDesc.Width),
+        static_cast<float>(texDesc.Height));
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
 
     OverlayManager::GetInstance().Render();
+    OverlayManager::GetInstance().ClearRenderTargetSize();
 
     // Stereoscopic Convergence (direct eye-buffer fallback when HUD Quad layer is unavailable):
     // Note: ImGui_ImplDX11_RenderDrawData overwrites RSSetViewports to TopLeftX=0 internally,

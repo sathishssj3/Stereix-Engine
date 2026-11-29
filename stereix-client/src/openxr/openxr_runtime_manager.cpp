@@ -1,4 +1,7 @@
 #include "openxr/openxr_runtime_manager.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <iostream>
 #include <vector>
 #include "core/logger.h"
@@ -53,10 +56,40 @@ bool OpenXRRuntimeManager::CreateInstance(const std::string& appName, GraphicsBa
         extensions.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
     }
 
+    // Enumerate runtime-advertised extensions and opt-in ONLY to supported optional layers/refresh-rate
+    depthLayerSupported_ = false;
+    cylinderLayerSupported_ = false;
+    displayRefreshRateSupported_ = false;
+
+    uint32_t extCount = 0;
+    if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr)) && extCount > 0) {
+        std::vector<XrExtensionProperties> availExts(extCount, {XR_TYPE_EXTENSION_PROPERTIES});
+        if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, availExts.data()))) {
+            auto hasExt = [&](const char* name) {
+                for (const auto& ep : availExts) {
+                    if (std::strcmp(ep.extensionName, name) == 0) return true;
+                }
+                return false;
+            };
+            if (hasExt(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) {
+                extensions.push_back(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+                depthLayerSupported_ = true;
+            }
+            if (hasExt(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) {
+                extensions.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+                cylinderLayerSupported_ = true;
+            }
+            if (hasExt(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) {
+                extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+                displayRefreshRateSupported_ = true;
+            }
+        }
+    }
+
     XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
     strncpy_s(createInfo.applicationInfo.applicationName, appName.c_str(), XR_MAX_APPLICATION_NAME_SIZE - 1);
     createInfo.applicationInfo.applicationVersion = 1;
-    strncpy_s(createInfo.applicationInfo.engineName, "NexVR", XR_MAX_ENGINE_NAME_SIZE - 1);
+    strncpy_s(createInfo.applicationInfo.engineName, "Stereix Engine", XR_MAX_ENGINE_NAME_SIZE - 1);
     createInfo.applicationInfo.engineVersion = 1;
     createInfo.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
     createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -67,7 +100,22 @@ bool OpenXRRuntimeManager::CreateInstance(const std::string& appName, GraphicsBa
         LOG_ERROR("OpenXR: xrCreateInstance failed with result %d", (int)res);
         return false;
     }
-    LOG_INFO("OpenXR: xrCreateInstance succeeded (instance=%p)", (void*)instance_);
+
+    // Query and log live OpenXR runtime identity (e.g. VDXR, SteamVR, Oculus)
+    XrInstanceProperties instProps{XR_TYPE_INSTANCE_PROPERTIES};
+    if (XR_SUCCEEDED(xrGetInstanceProperties(instance_, &instProps))) {
+        runtimeName_ = instProps.runtimeName;
+        LOG_INFO("OpenXR: Active Runtime = '%s' (v%u.%u.%u) | OptionalExts: depth=%d cylinder=%d fbRefresh=%d",
+                 runtimeName_.c_str(),
+                 XR_VERSION_MAJOR(instProps.runtimeVersion),
+                 XR_VERSION_MINOR(instProps.runtimeVersion),
+                 XR_VERSION_PATCH(instProps.runtimeVersion),
+                 depthLayerSupported_ ? 1 : 0,
+                 cylinderLayerSupported_ ? 1 : 0,
+                 displayRefreshRateSupported_ ? 1 : 0);
+    } else {
+        LOG_INFO("OpenXR: xrCreateInstance succeeded (instance=%p)", (void*)instance_);
+    }
     return true;
 }
 
@@ -80,8 +128,28 @@ bool OpenXRRuntimeManager::GetSystem() {
         LOG_ERROR("OpenXR: xrGetSystem failed with result %d", (int)res);
         return false;
     }
-    LOG_INFO("OpenXR: xrGetSystem succeeded (systemId=%llu)", (unsigned long long)systemId_);
+    QuerySystemCapabilities();
+    LOG_INFO("OpenXR: xrGetSystem succeeded (systemId=%llu, HMD='%s', RecommendedEye=%ux%u)",
+             (unsigned long long)systemId_, systemName_.c_str(), recommendedEyeWidth_, recommendedEyeHeight_);
     return true;
+}
+
+void OpenXRRuntimeManager::QuerySystemCapabilities() {
+    if (instance_ == XR_NULL_HANDLE || systemId_ == XR_NULL_SYSTEM_ID) return;
+
+    XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+    if (XR_SUCCEEDED(xrGetSystemProperties(instance_, systemId_, &sysProps))) {
+        systemName_ = sysProps.systemName;
+    }
+
+    uint32_t viewCount = 0;
+    if (XR_SUCCEEDED(xrEnumerateViewConfigurationViews(instance_, systemId_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &viewCount, nullptr)) && viewCount > 0) {
+        std::vector<XrViewConfigurationView> views(viewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+        if (XR_SUCCEEDED(xrEnumerateViewConfigurationViews(instance_, systemId_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, viewCount, &viewCount, views.data()))) {
+            recommendedEyeWidth_ = views[0].recommendedImageRectWidth;
+            recommendedEyeHeight_ = views[0].recommendedImageRectHeight;
+        }
+    }
 }
 
 bool OpenXRRuntimeManager::CreateSession(ID3D11Device* device) {
@@ -303,33 +371,100 @@ bool OpenXRRuntimeManager::CreateReferenceSpace() {
     std::vector<XrReferenceSpaceType> spaces(spaceCount);
     xrEnumerateReferenceSpaces(session_, spaceCount, &spaceCount, spaces.data());
 
-    XrReferenceSpaceType preferredSpace = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    bool hasStage = false;
+    bool hasLocal = false;
     for (auto space : spaces) {
-        if (space == XR_REFERENCE_SPACE_TYPE_STAGE) {
-            preferredSpace = XR_REFERENCE_SPACE_TYPE_STAGE;
-            break;
+        if (space == XR_REFERENCE_SPACE_TYPE_STAGE) hasStage = true;
+        if (space == XR_REFERENCE_SPACE_TYPE_LOCAL) hasLocal = true;
+    }
+
+    auto makeSpace = [&](XrReferenceSpaceType type, XrSpace& outSpace) -> bool {
+        XrReferenceSpaceCreateInfo createInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        createInfo.referenceSpaceType = type;
+        createInfo.poseInReferenceSpace.orientation.w = 1.0f;
+        return XR_SUCCEEDED(xrCreateReferenceSpace(session_, &createInfo, &outSpace));
+    };
+
+    if (hasStage) makeSpace(XR_REFERENCE_SPACE_TYPE_STAGE, stageSpace_);
+    if (hasLocal) makeSpace(XR_REFERENCE_SPACE_TYPE_LOCAL, localSpace_);
+
+    referenceSpace_ = (stageSpace_ != XR_NULL_HANDLE) ? stageSpace_ : localSpace_;
+    if (referenceSpace_ == XR_NULL_HANDLE) {
+        LOG_ERROR("OpenXR: Failed to create STAGE or LOCAL reference space.");
+        return false;
+    }
+
+    // Query active display refresh rate when XR_FB_display_refresh_rate is available (Quest 3 / VDXR)
+    if (displayRefreshRateSupported_) {
+        PFN_xrGetDisplayRefreshRateFB pfnGetRate = nullptr;
+        if (XR_SUCCEEDED(xrGetInstanceProcAddr(instance_, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnGetRate))) && pfnGetRate) {
+            float hz = 0.0f;
+            if (XR_SUCCEEDED(pfnGetRate(session_, &hz)) && hz > 0.0f) {
+                activeRefreshRateHz_ = hz;
+                LOG_INFO("OpenXR: Active display refresh rate = %.1f Hz", activeRefreshRateHz_);
+            }
         }
     }
 
-    XrReferenceSpaceCreateInfo createInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-    createInfo.referenceSpaceType = preferredSpace;
-    createInfo.poseInReferenceSpace.orientation.w = 1.0f;
-
-    XrResult res = xrCreateReferenceSpace(session_, &createInfo, &referenceSpace_);
-    if (XR_FAILED(res)) {
-        LOG_ERROR("OpenXR: xrCreateReferenceSpace failed with result %d", (int)res);
-        return false;
-    }
-    LOG_INFO("OpenXR: Reference space created successfully (Type: %s).", 
-        preferredSpace == XR_REFERENCE_SPACE_TYPE_STAGE ? "STAGE" : "LOCAL");
+    LOG_INFO("OpenXR: Reference spaces ready (STAGE=%d, LOCAL=%d, Default=%s).",
+             stageSpace_ != XR_NULL_HANDLE ? 1 : 0,
+             localSpace_ != XR_NULL_HANDLE ? 1 : 0,
+             referenceSpace_ == stageSpace_ ? "STAGE" : "LOCAL");
     return true;
 }
 
-void OpenXRRuntimeManager::Shutdown() {
-    if (referenceSpace_ != XR_NULL_HANDLE) {
-        xrDestroySpace(referenceSpace_);
-        referenceSpace_ = XR_NULL_HANDLE;
+XrSpace OpenXRRuntimeManager::GetReferenceSpace(bool seatedMode) const {
+    if (seatedMode && localSpace_ != XR_NULL_HANDLE) {
+        return localSpace_;
     }
+    if (!seatedMode && stageSpace_ != XR_NULL_HANDLE) {
+        return stageSpace_;
+    }
+    return referenceSpace_;
+}
+
+bool OpenXRRuntimeManager::RequestDisplayRefreshRate(float targetHz) {
+    if (!displayRefreshRateSupported_ || instance_ == XR_NULL_HANDLE || session_ == XR_NULL_HANDLE || targetHz <= 0.0f) {
+        return false;
+    }
+    PFN_xrEnumerateDisplayRefreshRatesFB pfnEnum = nullptr;
+    PFN_xrRequestDisplayRefreshRateFB pfnReq = nullptr;
+    xrGetInstanceProcAddr(instance_, "xrEnumerateDisplayRefreshRatesFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnEnum));
+    xrGetInstanceProcAddr(instance_, "xrRequestDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&pfnReq));
+    if (!pfnEnum || !pfnReq) return false;
+
+    uint32_t count = 0;
+    if (XR_FAILED(pfnEnum(session_, 0, &count, nullptr)) || count == 0) return false;
+    std::vector<float> rates(count, 0.0f);
+    if (XR_FAILED(pfnEnum(session_, count, &count, rates.data()))) return false;
+
+    float bestRate = rates[0];
+    float bestDiff = std::abs(rates[0] - targetHz);
+    for (float r : rates) {
+        float d = std::abs(r - targetHz);
+        if (d < bestDiff) {
+            bestDiff = d;
+            bestRate = r;
+        }
+    }
+    if (XR_SUCCEEDED(pfnReq(session_, bestRate))) {
+        activeRefreshRateHz_ = bestRate;
+        LOG_INFO("OpenXR: Requested display refresh rate %.1f Hz (target %.1f Hz).", bestRate, targetHz);
+        return true;
+    }
+    return false;
+}
+
+void OpenXRRuntimeManager::Shutdown() {
+    if (stageSpace_ != XR_NULL_HANDLE) {
+        xrDestroySpace(stageSpace_);
+        stageSpace_ = XR_NULL_HANDLE;
+    }
+    if (localSpace_ != XR_NULL_HANDLE) {
+        xrDestroySpace(localSpace_);
+        localSpace_ = XR_NULL_HANDLE;
+    }
+    referenceSpace_ = XR_NULL_HANDLE;
     if (session_ != XR_NULL_HANDLE) {
         xrDestroySession(session_);
         session_ = XR_NULL_HANDLE;

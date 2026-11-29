@@ -2,6 +2,7 @@
 #include "rendering/dx12/dx12_lifecycle_manager.h"
 #include "core/subsystem_context.h"
 #include "core/config_manager.h"
+#include "core/logger.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -59,10 +60,15 @@ void DX12StereoResourceManager::SetTargetFormat(DXGI_FORMAT format) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_targetFormat = format;
     if (m_leftEyeTexture || m_rightEyeTexture) {
+        // Drain ALL in-flight GPU work before overwriting UAV descriptors across all 3 ring-buffer slots!
         if (m_fenceManager) {
             uint64_t fenceValue = m_fenceManager->GetLastSignaledValue();
+            if (fenceValue > 0) {
+                m_fenceManager->WaitForFenceValue(fenceValue);
+            }
             if (m_leftEyeTexture) m_fenceManager->DeferRelease(m_leftEyeTexture, fenceValue);
             if (m_rightEyeTexture) m_fenceManager->DeferRelease(m_rightEyeTexture, fenceValue);
+            m_fenceManager->ProcessDeferredReleases();
         }
         m_leftEyeTexture.Reset();
         m_rightEyeTexture.Reset();
@@ -89,11 +95,15 @@ bool DX12StereoResourceManager::HandleResize(uint32_t width, uint32_t height) {
     m_currentWidth = width;
     m_currentHeight = height;
 
-    // Defer old textures (null-checked m_fenceManager, HIGH-08)
+    // Drain ALL in-flight GPU work before releasing eye textures and overwriting all 3 UAV slots!
     if (m_fenceManager) {
         uint64_t fenceValue = m_fenceManager->GetLastSignaledValue();
+        if (fenceValue > 0) {
+            m_fenceManager->WaitForFenceValue(fenceValue);
+        }
         if (m_leftEyeTexture) m_fenceManager->DeferRelease(m_leftEyeTexture, fenceValue);
         if (m_rightEyeTexture) m_fenceManager->DeferRelease(m_rightEyeTexture, fenceValue);
+        m_fenceManager->ProcessDeferredReleases();
     }
     m_leftEyeTexture.Reset();
     m_rightEyeTexture.Reset();
@@ -153,7 +163,7 @@ bool DX12StereoResourceManager::CreateEyeTextures(uint32_t width, uint32_t heigh
     D3D12_CPU_DESCRIPTOR_HANDLE heapStart = m_cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
     for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; ++slot) {
         D3D12_CPU_DESCRIPTOR_HANDLE uavHandle = heapStart;
-        uavHandle.ptr += static_cast<SIZE_T>(slot * DESCRIPTORS_PER_FRAME + 3) * m_descriptorSize;
+        uavHandle.ptr += static_cast<SIZE_T>(slot * DESCRIPTORS_PER_FRAME + 4) * m_descriptorSize;
         m_device->CreateUnorderedAccessView(m_leftEyeTexture.Get(), nullptr, &uavDesc, uavHandle);
         uavHandle.ptr += m_descriptorSize;
         m_device->CreateUnorderedAccessView(m_rightEyeTexture.Get(), nullptr, &uavDesc, uavHandle);
@@ -271,7 +281,20 @@ void DX12StereoResourceManager::UpdateFrameResources(
     const CameraSnapshot& cam,
     const DepthSnapshot& depth,
     bool shouldAttemptStereo,
-    uint32_t frameSlot) 
+    uint32_t frameSlot,
+    bool isDepthStateVerified,
+    float menuModeWeightOverride,
+    float horizontalPanBias,
+    bool floatingHudEnabled,
+    float menuYawDelta,
+    float menuPitchDelta,
+    ID3D12Resource* uiOverlay,
+    uint32_t uiOverlayMode,
+    float uiOverlayAspect,
+    bool uiPanelCurvedMenu,
+    bool laserActive,
+    const float* laserOrigin,
+    const float* laserHit) 
 {
     if (!m_device || !m_cbvSrvUavHeap) return;
 
@@ -314,10 +337,10 @@ void DX12StereoResourceManager::UpdateFrameResources(
         consts.height = m_currentHeight;
         
         bool isDepthReadable = false;
-        if (depth.IsValid() && depth.identity.nativeHandle) {
+        if (isDepthStateVerified && depth.IsValid() && depth.identity.nativeHandle) {
             isDepthReadable = SafeCheckDepthReadable(reinterpret_cast<ID3D12Resource*>(depth.identity.nativeHandle));
         }
-        consts.shouldAttemptStereo = (shouldAttemptStereo && isDepthReadable) ? 1 : 0;
+        consts.shouldAttemptStereo = (shouldAttemptStereo && isDepthReadable && isDepthStateVerified) ? 1 : 0;
         const auto* cfg = SubsystemContext::Get().GetConfig();
         const auto& c = cfg ? cfg->GetConfig() : VRConfig{};
         consts.contrast = (c.contrast > 0.0f) ? c.contrast : 1.0f;
@@ -328,10 +351,11 @@ void DX12StereoResourceManager::UpdateFrameResources(
         // Camera forward vector from view matrix
         Vector3 forward = { cam.view.m[0][2], cam.view.m[1][2], cam.view.m[2][2] };
 
-        // P0.2: Curved HUD
+        // P0.2: Curved HUD & Custom Floating VR HUD
         consts.curvedHudEnabled = c.curvedHud ? 1 : 0;
         consts.hudDistance = c.hudDistance;
         consts.hudCurvature = c.hudCurvature;
+        consts.horizontalPanBias = (std::min)(0.18f, (std::max)(-0.18f, horizontalPanBias));
 
         // P1.2: Comfort vignette (dynamically computed from head yaw velocity)
         if (c.comfortVignette) {
@@ -343,11 +367,14 @@ void DX12StereoResourceManager::UpdateFrameResources(
             consts.comfortVignetteFeather = 0.0f;
         }
 
-        // P1.1: Theater mode weight (driven by CutsceneDetector)
+        // P1.1: Theater / Auto Curved Pause & Main Menu Screen weight
         if (c.cutsceneTheater) {
             consts.theaterModeWeight = m_cutsceneDetector.Update(forward, c.theaterCutThreshold);
         } else {
             consts.theaterModeWeight = 0.0f;
+        }
+        if (menuModeWeightOverride >= 0.0f) {
+            consts.theaterModeWeight = (std::max)(consts.theaterModeWeight, (std::min)(1.0f, menuModeWeightOverride));
         }
         consts.theaterDistance = c.theaterDistance;
 
@@ -359,41 +386,171 @@ void DX12StereoResourceManager::UpdateFrameResources(
             consts.horizonRollCorrection = 0.0f;
             consts.horizonLockStrength = 0.0f;
         }
+        consts.floatingHudOpacity = floatingHudEnabled ? (std::min)(1.0f, (std::max)(0.1f, c.hudOpacity)) : 0.0f;
+        consts.floatingHudScale = (std::min)(1.35f, (std::max)(0.65f, c.hudScale));
 
         for (int i = 0; i < 4; ++i) {
             consts.leftEyeFovTan[i] = leftEye.fovTan[i];
             consts.rightEyeFovTan[i] = rightEye.fovTan[i];
         }
-        float aspect = (m_currentHeight > 0)
-            ? (static_cast<float>(m_currentWidth) / static_cast<float>(m_currentHeight))
-            : (16.0f / 9.0f);
-        if (aspect < 0.5f || aspect > 4.0f) aspect = 16.0f / 9.0f;
+
+        // Derive game color aspect from the actual game color/backbuffer texture dimensions,
+        // NEVER from m_currentWidth / m_currentHeight (which are OpenXR eye RT dimensions!).
+        uint32_t colorW = (cam.IsValid() && cam.resourceIdentity.width > 0)
+            ? cam.resourceIdentity.width
+            : Dx12LifecycleManager::Get().GetWidth();
+        uint32_t colorH = (cam.IsValid() && cam.resourceIdentity.height > 0)
+            ? cam.resourceIdentity.height
+            : Dx12LifecycleManager::Get().GetHeight();
+        if (colorW == 0 || colorH == 0) {
+            colorW = 1920u;
+            colorH = 1080u;
+        }
+        uint32_t depthW = (depth.IsValid() && depth.identity.width > 0) ? depth.identity.width : colorW;
+        uint32_t depthH = (depth.IsValid() && depth.identity.height > 0) ? depth.identity.height : colorH;
+
+        float gameAspect = static_cast<float>(colorW) / static_cast<float>(colorH);
+        if (gameAspect < 0.5f || gameAspect > 4.0f) gameAspect = 16.0f / 9.0f;
 
         float gameTanX = 1.0f;
-        float gameTanY = 1.0f / aspect;
+        float gameTanY = 1.0f / gameAspect;
         float p00 = std::abs(cam.projection.m[0][0]);
         float p11 = std::abs(cam.projection.m[1][1]);
         if (p00 > 0.25f && p00 < 5.0f && p11 > 0.25f && p11 < 5.0f) {
             gameTanX = (std::min)(1.85f, (std::max)(0.45f, 1.0f / p00));
             gameTanY = (std::min)(1.40f, (std::max)(0.25f, 1.0f / p11));
         }
+
+        const bool effectiveRevZ = cam.reversedZ ||
+                                   (depth.convention == DepthConvention::ReverseZ) ||
+                                   c.reverseZ;
+        // Extract near/far planes from valid game projection when available; fallback to 0.1 / 1000.0
+        float nearP = 0.1f;
+        float farP = 1000.0f;
+        const float p22 = cam.projection.m[2][2];
+        const float p32 = cam.projection.m[3][2];
+        if (std::isfinite(p22) && std::isfinite(p32) && std::abs(p32) > 1e-4f) {
+            if (effectiveRevZ) {
+                const float absP22 = std::abs(p22);
+                const float absP32 = std::abs(p32);
+                if (absP22 < 1e-5f) {
+                    // Infinite reverse-Z: p32 = near
+                    if (absP32 >= 0.01f && absP32 <= 5.0f) {
+                        nearP = absP32;
+                        farP = 1000.0f;
+                    }
+                } else {
+                    const float estNear = absP32 / (1.0f + absP22);
+                    const float estFar = absP32 / absP22;
+                    if (estNear >= 0.01f && estNear <= 5.0f && estFar > estNear + 5.0f && estFar <= 50000.0f) {
+                        nearP = estNear;
+                        farP = estFar;
+                    }
+                }
+            } else if (std::abs(p22) > 0.5f && std::abs(p22 - 1.0f) > 1e-5f) {
+                const float estNear = std::abs(p32 / p22);
+                const float estFar = std::abs(p32 / (p22 - (p22 > 0.0f ? 1.0f : -1.0f)));
+                if (estNear >= 0.01f && estNear <= 5.0f && estFar > estNear + 5.0f && estFar <= 50000.0f) {
+                    nearP = estNear;
+                    farP = estFar;
+                }
+            }
+        }
+
         consts.gameTanHalfFovX = gameTanX;
         consts.gameTanHalfFovY = gameTanY;
         consts.stereoIpd = (c.ipd > 0.01f) ? c.ipd : 0.064f;
         consts.stereoConvergence = (c.convergence > 0.1f) ? c.convergence : 3.5f;
-        consts.isReversedZ = cam.reversedZ ? 1u : 0u;
+        consts.isReversedZ = effectiveRevZ ? 1u : 0u;
         consts.isLeftHanded = cam.isLeftHanded ? 1u : 0u;
-        consts.nearPlane = 0.1f;
-        consts.farPlane = 1000.0f;
+        consts.nearPlane = nearP;
+        consts.farPlane = farP;
+        consts.colorWidth = colorW;
+        consts.colorHeight = colorH;
+        uint32_t resolvedUiMode = 0u;
+        if (uiOverlay && uiOverlayMode != 0u) {
+            D3D12_RESOURCE_DESC uiDesc{};
+            if (SafeGetResourceDesc(uiOverlay, uiDesc) &&
+                uiDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                uiDesc.Width >= 16u && uiDesc.Height >= 16u && uiDesc.SampleDesc.Count == 1u &&
+                (uiDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) {
+                switch (uiDesc.Format) {
+                    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                        resolvedUiMode = 2u;
+                        break;
+                    case DXGI_FORMAT_R8G8B8A8_UNORM:
+                    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+                    case DXGI_FORMAT_B8G8R8A8_UNORM:
+                    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                        resolvedUiMode = 1u;
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+        m_hasActiveUiOverlay = (resolvedUiMode != 0u);
+
+        consts.depthWidth = depthW;
+        consts.depthHeight = depthH;
+        consts.menuYawDelta = menuYawDelta;
+        consts.menuPitchDelta = menuPitchDelta;
+        consts.uiOverlayMode = resolvedUiMode;
+        consts.uiOverlayAspect = (uiOverlayAspect >= 0.4f && uiOverlayAspect <= 4.0f) ? uiOverlayAspect : (16.0f / 9.0f);
+        consts.uiPanelCurvedMenu = uiPanelCurvedMenu ? 1u : 0u;
+        consts.laserActive = laserActive ? 1u : 0u;
+        if (laserOrigin) {
+            consts.laserOriginX = laserOrigin[0];
+            consts.laserOriginY = laserOrigin[1];
+            consts.laserOriginZ = laserOrigin[2];
+        } else {
+            consts.laserOriginX = 0.24f;
+            consts.laserOriginY = -0.34f;
+            consts.laserOriginZ = -0.22f;
+        }
+        if (laserHit) {
+            consts.laserHitX = laserHit[0];
+            consts.laserHitY = laserHit[1];
+            consts.laserHitZ = laserHit[2];
+        } else {
+            consts.laserHitX = 0.0f;
+            consts.laserHitY = 0.0f;
+            consts.laserHitZ = -1.75f;
+        }
 
         auto* dstSlotPtr = static_cast<uint8_t*>(m_mappedConstantBuffer) + static_cast<size_t>(slot) * sizeof(DX12StereoShaderConstants);
         memcpy(dstSlotPtr, &consts, sizeof(DX12StereoShaderConstants));
+
+        {
+            static uint64_t s_lastColorSig = 0xFFFFFFFFFFFFFFFFULL;
+            D3D12_RESOURCE_DESC camD{}, eyeD{}, uiD{};
+            const int gameFmt = (cam.IsValid() && cam.resourceIdentity.nativeHandle &&
+                                 SafeGetResourceDesc(reinterpret_cast<ID3D12Resource*>(cam.resourceIdentity.nativeHandle), camD))
+                ? static_cast<int>(camD.Format) : static_cast<int>(Dx12LifecycleManager::Get().GetFormat());
+            const int eyeFmt = (m_leftEyeTexture && SafeGetResourceDesc(m_leftEyeTexture.Get(), eyeD))
+                ? static_cast<int>(eyeD.Format) : static_cast<int>(m_targetFormat);
+            const int uiFmt = (m_hasActiveUiOverlay && uiOverlay && SafeGetResourceDesc(uiOverlay, uiD))
+                ? static_cast<int>(uiD.Format) : 0;
+            const uint64_t sig = (static_cast<uint64_t>(gameFmt & 0xFFFF) << 48) |
+                                 (static_cast<uint64_t>(eyeFmt & 0xFFFF) << 32) |
+                                 (static_cast<uint64_t>(uiFmt & 0xFFFF) << 16) |
+                                 (static_cast<uint64_t>(resolvedUiMode & 0xFFu) << 8) |
+                                 (consts.srgbCorrection & 0xFFu);
+            if (sig != s_lastColorSig) {
+                s_lastColorSig = sig;
+                LOG_INFO("[COLOR-DIAG] gameFmt=%d eyeFmt=%d uiFmt=%d uiMode=%u srgbCorr=%u",
+                         gameFmt, eyeFmt, uiFmt, resolvedUiMode, consts.srgbCorrection);
+            }
+        }
+    } else {
+        m_hasActiveUiOverlay = false;
     }
 
-    UpdateViews(cam, depth, slot);
+    UpdateViews(cam, depth, slot, m_hasActiveUiOverlay ? uiOverlay : nullptr);
 }
 
-void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const DepthSnapshot& depth, uint32_t frameSlot) {
+void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const DepthSnapshot& depth, uint32_t frameSlot, ID3D12Resource* uiOverlay) {
     if (!m_device || !m_cbvSrvUavHeap) return;
 
     // Offset to SRV section for the active ring-buffered frame slot (HIGH-08)
@@ -578,6 +735,33 @@ void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const Dep
             }
         }
     }
+
+    // t2: Transparent UI Overlay SRV (slot + 3) — always populated with a valid descriptor
+    srvHandle.ptr += m_descriptorSize;
+    ID3D12Resource* uiBindRes = uiOverlay ? uiOverlay : camRes;
+    if (uiBindRes) {
+        D3D12_RESOURCE_DESC uiDesc{};
+        if (SafeGetResourceDesc(uiBindRes, uiDesc)) {
+            DXGI_FORMAT uiFmt = uiDesc.Format;
+            switch (uiFmt) {
+                case DXGI_FORMAT_R8G8B8A8_TYPELESS:    uiFmt = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+                case DXGI_FORMAT_B8G8R8A8_TYPELESS:    uiFmt = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+                case DXGI_FORMAT_R10G10B10A2_TYPELESS: uiFmt = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+                case DXGI_FORMAT_R16G16B16A16_TYPELESS:uiFmt = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+                default: break;
+            }
+            if (uiFmt == DXGI_FORMAT_UNKNOWN) uiFmt = colorFmt;
+            D3D12_SHADER_RESOURCE_VIEW_DESC uiSrv{};
+            uiSrv.Format = uiFmt;
+            uiSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            uiSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            uiSrv.Texture2D.MipLevels = uiDesc.MipLevels > 0 ? uiDesc.MipLevels : 1;
+            __try {
+                m_device->CreateShaderResourceView(uiBindRes, &uiSrv, srvHandle);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE DX12StereoResourceManager::GetCbvGpuHandle() const {
@@ -597,7 +781,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE DX12StereoResourceManager::GetSrvGpuHandle() const {
 D3D12_GPU_DESCRIPTOR_HANDLE DX12StereoResourceManager::GetUavGpuHandle() const {
     if (!m_cbvSrvUavHeap) return {0};
     auto handle = m_cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
-    handle.ptr += static_cast<UINT64>(m_activeFrameSlot * DESCRIPTORS_PER_FRAME + 3) * m_descriptorSize;
+    handle.ptr += static_cast<UINT64>(m_activeFrameSlot * DESCRIPTORS_PER_FRAME + 4) * m_descriptorSize;
     return handle;
 }
 

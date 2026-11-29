@@ -12,6 +12,17 @@ namespace vrinject {
 InputManager::InputManager() {}
 
 InputManager::~InputManager() {
+    auto destroySpace = [](XrSpace& sp) {
+        if (sp != XR_NULL_HANDLE) {
+            xrDestroySpace(sp);
+            sp = XR_NULL_HANDLE;
+        }
+    };
+    destroySpace(m_leftGripSpace);
+    destroySpace(m_rightGripSpace);
+    destroySpace(m_leftAimSpace);
+    destroySpace(m_rightAimSpace);
+
     if (m_actionSet != XR_NULL_HANDLE) {
         xrDestroyActionSet(m_actionSet);
         m_actionSet = XR_NULL_HANDLE;
@@ -58,17 +69,25 @@ bool InputManager::Initialize(XrInstance instance, XrSession session) {
     CreateAction(m_actionSet, XR_ACTION_TYPE_VECTOR2F_INPUT, "thumbstick_left", "Left Thumbstick", &m_actionThumbstickLeft);
     CreateAction(m_actionSet, XR_ACTION_TYPE_VECTOR2F_INPUT, "thumbstick_right", "Right Thumbstick", &m_actionThumbstickRight);
 
+    // Create 6DOF hand controller pose actions (grip + aim for L/R)
+    CreateAction(m_actionSet, XR_ACTION_TYPE_POSE_INPUT, "grip_pose_left", "Left Hand Grip Pose", &m_actionGripPoseLeft);
+    CreateAction(m_actionSet, XR_ACTION_TYPE_POSE_INPUT, "grip_pose_right", "Right Hand Grip Pose", &m_actionGripPoseRight);
+    CreateAction(m_actionSet, XR_ACTION_TYPE_POSE_INPUT, "aim_pose_left", "Left Hand Aim Pose", &m_actionAimPoseLeft);
+    CreateAction(m_actionSet, XR_ACTION_TYPE_POSE_INPUT, "aim_pose_right", "Right Hand Aim Pose", &m_actionAimPoseRight);
+
     // P0.1: Create haptic output actions for two-way rumble
     CreateAction(m_actionSet, XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic_left", "Left Haptic", &m_actionHapticLeft);
     CreateAction(m_actionSet, XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic_right", "Right Haptic", &m_actionHapticRight);
     
     auto GetPath = [&](const char* str) -> XrPath {
-        XrPath p;
+        XrPath p = XR_NULL_PATH;
         xrStringToPath(instance, str, &p);
         return p;
     };
+    m_leftHandPath = GetPath("/user/hand/left");
+    m_rightHandPath = GetPath("/user/hand/right");
     
-    // --- Oculus Touch bindings ---
+    // --- Oculus Touch / Meta Quest 3 Touch Plus bindings ---
     std::vector<XrActionSuggestedBinding> oculusBindings = {
         {m_actionMenu, GetPath("/user/hand/left/input/menu/click")},
         {m_actionX, GetPath("/user/hand/left/input/x/click")},
@@ -83,6 +102,10 @@ bool InputManager::Initialize(XrInstance instance, XrSession session) {
         {m_actionGripRight, GetPath("/user/hand/right/input/squeeze/value")},
         {m_actionThumbstickLeft, GetPath("/user/hand/left/input/thumbstick")},
         {m_actionThumbstickRight, GetPath("/user/hand/right/input/thumbstick")},
+        {m_actionGripPoseLeft, GetPath("/user/hand/left/input/grip/pose")},
+        {m_actionGripPoseRight, GetPath("/user/hand/right/input/grip/pose")},
+        {m_actionAimPoseLeft, GetPath("/user/hand/left/input/aim/pose")},
+        {m_actionAimPoseRight, GetPath("/user/hand/right/input/aim/pose")},
         // P0.1: Haptic outputs
         {m_actionHapticLeft, GetPath("/user/hand/left/output/haptic")},
         {m_actionHapticRight, GetPath("/user/hand/right/output/haptic")}
@@ -101,6 +124,10 @@ bool InputManager::Initialize(XrInstance instance, XrSession session) {
         {m_actionGripRight, GetPath("/user/hand/right/input/squeeze/value")},
         {m_actionThumbstickLeft, GetPath("/user/hand/left/input/thumbstick")},
         {m_actionThumbstickRight, GetPath("/user/hand/right/input/thumbstick")},
+        {m_actionGripPoseLeft, GetPath("/user/hand/left/input/grip/pose")},
+        {m_actionGripPoseRight, GetPath("/user/hand/right/input/grip/pose")},
+        {m_actionAimPoseLeft, GetPath("/user/hand/left/input/aim/pose")},
+        {m_actionAimPoseRight, GetPath("/user/hand/right/input/aim/pose")},
         // P0.1: Haptic outputs
         {m_actionHapticLeft, GetPath("/user/hand/left/output/haptic")},
         {m_actionHapticRight, GetPath("/user/hand/right/output/haptic")}
@@ -112,6 +139,10 @@ bool InputManager::Initialize(XrInstance instance, XrSession session) {
         {m_actionA, GetPath("/user/hand/right/input/select/click")},
         {m_actionTriggerLeft, GetPath("/user/hand/left/input/select/click")},
         {m_actionTriggerRight, GetPath("/user/hand/right/input/select/click")},
+        {m_actionGripPoseLeft, GetPath("/user/hand/left/input/grip/pose")},
+        {m_actionGripPoseRight, GetPath("/user/hand/right/input/grip/pose")},
+        {m_actionAimPoseLeft, GetPath("/user/hand/left/input/aim/pose")},
+        {m_actionAimPoseRight, GetPath("/user/hand/right/input/aim/pose")},
         // P0.1: Haptic outputs
         {m_actionHapticLeft, GetPath("/user/hand/left/output/haptic")},
         {m_actionHapticRight, GetPath("/user/hand/right/output/haptic")}
@@ -139,8 +170,20 @@ bool InputManager::Initialize(XrInstance instance, XrSession session) {
     attachInfo.countActionSets = 1;
     attachInfo.actionSets = &m_actionSet;
     xrAttachSessionActionSets(session, &attachInfo);
+
+    auto createPoseSpace = [&](XrAction act, XrSpace& outSpace) {
+        if (act == XR_NULL_HANDLE) return;
+        XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        spaceInfo.action = act;
+        spaceInfo.poseInActionSpace.orientation.w = 1.0f;
+        xrCreateActionSpace(session, &spaceInfo, &outSpace);
+    };
+    createPoseSpace(m_actionGripPoseLeft, m_leftGripSpace);
+    createPoseSpace(m_actionGripPoseRight, m_rightGripSpace);
+    createPoseSpace(m_actionAimPoseLeft, m_leftAimSpace);
+    createPoseSpace(m_actionAimPoseRight, m_rightAimSpace);
     
-    LOG_INFO("InputManager: OpenXR input actions initialized (with haptics, D-Pad, Start/Back).");
+    LOG_INFO("InputManager: OpenXR input actions + L/R 6DOF grip/aim spaces initialized.");
     return true;
 }
 
@@ -190,8 +233,29 @@ void InputManager::ApplyHaptics(XrSession session, float leftAmplitude, float ri
     }
 }
 
-void InputManager::Update(XrSession session) {
+void InputManager::ApplyRightHapticClick(XrSession session, float amplitude, int64_t durationNs) {
+    if (session == XR_NULL_HANDLE || m_actionHapticRight == XR_NULL_HANDLE) return;
+    XrHapticVibration vibration = {XR_TYPE_HAPTIC_VIBRATION};
+    vibration.duration = durationNs;
+    vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
+    vibration.amplitude = amplitude;
+    XrHapticActionInfo hapticInfo = {XR_TYPE_HAPTIC_ACTION_INFO};
+    hapticInfo.action = m_actionHapticRight;
+    xrApplyHapticFeedback(session, &hapticInfo, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+}
+
+void InputManager::Update(XrSession session, bool menuPointerActive) {
     if (session == XR_NULL_HANDLE || m_actionSet == XR_NULL_HANDLE) return;
+
+    // Runtime [F9] Comfort Snap Turn cycle (OFF/Smooth -> 30 deg -> 45 deg)
+    const bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+    if (f9Down && !m_f9WasDown) {
+        if (m_snapTurnDeg == 0) m_snapTurnDeg = 30;
+        else if (m_snapTurnDeg == 30) m_snapTurnDeg = 45;
+        else m_snapTurnDeg = 0;
+        LOG_INFO("InputManager: Comfort Snap Turn cycled to %d deg [F9] (0=Smooth).", m_snapTurnDeg);
+    }
+    m_f9WasDown = f9Down;
 
     XrActiveActionSet activeActionSet = {m_actionSet, XR_NULL_PATH};
     XrActionsSyncInfo syncInfo = {XR_TYPE_ACTIONS_SYNC_INFO};
@@ -257,9 +321,53 @@ void InputManager::Update(XrSession session) {
         if (GetBool(session, m_actionA)) state.Gamepad.wButtons |= XINPUT_GAMEPAD_START;
         if (GetBool(session, m_actionB)) state.Gamepad.wButtons |= XINPUT_GAMEPAD_BACK;
     }
+
+    // Milestone 1 HUD quick-toggle chord: Left Grip > 0.6 + Left Stick Click (rising edge)
+    const bool hudChordHeld = (gripL > 0.6f) && thumbClickL && !dualStickClick;
+    if (hudChordHeld && !m_prevHudChordHeld) {
+        m_vrHudToggleRequested = true;
+    }
+    m_prevHudChordHeld = hudChordHeld;
     
-    state.Gamepad.bLeftTrigger = (BYTE)(GetFloat(session, m_actionTriggerLeft) * 255.0f);
-    state.Gamepad.bRightTrigger = (BYTE)(GetFloat(session, m_actionTriggerRight) * 255.0f);
+    const float trigL = GetFloat(session, m_actionTriggerLeft);
+    const float trigR = GetFloat(session, m_actionTriggerRight);
+
+    // Phase 9: Real Trigger-click -> OS Left Mouse Button + tactile haptic click when pointing at curved Menus / Settings
+    const bool triggerClickNow = menuPointerActive && (trigR > 0.65f);
+    if (triggerClickNow && !m_menuLeftMouseHeld) {
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        inp.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        SendInput(1, &inp, sizeof(INPUT));
+        ApplyRightHapticClick(session, 0.38f, 30000000); // 30ms crisp click detent
+        m_menuLeftMouseHeld = true;
+    } else if (!triggerClickNow && m_menuLeftMouseHeld) {
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        inp.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(1, &inp, sizeof(INPUT));
+        m_menuLeftMouseHeld = false;
+    }
+
+    // Optional comfort Snap Turn on Right Thumbstick horizontal axis (when enabled via [F9])
+    if (m_snapTurnDeg > 0 && !menuPointerActive) {
+        if (std::abs(thumbR.x) > 0.72f) {
+            if (!m_snapTurnLatched) {
+                const float yawSnap = (thumbR.x > 0.0f ? 1.0f : -1.0f) * static_cast<float>(m_snapTurnDeg);
+                InputHook::GetInstance().InjectAimDelta(0.0f, yawSnap);
+                ApplyRightHapticClick(session, 0.22f, 20000000);
+                m_snapTurnLatched = true;
+            }
+            thumbR.x = 0.0f;
+        } else if (std::abs(thumbR.x) < 0.30f) {
+            m_snapTurnLatched = false;
+        } else {
+            thumbR.x = 0.0f;
+        }
+    }
+
+    state.Gamepad.bLeftTrigger = (BYTE)(trigL * 255.0f);
+    state.Gamepad.bRightTrigger = (BYTE)(trigR * 255.0f);
     
     state.Gamepad.sThumbLX = (SHORT)(thumbL.x * 32767.0f);
     state.Gamepad.sThumbLY = (SHORT)(thumbL.y * 32767.0f);
@@ -281,6 +389,73 @@ void InputManager::Update(XrSession session) {
                     
     InputHook::GetInstance().SetVRControllersActive(isActive);
     InputHook::GetInstance().UpdateEmulatedState(state);
+}
+
+bool InputManager::ConsumeVrHudToggleRequest() {
+    bool req = m_vrHudToggleRequested;
+    m_vrHudToggleRequested = false;
+    return req;
+}
+
+void InputManager::LocateHandPoses(
+    XrSession session,
+    XrSpace referenceSpace,
+    XrTime displayTime,
+    XrPosef& outLeftGrip, bool& outLeftGripValid,
+    XrPosef& outRightGrip, bool& outRightGripValid,
+    XrPosef& outLeftAim, bool& outLeftAimValid,
+    XrPosef& outRightAim, bool& outRightAimValid)
+{
+    auto resetPose = [](XrPosef& p, bool& valid) {
+        p = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+        valid = false;
+    };
+    resetPose(outLeftGrip, outLeftGripValid);
+    resetPose(outRightGrip, outRightGripValid);
+    resetPose(outLeftAim, outLeftAimValid);
+    resetPose(outRightAim, outRightAimValid);
+
+    if (session == XR_NULL_HANDLE || referenceSpace == XR_NULL_HANDLE || displayTime <= 0) {
+        return;
+    }
+
+    auto locateOne = [&](XrSpace space, XrPosef& outPose, bool& outValid) {
+        if (space == XR_NULL_HANDLE) return;
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        if (XR_SUCCEEDED(xrLocateSpace(space, referenceSpace, displayTime, &loc))) {
+            const bool oriOk = (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+            const bool posOk = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+            if (oriOk && posOk) {
+                outPose = loc.pose;
+                outValid = true;
+            }
+        }
+    };
+
+    locateOne(m_leftGripSpace, outLeftGrip, outLeftGripValid);
+    locateOne(m_rightGripSpace, outRightGrip, outRightGripValid);
+    locateOne(m_leftAimSpace, outLeftAim, outLeftAimValid);
+    locateOne(m_rightAimSpace, outRightAim, outRightAimValid);
+}
+
+const std::string& InputManager::RefreshActiveInteractionProfile(XrInstance instance, XrSession session) {
+    if (instance == XR_NULL_HANDLE || session == XR_NULL_HANDLE || m_leftHandPath == XR_NULL_PATH) {
+        return m_activeInteractionProfile;
+    }
+    XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
+    if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(session, m_leftHandPath, &state)) && state.interactionProfile != XR_NULL_PATH) {
+        uint32_t outLen = 0;
+        char buf[256] = {};
+        if (XR_SUCCEEDED(xrPathToString(instance, state.interactionProfile, sizeof(buf), &outLen, buf)) && outLen > 0) {
+            std::string newProfile(buf);
+            if (newProfile != m_activeInteractionProfile || !m_loggedInteractionProfile) {
+                m_activeInteractionProfile = newProfile;
+                m_loggedInteractionProfile = true;
+                LOG_INFO("InputManager: Active OpenXR interaction profile = '%s'", m_activeInteractionProfile.c_str());
+            }
+        }
+    }
+    return m_activeInteractionProfile;
 }
 
 void InputManager::ExtractHeadAnglesDeg(const XrQuaternionf& q, float& outYawDeg, float& outPitchDeg) {

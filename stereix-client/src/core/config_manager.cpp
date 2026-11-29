@@ -165,6 +165,20 @@ bool ConfigManager::Load(const std::string& moduleDir, const std::string& explic
         // P2: Horizon Lock
         m_config.horizonLock = j.value("horizonLock", false);
         m_config.horizonLockStrength = clampFinite(j.value("horizonLockStrength", 0.85f), 0.85f, 0.0f, 1.0f);
+
+        // Milestone 1: Universal VR Foundation controls
+        m_config.stereoModePreference = j.value("stereoModePreference", "Auto");
+        m_config.targetRefreshHz = std::clamp(j.value("targetRefreshHz", 72), 60, 144);
+        m_config.showVrHud = j.value("showVrHud", true);
+        m_config.hideOriginalHud = j.value("hideOriginalHud", true);
+        m_config.hudScale = clampFinite(j.value("hudScale", 1.0f), 1.0f, 0.5f, 2.0f);
+        m_config.hudOpacity = clampFinite(j.value("hudOpacity", 0.92f), 0.92f, 0.1f, 1.0f);
+        m_config.hudYawDeadzoneDeg = clampFinite(j.value("hudYawDeadzoneDeg", 60.0f), 60.0f, 15.0f, 90.0f);
+        m_config.autoTheaterMode = j.value("autoTheaterMode", true);
+        m_config.horizontalPanBias = clampFinite(j.value("horizontalPanBias", 0.0f), 0.0f, -0.18f, 0.18f);
+        m_config.seatedMode = j.value("seatedMode", true);
+        m_config.enableDredDiagnostics = j.value("enableDredDiagnostics", false);
+        m_config.enableLayer2Adapter = j.value("enableLayer2Adapter", false);
         
         LOG_INFO("Configuration loaded successfully from %s", m_configPath.c_str());
         return true;
@@ -231,6 +245,20 @@ bool ConfigManager::Save() {
         // P2: Horizon Lock
         j["horizonLock"] = m_config.horizonLock;
         j["horizonLockStrength"] = m_config.horizonLockStrength;
+
+        // Milestone 1: Universal VR Foundation controls
+        j["stereoModePreference"] = m_config.stereoModePreference;
+        j["targetRefreshHz"] = m_config.targetRefreshHz;
+        j["showVrHud"] = m_config.showVrHud;
+        j["hideOriginalHud"] = m_config.hideOriginalHud;
+        j["hudScale"] = m_config.hudScale;
+        j["hudOpacity"] = m_config.hudOpacity;
+        j["hudYawDeadzoneDeg"] = m_config.hudYawDeadzoneDeg;
+        j["autoTheaterMode"] = m_config.autoTheaterMode;
+        j["horizontalPanBias"] = m_config.horizontalPanBias;
+        j["seatedMode"] = m_config.seatedMode;
+        j["enableDredDiagnostics"] = m_config.enableDredDiagnostics;
+        j["enableLayer2Adapter"] = m_config.enableLayer2Adapter;
         
         // FIX (portable): Use wide path for saving as well.
         int wLen = MultiByteToWideChar(CP_UTF8, 0, m_configPath.c_str(), -1, nullptr, 0);
