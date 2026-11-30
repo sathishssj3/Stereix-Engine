@@ -1,10 +1,14 @@
 #include "rendering/dx12/dx12_stereo_resource_manager.h"
 #include "rendering/dx12/dx12_lifecycle_manager.h"
+#include "rendering/dx12/dx12_command_state_tracker.h"
+#include "rendering/dx12/dx12_ui_surface_tracker.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 #include "core/subsystem_context.h"
 #include "core/config_manager.h"
 #include "core/logger.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <iostream>
 
 namespace vrinject {
@@ -24,6 +28,7 @@ bool DX12StereoResourceManager::Initialize(ID3D12Device* device, DX12FenceManage
 
     if (!CreateDescriptorHeaps()) return false;
     if (!CreateConstantBuffer()) return false;
+    if (!CreateDummyFallbackTextures()) return false;
 
     return true;
 }
@@ -37,6 +42,8 @@ void DX12StereoResourceManager::Shutdown() {
     if (m_fenceManager) {
         if (m_leftEyeTexture) m_fenceManager->DeferRelease(m_leftEyeTexture, fenceValue);
         if (m_rightEyeTexture) m_fenceManager->DeferRelease(m_rightEyeTexture, fenceValue);
+        if (m_dummyColorTexture) m_fenceManager->DeferRelease(m_dummyColorTexture, fenceValue);
+        if (m_dummyDepthTexture) m_fenceManager->DeferRelease(m_dummyDepthTexture, fenceValue);
         if (m_constantBuffer) {
             if (m_mappedConstantBuffer) {
                 m_constantBuffer->Unmap(0, nullptr);
@@ -46,9 +53,17 @@ void DX12StereoResourceManager::Shutdown() {
         }
         if (m_cbvSrvUavHeap) m_fenceManager->DeferRelease(m_cbvSrvUavHeap, fenceValue);
     }
+
+    for (uint32_t s = 0; s < MAX_FRAMES_IN_FLIGHT; ++s) {
+        for (uint32_t k = 0; k < 3; ++k) {
+            m_slotRetainedResources[s][k].Reset();
+        }
+    }
     
     m_leftEyeTexture.Reset();
     m_rightEyeTexture.Reset();
+    m_dummyColorTexture.Reset();
+    m_dummyDepthTexture.Reset();
     m_constantBuffer.Reset();
     m_cbvSrvUavHeap.Reset();
 }
@@ -229,6 +244,109 @@ bool DX12StereoResourceManager::CreateConstantBuffer() {
     return true;
 }
 
+bool DX12StereoResourceManager::CreateDummyFallbackTextures() {
+    if (!m_device) return false;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    constexpr D3D12_RESOURCE_STATES kSrvState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    D3D12_RESOURCE_DESC colorDesc{};
+    colorDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    colorDesc.Width = 1;
+    colorDesc.Height = 1;
+    colorDesc.DepthOrArraySize = 1;
+    colorDesc.MipLevels = 1;
+    colorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    colorDesc.SampleDesc.Count = 1;
+    colorDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    colorDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(m_device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &colorDesc, kSrvState, nullptr,
+            IID_PPV_ARGS(&m_dummyColorTexture)))) {
+        return false;
+    }
+    m_dummyColorTexture->SetName(L"NexVR_DummyColorTexture");
+
+    D3D12_RESOURCE_DESC depthDesc = colorDesc;
+    depthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    if (FAILED(m_device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &depthDesc, kSrvState, nullptr,
+            IID_PPV_ARGS(&m_dummyDepthTexture)))) {
+        return false;
+    }
+    m_dummyDepthTexture->SetName(L"NexVR_DummyDepthTexture");
+    return true;
+}
+
+void DX12StereoResourceManager::BindDummyDepthSrvLocked(uint32_t slot) {
+    if (!m_device || !m_cbvSrvUavHeap || !m_dummyDepthTexture) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = m_cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+    srvHandle.ptr += static_cast<SIZE_T>(slot * DESCRIPTORS_PER_FRAME + 2) * m_descriptorSize;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Texture2D.MipLevels = 1;
+    dx12_seh::SafeCreateShaderResourceView(m_device.Get(), m_dummyDepthTexture.Get(), &srvDesc, srvHandle);
+}
+
+void DX12StereoResourceManager::BindDummyUiSrvLocked(uint32_t slot) {
+    if (!m_device || !m_cbvSrvUavHeap || !m_dummyColorTexture) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = m_cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+    srvHandle.ptr += static_cast<SIZE_T>(slot * DESCRIPTORS_PER_FRAME + 3) * m_descriptorSize;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Texture2D.MipLevels = 1;
+    dx12_seh::SafeCreateShaderResourceView(m_device.Get(), m_dummyColorTexture.Get(), &srvDesc, srvHandle);
+}
+
+void DX12StereoResourceManager::ClearSlotRetainedResources(uint32_t frameSlot) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const uint32_t slot = frameSlot % MAX_FRAMES_IN_FLIGHT;
+    for (uint32_t k = 0; k < 3; ++k) {
+        m_slotRetainedResources[slot][k].Reset();
+    }
+}
+
+void DX12StereoResourceManager::ClearAllRetainedResources() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (uint32_t s = 0; s < MAX_FRAMES_IN_FLIGHT; ++s) {
+        for (uint32_t k = 0; k < 3; ++k) {
+            m_slotRetainedResources[s][k].Reset();
+        }
+    }
+}
+
+void DX12StereoResourceManager::DisableStereoDepthForSlot(uint32_t frameSlot) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const uint32_t slot = frameSlot % MAX_FRAMES_IN_FLIGHT;
+    if (m_mappedConstantBuffer) {
+        auto* slotPtr = static_cast<uint8_t*>(m_mappedConstantBuffer) +
+                        static_cast<size_t>(slot) * sizeof(DX12StereoShaderConstants);
+        const uint32_t zero = 0u;
+        memcpy(slotPtr + offsetof(DX12StereoShaderConstants, shouldAttemptStereo), &zero, sizeof(zero));
+    }
+    BindDummyDepthSrvLocked(slot);
+    m_slotRetainedResources[slot][1].Reset();
+}
+
+void DX12StereoResourceManager::DisableUiOverlayForSlot(uint32_t frameSlot) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const uint32_t slot = frameSlot % MAX_FRAMES_IN_FLIGHT;
+    if (m_mappedConstantBuffer) {
+        auto* slotPtr = static_cast<uint8_t*>(m_mappedConstantBuffer) +
+                        static_cast<size_t>(slot) * sizeof(DX12StereoShaderConstants);
+        const uint32_t zero = 0u;
+        memcpy(slotPtr + offsetof(DX12StereoShaderConstants, uiOverlayMode), &zero, sizeof(zero));
+    }
+    m_hasActiveUiOverlay = false;
+    BindDummyUiSrvLocked(slot);
+    m_slotRetainedResources[slot][2].Reset();
+}
+
 void DX12StereoResourceManager::BindDescriptorHeaps(ID3D12GraphicsCommandList* commandList) {
     if (m_cbvSrvUavHeap) {
         ID3D12DescriptorHeap* heaps[] = { m_cbvSrvUavHeap.Get() };
@@ -248,20 +366,10 @@ static Matrix4x4 InverseMatrix(const Matrix4x4& m) {
     return result;
 }
 
-static bool SafeGetResourceDesc(ID3D12Resource* res, D3D12_RESOURCE_DESC& outDesc) {
-    if (!res) return false;
-    __try {
-        outDesc = res->GetDesc();
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 static bool SafeCheckDepthReadable(ID3D12Resource* res) {
     if (!res) return false;
     D3D12_RESOURCE_DESC dDesc = {};
-    if (!SafeGetResourceDesc(res, dDesc)) return false;
+    if (!dx12_seh::SafeGetResourceDesc(res, dDesc)) return false;
     bool denyShader = (dDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
     bool isTypelessOrFloat = (
         dDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
@@ -470,7 +578,7 @@ void DX12StereoResourceManager::UpdateFrameResources(
         uint32_t resolvedUiMode = 0u;
         if (uiOverlay && uiOverlayMode != 0u) {
             D3D12_RESOURCE_DESC uiDesc{};
-            if (SafeGetResourceDesc(uiOverlay, uiDesc) &&
+            if (dx12_seh::SafeGetResourceDesc(uiOverlay, uiDesc) &&
                 uiDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                 uiDesc.Width >= 16u && uiDesc.Height >= 16u && uiDesc.SampleDesc.Count == 1u &&
                 (uiDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) {
@@ -526,11 +634,11 @@ void DX12StereoResourceManager::UpdateFrameResources(
             static uint64_t s_lastColorSig = 0xFFFFFFFFFFFFFFFFULL;
             D3D12_RESOURCE_DESC camD{}, eyeD{}, uiD{};
             const int gameFmt = (cam.IsValid() && cam.resourceIdentity.nativeHandle &&
-                                 SafeGetResourceDesc(reinterpret_cast<ID3D12Resource*>(cam.resourceIdentity.nativeHandle), camD))
+                                 dx12_seh::SafeGetResourceDesc(reinterpret_cast<ID3D12Resource*>(cam.resourceIdentity.nativeHandle), camD))
                 ? static_cast<int>(camD.Format) : static_cast<int>(Dx12LifecycleManager::Get().GetFormat());
-            const int eyeFmt = (m_leftEyeTexture && SafeGetResourceDesc(m_leftEyeTexture.Get(), eyeD))
+            const int eyeFmt = (m_leftEyeTexture && dx12_seh::SafeGetResourceDesc(m_leftEyeTexture.Get(), eyeD))
                 ? static_cast<int>(eyeD.Format) : static_cast<int>(m_targetFormat);
-            const int uiFmt = (m_hasActiveUiOverlay && uiOverlay && SafeGetResourceDesc(uiOverlay, uiD))
+            const int uiFmt = (m_hasActiveUiOverlay && uiOverlay && dx12_seh::SafeGetResourceDesc(uiOverlay, uiD))
                 ? static_cast<int>(uiD.Format) : 0;
             const uint64_t sig = (static_cast<uint64_t>(gameFmt & 0xFFFF) << 48) |
                                  (static_cast<uint64_t>(eyeFmt & 0xFFFF) << 32) |
@@ -547,14 +655,45 @@ void DX12StereoResourceManager::UpdateFrameResources(
         m_hasActiveUiOverlay = false;
     }
 
-    UpdateViews(cam, depth, slot, m_hasActiveUiOverlay ? uiOverlay : nullptr);
+    bool depthBoundGameTex = false;
+    bool uiBoundGameTex = false;
+    bool colorOk = false;
+    UpdateViews(cam, depth, slot, m_hasActiveUiOverlay ? uiOverlay : nullptr, depthBoundGameTex, uiBoundGameTex, colorOk);
+
+    if (m_mappedConstantBuffer) {
+        auto* dstSlotPtr = static_cast<uint8_t*>(m_mappedConstantBuffer) + static_cast<size_t>(slot) * sizeof(DX12StereoShaderConstants);
+        if (!depthBoundGameTex || !colorOk) {
+            const uint32_t zero = 0u;
+            memcpy(dstSlotPtr + offsetof(DX12StereoShaderConstants, shouldAttemptStereo), &zero, sizeof(zero));
+        }
+        if (m_hasActiveUiOverlay && !uiBoundGameTex) {
+            const uint32_t zero = 0u;
+            memcpy(dstSlotPtr + offsetof(DX12StereoShaderConstants, uiOverlayMode), &zero, sizeof(zero));
+            m_hasActiveUiOverlay = false;
+        }
+    }
 }
 
-void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const DepthSnapshot& depth, uint32_t frameSlot, ID3D12Resource* uiOverlay) {
+void DX12StereoResourceManager::UpdateViews(
+    const CameraSnapshot& cam,
+    const DepthSnapshot& depth,
+    uint32_t frameSlot,
+    ID3D12Resource* uiOverlay,
+    bool& outDepthBoundGameTex,
+    bool& outUiBoundGameTex,
+    bool& outColorOk)
+{
+    outDepthBoundGameTex = false;
+    outUiBoundGameTex = false;
+    outColorOk = false;
     if (!m_device || !m_cbvSrvUavHeap) return;
 
     // Offset to SRV section for the active ring-buffered frame slot (HIGH-08)
     const uint32_t slot = frameSlot % MAX_FRAMES_IN_FLIGHT;
+    for (uint32_t k = 0; k < 3; ++k) {
+        m_slotRetainedResources[slot][k].Reset();
+    }
+
     D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = m_cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
     srvHandle.ptr += static_cast<SIZE_T>(slot * DESCRIPTORS_PER_FRAME + 1) * m_descriptorSize; // Skip CBV
 
@@ -563,26 +702,18 @@ void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const Dep
         Dx12LifecycleManager::Get().GetBackBuffer();
 
     DXGI_FORMAT colorFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-
+    Microsoft::WRL::ComPtr<ID3D12Resource> retainedCam;
     if (camRes) {
         D3D12_RESOURCE_DESC resDesc = {};
-        bool camDescOk = false;
-        __try {
-            resDesc = camRes->GetDesc();
-            camDescOk = true;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            camDescOk = false;
-        }
+        bool camDescOk = DX12BarrierBridge::SafeRetainTrackedResource(camRes, retainedCam) &&
+                         dx12_seh::SafeGetResourceDesc(camRes, resDesc);
 
         if (!camDescOk) {
+            retainedCam.Reset();
             camRes = Dx12LifecycleManager::Get().GetBackBuffer();
             if (camRes) {
-                __try {
-                    resDesc = camRes->GetDesc();
-                    camDescOk = true;
-                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                    camDescOk = false;
-                }
+                camDescOk = DX12BarrierBridge::SafeRetainTrackedResource(camRes, retainedCam) &&
+                            dx12_seh::SafeGetResourceDesc(camRes, resDesc);
             }
         }
 
@@ -621,26 +752,32 @@ void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const Dep
             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srvDesc.Texture2D.MipLevels = resDesc.MipLevels > 0 ? resDesc.MipLevels : 1;
-            __try {
-                m_device->CreateShaderResourceView(camRes, &srvDesc, srvHandle);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (dx12_seh::SafeCreateShaderResourceView(m_device.Get(), camRes, &srvDesc, srvHandle)) {
+                m_slotRetainedResources[slot][0] = retainedCam;
+                outColorOk = true;
             }
         }
+    }
+    if (!outColorOk && m_dummyColorTexture) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC fallbackColorDesc{};
+        fallbackColorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        fallbackColorDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        fallbackColorDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        fallbackColorDesc.Texture2D.MipLevels = 1;
+        dx12_seh::SafeCreateShaderResourceView(m_device.Get(), m_dummyColorTexture.Get(), &fallbackColorDesc, srvHandle);
     }
     
     srvHandle.ptr += m_descriptorSize;
 
     ID3D12Resource* depthRes = (depth.IsValid() && depth.identity.nativeHandle) ? 
-        reinterpret_cast<ID3D12Resource*>(depth.identity.nativeHandle) : 
-        camRes;
-
-    if (depthRes) {
+        reinterpret_cast<ID3D12Resource*>(depth.identity.nativeHandle) : nullptr;
+    if (depthRes && depthRes != camRes) {
+        Microsoft::WRL::ComPtr<ID3D12Resource> retainedDepth;
         D3D12_RESOURCE_DESC resDesc = {};
-        bool depthDescOk = false;
-        __try {
-            resDesc = depthRes->GetDesc();
-            bool denyShader = (resDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
-            bool isTypelessOrFloat = (
+        if (DX12BarrierBridge::SafeRetainTrackedResource(depthRes, retainedDepth) &&
+            dx12_seh::SafeGetResourceDesc(depthRes, resDesc)) {
+            const bool denyShader = (resDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
+            const bool isTypelessOrFloat = (
                 resDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
                 resDesc.Format == DXGI_FORMAT_R32_TYPELESS ||
                 resDesc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
@@ -648,38 +785,14 @@ void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const Dep
                 resDesc.Format == DXGI_FORMAT_R32_FLOAT ||
                 resDesc.Format == DXGI_FORMAT_R16_UNORM
             );
-            depthDescOk = (!denyShader && isTypelessOrFloat);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            depthDescOk = false;
-        }
+            if (!denyShader && isTypelessOrFloat) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+                srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srvDesc.Texture2D.MipLevels = resDesc.MipLevels > 0 ? resDesc.MipLevels : 1;
 
-        if (!depthDescOk) {
-            depthRes = camRes;
-            if (camRes) {
-                __try {
-                    resDesc = camRes->GetDesc();
-                    depthDescOk = true;
-                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                    depthDescOk = false;
-                }
-            }
-        }
-
-        if (depthDescOk) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srvDesc.Texture2D.MipLevels = resDesc.MipLevels > 0 ? resDesc.MipLevels : 1;
-
-            if (depthRes == camRes || !depth.IsValid()) {
-                // When no valid depth texture exists, use the valid color format for the fallback SRV
-                srvDesc.Format = (colorFmt != DXGI_FORMAT_UNKNOWN) ? colorFmt : resDesc.Format;
-                if (srvDesc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                else if (srvDesc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) srvDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            } else {
                 DXGI_FORMAT actualFmt = (depth.identity.format != DXGI_FORMAT_UNKNOWN) ? 
                     static_cast<DXGI_FORMAT>(depth.identity.format) : resDesc.Format;
-                
                 switch (actualFmt) {
                     case DXGI_FORMAT_R32_TYPELESS:
                     case DXGI_FORMAT_D32_FLOAT:
@@ -715,33 +828,34 @@ void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const Dep
                         }
                         break;
                 }
-            }
-            __try {
-                m_device->CreateShaderResourceView(depthRes, &srvDesc, srvHandle);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                // If depth SRV creation fails (e.g. non-typeless D32_FLOAT with DENY_SHADER_RESOURCE),
-                // fallback safely to camRes so the descriptor heap entry is always valid
-                if (camRes && depthRes != camRes) {
-                    D3D12_SHADER_RESOURCE_VIEW_DESC fallbackDesc = {};
-                    fallbackDesc.Format = colorFmt;
-                    fallbackDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    fallbackDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    fallbackDesc.Texture2D.MipLevels = 1;
-                    __try {
-                        m_device->CreateShaderResourceView(camRes, &fallbackDesc, srvHandle);
-                    } __except (EXCEPTION_EXECUTE_HANDLER) {
-                    }
+                if (dx12_seh::SafeCreateShaderResourceView(m_device.Get(), depthRes, &srvDesc, srvHandle)) {
+                    m_slotRetainedResources[slot][1] = retainedDepth;
+                    outDepthBoundGameTex = true;
                 }
             }
         }
     }
+    if (!outDepthBoundGameTex) {
+        BindDummyDepthSrvLocked(slot);
+    }
 
     // t2: Transparent UI Overlay SRV (slot + 3) — always populated with a valid descriptor
     srvHandle.ptr += m_descriptorSize;
-    ID3D12Resource* uiBindRes = uiOverlay ? uiOverlay : camRes;
-    if (uiBindRes) {
+    if (uiOverlay) {
+        Microsoft::WRL::ComPtr<ID3D12Resource> retainedUi;
+        const bool isOwnedSnapshot = DX12UiSurfaceBridge::IsOwnedUiSnapshotResource(uiOverlay);
+        bool uiLiveOk = false;
+        if (isOwnedSnapshot) {
+            if (dx12_seh::SafeAddRefResource(uiOverlay)) {
+                retainedUi.Attach(uiOverlay);
+                uiLiveOk = true;
+            }
+        } else {
+            uiLiveOk = DX12BarrierBridge::SafeRetainTrackedResource(uiOverlay, retainedUi);
+        }
+
         D3D12_RESOURCE_DESC uiDesc{};
-        if (SafeGetResourceDesc(uiBindRes, uiDesc)) {
+        if (uiLiveOk && dx12_seh::SafeGetResourceDesc(uiOverlay, uiDesc)) {
             DXGI_FORMAT uiFmt = uiDesc.Format;
             switch (uiFmt) {
                 case DXGI_FORMAT_R8G8B8A8_TYPELESS:    uiFmt = DXGI_FORMAT_R8G8B8A8_UNORM; break;
@@ -756,11 +870,14 @@ void DX12StereoResourceManager::UpdateViews(const CameraSnapshot& cam, const Dep
             uiSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             uiSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             uiSrv.Texture2D.MipLevels = uiDesc.MipLevels > 0 ? uiDesc.MipLevels : 1;
-            __try {
-                m_device->CreateShaderResourceView(uiBindRes, &uiSrv, srvHandle);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (dx12_seh::SafeCreateShaderResourceView(m_device.Get(), uiOverlay, &uiSrv, srvHandle)) {
+                m_slotRetainedResources[slot][2] = retainedUi;
+                outUiBoundGameTex = true;
             }
         }
+    }
+    if (!outUiBoundGameTex) {
+        BindDummyUiSrvLocked(slot);
     }
 }
 

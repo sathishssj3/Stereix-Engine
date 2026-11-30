@@ -275,9 +275,7 @@ void InputManager::Update(XrSession session, bool menuPointerActive) {
 
     static bool s_lastToggleRequested = false;
     if (toggleRequested && !s_lastToggleRequested) {
-        OverlayManager::GetInstance().ToggleOverlay();
-        LOG_INFO("OverlayManager: In-headset menu toggled via VR motion controller (%s)",
-                 OverlayManager::GetInstance().IsOverlayVisible() ? "OPEN" : "CLOSED");
+        OverlayManager::GetInstance().ToggleOverlayFromGamepadChord("VR motion controller");
     }
     s_lastToggleRequested = toggleRequested;
 
@@ -332,8 +330,17 @@ void InputManager::Update(XrSession session, bool menuPointerActive) {
     const float trigL = GetFloat(session, m_actionTriggerLeft);
     const float trigR = GetFloat(session, m_actionTriggerRight);
 
-    // Phase 9: Real Trigger-click -> OS Left Mouse Button + tactile haptic click when pointing at curved Menus / Settings
-    const bool triggerClickNow = menuPointerActive && (trigR > 0.65f);
+    const bool overlayOpen = OverlayManager::GetInstance().IsOverlayVisible();
+    const bool overlayTriggerHeld = overlayOpen && (trigR > 0.65f);
+    OverlayManager::GetInstance().SetExternalTriggerState(overlayTriggerHeld);
+    static bool s_prevOverlayTriggerHeld = false;
+    if (overlayTriggerHeld && !s_prevOverlayTriggerHeld) {
+        ApplyRightHapticClick(session, 0.38f, 30000000);
+    }
+    s_prevOverlayTriggerHeld = overlayTriggerHeld;
+
+    // Phase 9: Real Trigger-click -> OS Left Mouse Button + tactile haptic click when pointing at game Menus / Settings
+    const bool triggerClickNow = (!overlayOpen) && menuPointerActive && (trigR > 0.65f);
     if (triggerClickNow && !m_menuLeftMouseHeld) {
         INPUT inp{};
         inp.type = INPUT_MOUSE;
@@ -387,6 +394,10 @@ void InputManager::Update(XrSession session, bool menuPointerActive) {
                     abs(state.Gamepad.sThumbLX) > 2000 || abs(state.Gamepad.sThumbLY) > 2000 ||
                     abs(state.Gamepad.sThumbRX) > 2000 || abs(state.Gamepad.sThumbRY) > 2000;
                     
+    if (overlayOpen) {
+        OverlayManager::GetInstance().FeedGamepadInput(state.Gamepad);
+    }
+
     InputHook::GetInstance().SetVRControllersActive(isActive);
     InputHook::GetInstance().UpdateEmulatedState(state);
 }

@@ -44,7 +44,8 @@ public:
     void Reset();
 
     // Per-frame control & anti-drift state updated by VrSessionOrchestrator
-    void SetFppOverride(bool enableFpp, float forwardMeters, float upMeters, float rightMeters, bool isLeftHanded, bool rowMajorHint);
+    void SetFppOverride(bool enableFpp, float forwardMeters, float upMeters, float rightMeters, bool isLeftHanded, bool rowMajorHint, bool writeAuthorized = false);
+    void SetWriteAuthorized(bool authorized);
     void BeginFrame();
 
     // Queue a persistently-mapped CBV slice bound via SetGraphicsRootConstantBufferView
@@ -57,6 +58,10 @@ public:
 
     bool HasLockedCamera() const;
     bool WasLastWriteApplied() const;
+    bool IsWriteAuthorized() const;
+    size_t GetCandidateCount() const;
+    bool IsValidatingCandidates() const;
+    bool WasOverrideAttemptFailed() const;
     uint64_t GetLockedBufferKey() const;
     uint32_t GetLockedMatrixOffset() const;
     bool IsLockedRange(uint64_t bufferKey, uint64_t spanBytes) const;
@@ -86,6 +91,8 @@ private:
 
     // Runtime FPP override parameters pushed each frame (read-lockless fast path available via mutex)
     bool  m_fppEnabled = false;
+    bool  m_writeAuthorized = false;
+    bool  m_overrideAttemptFailed = false;
     float m_fppForward = 0.0f;
     float m_fppUp = 0.0f;
     float m_fppRight = 0.0f;

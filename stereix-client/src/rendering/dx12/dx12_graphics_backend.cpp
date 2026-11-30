@@ -17,6 +17,7 @@
 #include "rendering/dx12/dx12_command_state_tracker.h"
 #include "rendering/dx12/dx12_descriptor_tracker.h"
 #include "rendering/dx12/dx12_ui_surface_tracker.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 #include "core/overlay_manager.h"
 #include "core/config_manager.h"
 #include "vr/vr_session_orchestrator.h"
@@ -31,11 +32,8 @@ namespace {
 bool InspectDepthResourceReadable(ID3D12Resource* res, DXGI_FORMAT& outResFormat, uint32_t& outFlags) {
     outResFormat = DXGI_FORMAT_UNKNOWN;
     outFlags = 0;
-    if (!res) return false;
     D3D12_RESOURCE_DESC dDesc = {};
-    __try {
-        dDesc = res->GetDesc();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (!dx12_seh::SafeGetResourceDesc(res, dDesc)) {
         return false;
     }
     outResFormat = dDesc.Format;
@@ -79,13 +77,9 @@ int GetDx12FormatCopyFamily(DXGI_FORMAT fmt) {
 }
 
 bool AreDx12ResourcesCopyCompatible(ID3D12Resource* dst, ID3D12Resource* src) {
-    if (!dst || !src) return false;
     D3D12_RESOURCE_DESC dstDesc{};
     D3D12_RESOURCE_DESC srcDesc{};
-    __try {
-        dstDesc = dst->GetDesc();
-        srcDesc = src->GetDesc();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (!dx12_seh::SafeGetResourceDesc(dst, dstDesc) || !dx12_seh::SafeGetResourceDesc(src, srcDesc)) {
         return false;
     }
     if (dstDesc.Format == srcDesc.Format) return true;
@@ -107,11 +101,8 @@ float ExtractPitchRad(const XrQuaternionf& q) {
 }
 
 bool InspectUiResourceSrvReadable(ID3D12Resource* res) {
-    if (!res) return false;
     D3D12_RESOURCE_DESC desc{};
-    __try {
-        desc = res->GetDesc();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (!dx12_seh::SafeGetResourceDesc(res, desc)) {
         return false;
     }
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
@@ -308,6 +299,12 @@ void DX12GraphicsBackend::ReleaseResources() {
         m_fenceManager->ProcessDeferredReleases();
     }
     DX12UiSurfaceBridge::ReleaseOwnedGpuResources();
+    if (m_renderer) {
+        m_renderer->ClearInFlightGameResources();
+    }
+    if (m_resourceManager) {
+        m_resourceManager->ClearAllRetainedResources();
+    }
     if (m_stateTracker) {
         m_stateTracker->Clear();
     }
@@ -375,6 +372,7 @@ void DX12GraphicsBackend::RenderStereo(
 
     // Wait for the next ring-buffer slot's GPU fence BEFORE updating CBV/SRV descriptors (HIGH-08)
     const uint32_t frameSlot = m_renderer->PrepareNextFrameSlot(m_fenceManager.get());
+    m_resourceManager->ClearSlotRetainedResources(frameSlot);
     if (m_dx12GpuProfiler) {
         m_dx12GpuProfiler->ReadCompletedPassMs(frameSlot);
     }
@@ -565,10 +563,33 @@ void DX12GraphicsBackend::RenderStereo(
 
     // Perform rendering dispatch and synchronize
     bool osrExecuted = false;
-    const bool renderCustomViewmodel = (m_menuModeWeight < 0.50f && vrOrch && vrOrch->ShouldRenderCustomFppViewmodel());
+    const float proj00 = camSnapshot.projection.m[0][0];
+    const float proj11 = camSnapshot.projection.m[1][1];
+    const bool validCamProj = camSnapshot.IsValid() &&
+        std::isfinite(proj00) && std::isfinite(proj11) &&
+        std::abs(proj00) > 0.05f && std::abs(proj11) > 0.05f;
+    bool renderCustomViewmodel =
+        finalStereoEnabled &&
+        (m_menuModeWeight <= 0.01f) &&
+        validCamProj &&
+        c.allowSyntheticFppViewmodel &&
+        c.thirdPersonObstructionCleared &&
+        vrOrch &&
+        vrOrch->ShouldRenderCustomFppViewmodel();
     VrFramePosePacket fppPosePacket{};
-    if (renderCustomViewmodel && vrOrch) {
+    if (renderCustomViewmodel) {
         fppPosePacket = vrOrch->GetPoseRig().ReadLatest();
+        auto validFovTan = [](const StereixFovTangents& f) {
+            return std::isfinite(f.tanLeft) && std::isfinite(f.tanRight) &&
+                   std::isfinite(f.tanDown) && std::isfinite(f.tanUp) &&
+                   (f.tanRight > f.tanLeft + 0.05f) && (f.tanUp > f.tanDown + 0.05f);
+        };
+        if (!fppPosePacket.trackingValid ||
+            (fppPosePacket.rawHeadPose.validFlags & 3u) != 3u ||
+            !validFovTan(fppPosePacket.eyeFovTan[0]) ||
+            !validFovTan(fppPosePacket.eyeFovTan[1])) {
+            renderCustomViewmodel = false;
+        }
     }
     bool success = m_renderer->RenderStereo(
         m_commandQueue.Get(), 
@@ -711,10 +732,32 @@ void DX12GraphicsBackend::SubmitStereoFrame(
                                               oxrSwapchain,
                                               leftDest, rightDest,
                                               leftPose, leftFov, rightPose, rightFov)) {
+            openxr::OpenXRFrameSubmitter::ScopedSubmissionGuard oxrGuard(
+                oxrSubmitter, xrRuntime->GetSession(), oxrSwapchain);
+
+            struct ScopedSubmitStateReset {
+                DX12GraphicsBackend& self;
+                ~ScopedSubmitStateReset() {
+                    std::lock_guard<std::mutex> hudLock(self.m_mutex);
+                    self.m_oxrLeftDest = nullptr;
+                    self.m_oxrRightDest = nullptr;
+                    self.m_oxrHudDest = nullptr;
+                    self.m_shaderHudActive = false;
+                    self.m_shaderHudRes = nullptr;
+                    self.m_uiPanelCurvedMenu = false;
+                    self.m_laserActive = false;
+                    self.m_menuWeightPrepared = false;
+                }
+            } stateResetGuard{*this};
+
             currentSnapshot.leftPose = leftPose;
             currentSnapshot.leftFov = leftFov;
             currentSnapshot.rightPose = rightPose;
             currentSnapshot.rightFov = rightFov;
+            OverlayManager::GetInstance().SetEyeStereoCalibrationRadians(
+                leftFov.angleLeft, leftFov.angleRight, leftFov.angleDown, leftFov.angleUp,
+                rightFov.angleLeft, rightFov.angleRight, rightFov.angleDown, rightFov.angleUp,
+                params.ipd);
 
             if (oxrSwapchain && m_resourceManager) {
                 if (oxrSwapchain->GetFormat() > 0) {
@@ -971,9 +1014,12 @@ void DX12GraphicsBackend::SubmitStereoFrame(
             const VrFramePosePacket posePkt = vrOrch ? vrOrch->GetPoseRig().ReadLatest() : VrFramePosePacket{};
             const bool vrRightHandTracked = posePkt.hands[1].isTracked;
             const bool softwareCursorOverlayActive = (m_cursorMoveFrames > 0u && uiOpaqueSamples >= 4u);
+            const bool stereixMenuVisible = OverlayManager::GetInstance().IsOverlayVisible();
+            static bool s_prevStereixMenuVisible = false;
+            static float s_prevMenuHandDir[3] = { 0.0f, 0.0f, -1.0f };
             const bool wantLaser = (m_laserMode == 2)
                 ? false
-                : ((m_laserMode == 1) || wantMenuQuad || translucentMenuActive ||
+                : ((m_laserMode == 1) || stereixMenuVisible || wantMenuQuad || translucentMenuActive ||
                    gameCursorVisible || softwareCursorOverlayActive || vrRightHandTracked);
 
             float laserOrig[3] = { 0.24f + (cursorU - 0.5f) * 0.14f, -0.34f + (0.5f - cursorV) * 0.08f, -0.22f };
@@ -989,16 +1035,28 @@ void DX12GraphicsBackend::SubmitStereoFrame(
                 const float hudScale = translucentMenuActive
                     ? (std::min)(1.35f, (std::max)(0.70f, rawScale))
                     : (std::min)(1.50f, (std::max)(0.50f, rawScale));
-                const float panelDist = wantMenuQuad ? cinemaDist : hudDist;
-                const float panelW = wantMenuQuad
-                    ? (2.80f * (panelDist / 2.0f))
-                    : (translucentMenuActive ? (2.85f * (panelDist / 1.75f) * hudScale) : (2.72f * (panelDist / 1.55f) * hudScale));
-                const float panelH = panelW / (wantMenuQuad ? ((gameAspect >= 0.5f && gameAspect <= 3.5f) ? gameAspect : (16.0f / 9.0f)) : clampedUiAspect);
-                const float bowK = wantMenuQuad
-                    ? 0.06f
-                    : (translucentMenuActive ? (0.16f * 0.28f) : (c.curvedHud ? (0.16f * (std::min)(0.42f, (std::max)(0.0f, c.hudCurvature))) : 0.0f));
-                const float panelYaw = anyAnchoredMenu ? m_menuYawDelta : 0.0f;
-                const float panelPitch = anyAnchoredMenu ? m_menuPitchDelta : 0.0f;
+                const float avgFovSpanX = (std::min)(4.0f, (std::max)(0.8f,
+                    0.5f * ((std::tan(leftFov.angleRight) - std::tan(leftFov.angleLeft)) +
+                            (std::tan(rightFov.angleRight) - std::tan(rightFov.angleLeft)))));
+                const float avgFovSpanY = (std::min)(4.0f, (std::max)(0.8f,
+                    0.5f * ((std::tan(leftFov.angleUp) - std::tan(leftFov.angleDown)) +
+                            (std::tan(rightFov.angleUp) - std::tan(rightFov.angleDown)))));
+                const float panelDist = stereixMenuVisible ? 1.65f : (wantMenuQuad ? cinemaDist : hudDist);
+                const float panelW = stereixMenuVisible
+                    ? (panelDist * avgFovSpanX)
+                    : (wantMenuQuad
+                        ? (2.80f * (panelDist / 2.0f))
+                        : (translucentMenuActive ? (2.85f * (panelDist / 1.75f) * hudScale) : (2.72f * (panelDist / 1.55f) * hudScale)));
+                const float panelH = stereixMenuVisible
+                    ? (panelDist * avgFovSpanY)
+                    : (panelW / (wantMenuQuad ? ((gameAspect >= 0.5f && gameAspect <= 3.5f) ? gameAspect : (16.0f / 9.0f)) : clampedUiAspect));
+                const float bowK = stereixMenuVisible
+                    ? 0.0f
+                    : (wantMenuQuad
+                        ? 0.06f
+                        : (translucentMenuActive ? (0.16f * 0.28f) : (c.curvedHud ? (0.16f * (std::min)(0.42f, (std::max)(0.0f, c.hudCurvature))) : 0.0f)));
+                const float panelYaw = stereixMenuVisible ? 0.0f : (anyAnchoredMenu ? m_menuYawDelta : 0.0f);
+                const float panelPitch = stereixMenuVisible ? 0.0f : (anyAnchoredMenu ? m_menuPitchDelta : 0.0f);
 
                 if (vrRightHandTracked) {
                     // Transform OpenXR right-hand aim ray into head-relative space, then into curved panel-local space
@@ -1040,7 +1098,17 @@ void DX12GraphicsBackend::SubmitStereoFrame(
                     const float hitU = 0.5f + xEst / panelW;
                     const float hitV = 0.5f - yEst / panelH;
                     pointerInBounds = (hitU >= 0.0f && hitU <= 1.0f && hitV >= 0.0f && hitV <= 1.0f);
-                    if ((anyAnchoredMenu || gameCursorVisible) && pointerInBounds && gameHwnd && IsWindow(gameHwnd)) {
+                    if (stereixMenuVisible) {
+                        const float dirDelta =
+                            std::fabs(dirLoc[0] - s_prevMenuHandDir[0]) +
+                            std::fabs(dirLoc[1] - s_prevMenuHandDir[1]) +
+                            std::fabs(dirLoc[2] - s_prevMenuHandDir[2]);
+                        const bool aimMoved = s_prevStereixMenuVisible && (dirDelta > 0.0025f);
+                        s_prevMenuHandDir[0] = dirLoc[0];
+                        s_prevMenuHandDir[1] = dirLoc[1];
+                        s_prevMenuHandDir[2] = dirLoc[2];
+                        OverlayManager::GetInstance().SetExternalPointerPosition(pointerInBounds, aimMoved, hitU, hitV);
+                    } else if ((anyAnchoredMenu || gameCursorVisible) && pointerInBounds && gameHwnd && IsWindow(gameHwnd)) {
                         RECT rc{};
                         if (GetClientRect(gameHwnd, &rc) && (rc.right - rc.left) > 16 && (rc.bottom - rc.top) > 16) {
                             POINT targetPt{
@@ -1053,6 +1121,9 @@ void DX12GraphicsBackend::SubmitStereoFrame(
                         }
                     }
                 } else {
+                    if (stereixMenuVisible) {
+                        OverlayManager::GetInstance().SetExternalPointerPosition(false, false, 0.5f, 0.5f);
+                    }
                     // Desktop / SteamVR Null Driver: project live cursor onto curved floating Menu/HUD panel
                     const float px = (cursorU - 0.5f) * panelW;
                     const float py = (0.5f - cursorV) * panelH;
@@ -1061,9 +1132,12 @@ void DX12GraphicsBackend::SubmitStereoFrame(
                     RotatePanelToHeadSpace(px, py, pz, panelYaw, panelPitch, laserHit);
                     pointerInBounds = (cursorU >= 0.0f && cursorU <= 1.0f && cursorV >= 0.0f && cursorV <= 1.0f);
                 }
+            } else if (stereixMenuVisible) {
+                OverlayManager::GetInstance().SetExternalPointerPosition(false, false, 0.5f, 0.5f);
             }
+            s_prevStereixMenuVisible = stereixMenuVisible;
             if (auto* mutOrch = SubsystemContext::Get().GetVrOrchestrator()) {
-                mutOrch->GetPoseRig().SetMenuPointerState(anyAnchoredMenu || gameCursorVisible, pointerInBounds);
+                mutOrch->GetPoseRig().SetMenuPointerState(stereixMenuVisible || anyAnchoredMenu || gameCursorVisible, pointerInBounds || stereixMenuVisible);
             }
 
             DXGI_FORMAT hudDestFmt = DXGI_FORMAT_UNKNOWN;
@@ -1100,8 +1174,9 @@ void DX12GraphicsBackend::SubmitStereoFrame(
                             hudAcquired = true;
                             if (oxrSwapchain->WaitHudImage()) {
                                 ID3D12Resource* hudDest = oxrSwapchain->GetHudSwapchainImageDX12(hudImageIndex);
-                                if (hudDest) {
-                                    hudDestFmt = hudDest->GetDesc().Format;
+                                D3D12_RESOURCE_DESC hudDesc{};
+                                if (hudDest && dx12_seh::SafeGetResourceDesc(hudDest, hudDesc)) {
+                                    hudDestFmt = hudDesc.Format;
                                     if (AreDx12ResourcesCopyCompatible(hudDest, effectiveUiRes)) {
                                         std::lock_guard<std::mutex> hudLock(m_mutex);
                                         m_oxrHudDest = hudDest;
@@ -1243,6 +1318,7 @@ void DX12GraphicsBackend::SubmitStereoFrame(
             oxrSubmitter->ReleaseAndEndDX12(
                 xrRuntime->GetSession(), xrRuntime->GetReferenceSpace(),
                 oxrSwapchain, submitW, submitH, submitW, submitH);
+            oxrGuard.Commit();
 
             stateMonitor.UpdateStereoHealth(stereoOk || (currentSnapshot.backBuffer != nullptr));
             stateMonitor.UpdateOpenXrHealth(true);

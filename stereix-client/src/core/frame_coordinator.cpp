@@ -81,6 +81,18 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
 
   m_currentSnapshot = snapshot;
   m_frameActive = true;
+  // ScopedFrame runs OnPresentBegin inside its constructor, so an exception thrown here
+  // would skip ~ScopedFrame(); roll back active frame state automatically on any throw.
+  struct FrameBeginRollbackGuard {
+    FrameCoordinator& coordinator;
+    bool committed = false;
+    ~FrameBeginRollbackGuard() {
+      if (!committed) {
+        coordinator.OnPresentEnd();
+      }
+    }
+  } rollbackGuard{*this};
+
   m_globalFrameCounter++;
 
   m_stateMonitor.BeginFrame(m_globalFrameCounter);
@@ -97,6 +109,7 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
     if (validation.status != Dx11ValidationStatus::VALID) {
       SubsystemContext::Get().GetCameraLockManager()->Reset();
       SubsystemContext::Get().GetDepthLockManager()->OnDeviceLost();
+      rollbackGuard.committed = true;
       return;
     }
   } else if (m_currentSnapshot.backend == GraphicsBackend::DX12) {
@@ -145,6 +158,9 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
                OverlayManager::GetInstance().IsOverlayVisible() ? "YES" : "NO");
   }
   s_lastKeyboardToggle = keyboardPressed;
+
+  // Poll DualSense / DirectInput / XInput physical controllers globally so L3+R3 always works even when XInput is idle
+  OverlayManager::GetInstance().PollHardwareToggleAndNavigation();
 
   // Keyboard shortcut for Virtual Cinema & Pose Rig Recentering (F12 or Ctrl+Alt+R)
   static bool s_lastRecenterToggle = false;
@@ -373,6 +389,7 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
       LOG_INFO("FrameCoordinator: Created Vulkan graphics backend.");
     } else {
       LOG_ERROR("FrameCoordinator: Unsupported graphics backend.");
+      rollbackGuard.committed = true;
       return;
     }
   }
@@ -582,6 +599,7 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
       if (!m_oxrSwapchain) {
         m_stateMonitor.UpdateStereoHealth(false);
         m_stateMonitor.UpdateOpenXrHealth(false);
+        rollbackGuard.committed = true;
         return;
       }
 
@@ -694,6 +712,13 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
           ci.cbSize = sizeof(CURSORINFO);
           const bool cursorVisible = (GetCursorInfo(&ci) != FALSE) && ((ci.flags & CURSOR_SHOWING) != 0);
 
+          const float p00 = camSnapshot.projection.m[0][0];
+          const float p11 = camSnapshot.projection.m[1][1];
+          const bool validProj = camSnapshot.IsValid() &&
+              std::isfinite(p00) && std::isfinite(p11) &&
+              std::abs(p00) > 0.05f && std::abs(p11) > 0.05f;
+          auto* pageScanner = SubsystemContext::Get().GetPageScanner();
+
           SceneClassifierInputs sIn{};
           sIn.dtSeconds = dtSec;
           sIn.depthClearCount = bTel.frameDepthClearCount;
@@ -704,6 +729,13 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
           if (activeCfg.forceCinemaMode) {
               sIn.manualOverride = TheaterOverrideMode::FORCE_THEATER;
           }
+          sIn.profileAllowSyntheticFppViewmodel = activeCfg.allowSyntheticFppViewmodel;
+          sIn.thirdPersonObstructionCleared = activeCfg.thirdPersonObstructionCleared;
+          sIn.hasValidProjectionMatrix = validProj;
+          sIn.stereoSessionActive = xrReady && m_lastCompatibility.shouldAttemptStereo && bTel.depthVerifiedForStereo;
+          sIn.pageScanActive = pageScanner ? pageScanner->IsScanActive() : false;
+          sIn.trackerCandidateCount = static_cast<uint32_t>(m_deltaTracker.GetCandidateCount());
+          sIn.trackerValidating = m_deltaTracker.IsValidating();
 
           HudLayerSettings hSet{};
           hSet.showVrHud = activeCfg.showVrHud;
@@ -799,6 +831,7 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
     m_stateMonitor.UpdateStereoHealth(false);
     m_stateMonitor.UpdateOpenXrHealth(false);
   }
+  rollbackGuard.committed = true;
 }
 
 void FrameCoordinator::OnPresentEnd() {

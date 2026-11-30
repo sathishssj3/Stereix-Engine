@@ -11,6 +11,7 @@
 //   or touched by Enhanced Barriers so the stereo renderer never issues an illegal barrier.
 
 #include <d3d12.h>
+#include <wrl/client.h>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -23,6 +24,7 @@ struct DX12CommandStateTrackerStats {
     uint64_t committedBarriers = 0;
     uint64_t splitBarriersObserved = 0;
     uint64_t enhancedBarriersObserved = 0;
+    uint64_t aliasingBarriersObserved = 0;
     size_t trackedResources = 0;
 };
 
@@ -57,6 +59,9 @@ public:
     void MarkResourceEnhancedBarriersUsed(ID3D12Resource* resource);
     void RecordEnhancedBarrierActivity();
 
+    // Purges state & pending transitions when a resource's COM refcount hits 0
+    void OnResourceReleased(ID3D12Resource* resource);
+
     // Returns true ONLY when the exact legacy state of (resource, subresource) is known and safe
     // to transition (NOT mid-split-barrier, NOT enhanced-barrier-tainted).
     bool TryGetKnownState(
@@ -78,10 +83,12 @@ public:
 private:
     struct PendingTransition {
         ID3D12Resource* resource = nullptr;
+        ID3D12Resource* aliasingAfter = nullptr;
         UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_STATES stateAfter = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_BARRIER_FLAGS flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        bool isAliasing = false;
     };
 
     struct SubresourceTrack {
@@ -111,6 +118,7 @@ private:
     uint64_t m_committedBarriers = 0;
     uint64_t m_splitBarriersObserved = 0;
     uint64_t m_enhancedBarriersObserved = 0;
+    uint64_t m_aliasingBarriersObserved = 0;
 };
 
 // Pure rendering-layer bridge (hooks push into this; rendering reads from it — zero rendering->hooks dependency, zero singletons)
@@ -121,12 +129,20 @@ struct FrameDrawTelemetry {
     bool enhancedBarriersObserved = false;
 };
 
+using DX12ResourceReleaseFn = ULONG(__stdcall*)(ID3D12Resource*);
+
 void RecordResourceBarriers(ID3D12GraphicsCommandList* cmdList, UINT numBarriers, const D3D12_RESOURCE_BARRIER* barriers);
 void RecordCommandListReset(ID3D12GraphicsCommandList* cmdList);
 void CommitCommandLists(D3D12_COMMAND_LIST_TYPE queueType, UINT numCommandLists, ID3D12CommandList* const* cmdLists);
 void MarkResourceEnhancedBarriersUsed(ID3D12Resource* resource);
 void RecordEnhancedBarrierActivity();
 void Clear();
+void SetResourceReleaseHookActive(bool active);
+bool IsResourceReleaseHookActive();
+void TrackLiveResource(ID3D12Resource* resource);
+ULONG InterceptResourceRelease(ID3D12Resource* resource, DX12ResourceReleaseFn origRelease, bool& outDestroyedTracked);
+void OnResourceReleased(ID3D12Resource* resource);
+bool SafeRetainTrackedResource(ID3D12Resource* resource, Microsoft::WRL::ComPtr<ID3D12Resource>& outRetained);
 bool TryGetTrackedResourceState(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES& outState);
 DX12TrackedStateStatus QueryTrackedResourceState(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES& outState);
 DX12CommandStateTrackerStats GetStats();

@@ -1,5 +1,6 @@
 #include "rendering/dx12/dx12_ui_surface_tracker.h"
 #include "rendering/dx12/dx12_command_state_tracker.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
@@ -484,7 +485,8 @@ public:
             }
         }
         if (!matchedUiRes) return;
-        if (cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        D3D12_COMMAND_LIST_TYPE clType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        if (!dx12_seh::SafeCommandListGetType(cmdList, clType) || clType != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
 
         std::lock_guard<std::mutex> capLock(m_captureMutex);
         if (!m_captureActive.load(std::memory_order_relaxed) || !m_captureDevice) return;
@@ -665,6 +667,29 @@ public:
             ReleaseOwnedGpuResources();
         }
         return changed;
+    }
+
+    void OnResourceReleased(ID3D12Resource* resource) {
+        if (!resource) return;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto it = m_rtvMap.begin(); it != m_rtvMap.end(); ) {
+                if (it->second.resource == resource) {
+                    it = m_rtvMap.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            m_frameActivity.erase(resource);
+            m_knownBackBuffers.erase(resource);
+        }
+        {
+            std::lock_guard<std::mutex> capLock(m_captureMutex);
+            for (auto& slot : m_activeUiTargets) {
+                ID3D12Resource* expected = resource;
+                slot.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            }
+        }
     }
 
     void Clear() {
@@ -848,6 +873,10 @@ bool ConsumeFrameUiSurface(
 
 bool ClearIfDeviceChanged(ID3D12Device* currentDevice) {
     return g_uiSurfaceState.ClearIfDeviceChanged(currentDevice);
+}
+
+void OnResourceReleased(ID3D12Resource* resource) {
+    g_uiSurfaceState.OnResourceReleased(resource);
 }
 
 void Clear() {

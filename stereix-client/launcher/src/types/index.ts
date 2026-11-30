@@ -57,10 +57,12 @@ export interface VRConfig {
   hudOpacity?:             number;
   hudYawDeadzoneDeg?:      number;
   autoTheaterMode?:        boolean;
-  seatedMode?:             boolean;
-  enableDredDiagnostics?:  boolean;
-  enableLayer2Adapter?:    boolean;
-  aiNotes?:                string;
+  seatedMode?:                    boolean;
+  enableDredDiagnostics?:         boolean;
+  enableLayer2Adapter?:           boolean;
+  allowSyntheticFppViewmodel?:    boolean;
+  thirdPersonObstructionCleared?: boolean;
+  aiNotes?:                       string;
 }
 
 export interface VRStatus {

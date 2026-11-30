@@ -77,6 +77,31 @@ public:
     SubmitterState GetState() const { return state_; }
     void ResetState() { state_ = SubmitterState::WAIT_FRAME; }
     XrTime GetPredictedDisplayTime() const { return currentFrameState_.predictedDisplayTime; }
+    bool IsFrameBegun() const { return frameBegun_; }
+
+    /// Abort an in-flight OpenXR frame cleanly (releasing acquired eye/HUD swapchain images
+    /// and submitting an empty xrEndFrame) so a mid-frame exception never leaks swapchain acquires.
+    void AbortFrame(XrSession session, OpenXRSwapchainManager* swapchainManager);
+
+    /// RAII guard ensuring AbortFrame executes if control unwinds before ReleaseAndEnd* runs.
+    class ScopedSubmissionGuard {
+    public:
+        ScopedSubmissionGuard(OpenXRFrameSubmitter* submitter, XrSession session, OpenXRSwapchainManager* swapchainManager) noexcept
+            : submitter_(submitter), session_(session), swapchainManager_(swapchainManager) {}
+        ~ScopedSubmissionGuard() {
+            if (!committed_ && submitter_) {
+                submitter_->AbortFrame(session_, swapchainManager_);
+            }
+        }
+        void Commit() noexcept { committed_ = true; }
+        ScopedSubmissionGuard(const ScopedSubmissionGuard&) = delete;
+        ScopedSubmissionGuard& operator=(const ScopedSubmissionGuard&) = delete;
+    private:
+        OpenXRFrameSubmitter* submitter_;
+        XrSession session_;
+        OpenXRSwapchainManager* swapchainManager_;
+        bool committed_ = false;
+    };
 
     // Non-blocking shutdown signal so FrameCoordinator can destroy the OpenXR session
     // (unblocking any active xrWaitFrame) before joining the pacing thread (HIGH-09).
@@ -127,6 +152,7 @@ private:
     void StopPacingThread();
     void PacingThreadLoop();
     bool WaitAndBeginFrame(XrSession session);
+    void EndEmptyFrame(XrSession session);
     bool ConsumePacedFrameState(XrSession session, XrFrameState& outFrameState, bool& outPacingBusyOrFailed);
     void TriggerNextPacingWait(XrSession session);
 
@@ -159,6 +185,7 @@ private:
     bool pacingFrameReady_ = false;
     bool pacingFailed_ = false;
     bool quadLayerFallbackActive_ = false;
+    bool frameBegun_ = false;
 };
 
 } // namespace openxr

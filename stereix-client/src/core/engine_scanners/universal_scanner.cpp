@@ -176,6 +176,8 @@ void UniversalScanner::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_initialized = false;
     m_hasLock = false;
+    m_writeAuthorized = false;
+    m_overrideAttemptFailed = false;
     m_fastLockedBaseVA.store(0, std::memory_order_release);
     m_fastLockedEndVA.store(0, std::memory_order_release);
     m_pendingSlices.clear();
@@ -192,6 +194,7 @@ void UniversalScanner::Reset() {
     m_fastLockedEndVA.store(0, std::memory_order_release);
     m_lockedInvalidStreak = 0;
     m_lastWriteApplied = false;
+    m_overrideAttemptFailed = false;
     m_loggedOverrideEnabled = false;
     m_hasBaseline = false;
     m_pendingSlices.clear();
@@ -205,19 +208,35 @@ void UniversalScanner::SetFppOverride(
     float upMeters,
     float rightMeters,
     bool isLeftHanded,
-    bool rowMajorHint)
+    bool rowMajorHint,
+    bool writeAuthorized)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_fppEnabled && !enableFpp) {
-        LOG_INFO("[FPV] First-person mode disabled (UniversalScanner CBV override inactive).");
+    const bool wasActiveIntent = m_fppEnabled && m_writeAuthorized;
+    const bool newActiveIntent = enableFpp && writeAuthorized;
+    if (wasActiveIntent && !newActiveIntent) {
+        LOG_INFO("[FPV] First-person mode disabled (UniversalScanner CBV override inactive; fpp=%d auth=%d).",
+                 enableFpp ? 1 : 0, writeAuthorized ? 1 : 0);
         m_loggedOverrideEnabled = false;
     }
+    if (!enableFpp) {
+        m_overrideAttemptFailed = false;
+    }
     m_fppEnabled = enableFpp;
+    m_writeAuthorized = writeAuthorized;
     m_fppForward = forwardMeters;
     m_fppUp = upMeters;
     m_fppRight = rightMeters;
     m_isLeftHandedHint = isLeftHanded;
     m_rowMajorHint = rowMajorHint;
+}
+
+void UniversalScanner::SetWriteAuthorized(bool authorized) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_writeAuthorized && !authorized) {
+        m_loggedOverrideEnabled = false;
+    }
+    m_writeAuthorized = authorized;
 }
 
 void UniversalScanner::BeginFrame() {
@@ -449,6 +468,9 @@ bool UniversalScanner::ApplyOrRestoreOnLayout(void* data, size_t size, const Cbv
             m_fastLockedBaseVA.store(0, std::memory_order_release);
             m_fastLockedEndVA.store(0, std::memory_order_release);
             m_hasBaseline = false;
+            if (m_fppEnabled && m_writeAuthorized) {
+                m_overrideAttemptFailed = true;
+            }
         }
         m_lastWriteApplied = false;
         return false;
@@ -477,9 +499,9 @@ bool UniversalScanner::ApplyOrRestoreOnLayout(void* data, size_t size, const Cbv
         m_hasBaseline = true;
     }
 
-    if (!m_fppEnabled) {
+    if (!m_fppEnabled || !m_writeAuthorized) {
         // Restore cleanly if buffer still holds our modified matrix
-        if (MaxDiff16(curPrimary, m_lastWrittenView) <= 0.02f) {
+        if (m_hasBaseline && MaxDiff16(curPrimary, m_lastWrittenView) <= 0.02f) {
             WriteCanonicalCBMatrix(viewPtr, layout.rowMajorInMemory, layout.isCompact3x4, m_lastOriginalView);
             if (layout.hasWorld) {
                 const int64_t worldAbs = static_cast<int64_t>(layout.viewOffset) + layout.worldOffset;
@@ -518,6 +540,7 @@ bool UniversalScanner::ApplyOrRestoreOnLayout(void* data, size_t size, const Cbv
     const float* partnerWrite = layout.viewSlotIsWorld ? newView : newWorld;
     if (!WriteCanonicalCBMatrix(viewPtr, layout.rowMajorInMemory, layout.isCompact3x4, primaryWrite)) {
         m_lastWriteApplied = false;
+        m_overrideAttemptFailed = true;
         return false;
     }
 
@@ -553,6 +576,7 @@ bool UniversalScanner::ApplyOrRestoreOnLayout(void* data, size_t size, const Cbv
 
     std::memcpy(m_lastWrittenView, primaryWrite, sizeof(m_lastWrittenView));
     m_lastWriteApplied = true;
+    m_overrideAttemptFailed = false;
     if (!m_loggedOverrideEnabled) {
         m_loggedOverrideEnabled = true;
         LOG_INFO("[FPV] Camera transform override enabled (CBV key=0x%llX off=+%u compact=%d newPos=(%.2f,%.2f,%.2f))",
@@ -652,6 +676,26 @@ bool UniversalScanner::HasLockedCamera() const {
 bool UniversalScanner::WasLastWriteApplied() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_lastWriteApplied;
+}
+
+bool UniversalScanner::IsWriteAuthorized() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_writeAuthorized;
+}
+
+size_t UniversalScanner::GetCandidateCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_candidateStats.size();
+}
+
+bool UniversalScanner::IsValidatingCandidates() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return !m_hasLock && !m_candidateStats.empty();
+}
+
+bool UniversalScanner::WasOverrideAttemptFailed() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_overrideAttemptFailed;
 }
 
 uint64_t UniversalScanner::GetLockedBufferKey() const {

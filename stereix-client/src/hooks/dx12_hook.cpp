@@ -106,6 +106,59 @@ typedef void(__stdcall* CopyDescriptorsSimple_t)(ID3D12Device*, UINT, D3D12_CPU_
 CopyDescriptorsSimple_t OriginalCopyDescriptorsSimple = nullptr;
 static void* g_targetCopyDescriptorsSimple = nullptr;
 
+constexpr size_t kMaxResourceReleaseHooks = 4;
+typedef ULONG(__stdcall* ResourceRelease_t)(ID3D12Resource*);
+ResourceRelease_t OriginalResourceRelease[kMaxResourceReleaseHooks] = {};
+static void* g_targetResourceRelease[kMaxResourceReleaseHooks] = {};
+static void* g_collectedReleaseTargetsDX12[kMaxResourceReleaseHooks] = {};
+static size_t g_collectedReleaseTargetCountDX12 = 0;
+static std::atomic<bool> g_dx12HooksActive{false};
+
+static void NotifyExternalTrackersOnResourceDestroyed(ID3D12Resource* res) {
+    if (!res) {
+        return;
+    }
+    Dx12DescriptorTracker::Get().OnResourceReleased(res);
+    DX12UiSurfaceBridge::OnResourceReleased(res);
+    auto& ctx = SubsystemContext::Get();
+    if (auto collector = ctx.GetDepthCandidateCollector()) {
+        collector->OnDepthSurfaceReleased(static_cast<void*>(res));
+    }
+    if (auto lockMgr = ctx.GetDepthLockManager()) {
+        lockMgr->OnDepthSurfaceReleased(static_cast<void*>(res));
+    }
+}
+
+template <size_t Index>
+ULONG __stdcall hkResourceRelease(ID3D12Resource* pResource) {
+    ResourceRelease_t original = OriginalResourceRelease[Index];
+    if (!original) {
+        return 0;
+    }
+    if (!g_dx12HooksActive.load(std::memory_order_acquire) || !pResource) {
+        return original(pResource);
+    }
+    bool destroyedTracked = false;
+    ULONG refCount = DX12BarrierBridge::InterceptResourceRelease(
+        pResource,
+        reinterpret_cast<DX12BarrierBridge::DX12ResourceReleaseFn>(original),
+        destroyedTracked);
+    if (destroyedTracked) {
+        NotifyExternalTrackersOnResourceDestroyed(pResource);
+    }
+    return refCount;
+}
+
+static void* GetResourceReleaseHookTrampoline(size_t index) {
+    switch (index) {
+        case 0: return reinterpret_cast<void*>(&hkResourceRelease<0>);
+        case 1: return reinterpret_cast<void*>(&hkResourceRelease<1>);
+        case 2: return reinterpret_cast<void*>(&hkResourceRelease<2>);
+        case 3: return reinterpret_cast<void*>(&hkResourceRelease<3>);
+        default: return nullptr;
+    }
+}
+
 
 static void* g_targetExecuteCommandLists = nullptr;
 static void* g_targetDrawIndexedInstanced = nullptr;
@@ -271,6 +324,11 @@ void VerifyHookIntegrityDX12() {
     verify(g_targetCreateDepthStencilView, "CreateDepthStencilView");
     verify(g_targetCopyDescriptors, "CopyDescriptors");
     verify(g_targetCopyDescriptorsSimple, "CopyDescriptorsSimple");
+    for (size_t i = 0; i < kMaxResourceReleaseHooks; ++i) {
+        if (g_targetResourceRelease[i]) {
+            verify(g_targetResourceRelease[i], "ResourceRelease");
+        }
+    }
 }
 
 template<typename SwapChainType, typename OriginalFunc, typename... Args>
@@ -328,6 +386,7 @@ HRESULT ProcessPresentDX12(SwapChainType* pSwapChain, OriginalFunc originalFunc,
         RenderFrameSnapshot snapshot = Dx12LifecycleManager::Get().ProcessPresent(pSwapChain, pQueue, hr);
 
         // Exception-safe RAII frame lifecycle (null-guarded, HIGH-05)
+        seh::ResetLastHardwareFaultForCurrentThread();
         if (auto* frameCoord = SubsystemContext::Get().GetFrameCoordinator()) {
             ScopedFrame frame(*frameCoord, snapshot);
         }
@@ -342,7 +401,11 @@ HRESULT ProcessPresentDX12(SwapChainType* pSwapChain, OriginalFunc originalFunc,
     } catch (const std::exception& e) {
         LOG_ERROR("DX12Hook: ProcessPresent exception caught: %s", e.what());
     } catch (...) {
-        LOG_ERROR("DX12Hook: ProcessPresent unknown exception caught. Check VEH observer logs for SEH code.");
+        char faultBuf[256]{};
+        seh::FormatLastHardwareFault(faultBuf, sizeof(faultBuf));
+        LOG_ERROR("DX12Hook: ProcessPresent unknown exception caught (%s, inModCount=%llu).",
+                  faultBuf,
+                  static_cast<unsigned long long>(seh::GetVehObservedCount().load(std::memory_order_relaxed)));
     }
 
     return hr;
@@ -499,6 +562,9 @@ void __stdcall hkCreateRenderTargetView(ID3D12Device* pDevice, ID3D12Resource* p
                 std::memory_order_relaxed);
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
+    if (pResource) {
+        DX12BarrierBridge::TrackLiveResource(pResource);
+    }
     if (pResource && DestDescriptor.ptr != 0) {
         DX12UiSurfaceBridge::RegisterRtvDescriptor(pDevice, DestDescriptor, pResource, pDesc);
     }
@@ -508,6 +574,9 @@ void __stdcall hkCreateRenderTargetView(ID3D12Device* pDevice, ID3D12Resource* p
 }
 
 void __stdcall hkCreateDepthStencilView(ID3D12Device* pDevice, ID3D12Resource* pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    if (pResource) {
+        DX12BarrierBridge::TrackLiveResource(pResource);
+    }
     Dx12DescriptorTracker::Get().RegisterDescriptor(pDevice, DestDescriptor, pResource, pDesc);
     if (OriginalCreateDepthStencilView) {
         OriginalCreateDepthStencilView(pDevice, pResource, pDesc, DestDescriptor);
@@ -912,6 +981,36 @@ bool Initialize() {
     }
     void* executeCommandListsAddress = pCommandQueueVtable[10];
     
+    g_collectedReleaseTargetCountDX12 = 0;
+    for (size_t i = 0; i < kMaxResourceReleaseHooks; ++i) {
+        g_collectedReleaseTargetsDX12[i] = nullptr;
+    }
+    auto collectReleaseTarget = [](ID3D12Resource* res) {
+        if (!res || g_collectedReleaseTargetCountDX12 >= kMaxResourceReleaseHooks) {
+            return;
+        }
+        void** vtable = *reinterpret_cast<void***>(res);
+        if (!vtable) {
+            return;
+        }
+        void* releaseFn = vtable[2];
+        if (!releaseFn) {
+            return;
+        }
+        for (size_t i = 0; i < g_collectedReleaseTargetCountDX12; ++i) {
+            if (g_collectedReleaseTargetsDX12[i] == releaseFn) {
+                return;
+            }
+        }
+        g_collectedReleaseTargetsDX12[g_collectedReleaseTargetCountDX12++] = releaseFn;
+    };
+
+    ID3D12Resource* pDummyBackBuffer = nullptr;
+    if (SUCCEEDED(pSwapChain0->GetBuffer(0, IID_PPV_ARGS(&pDummyBackBuffer))) && pDummyBackBuffer) {
+        collectReleaseTarget(pDummyBackBuffer);
+        pDummyBackBuffer->Release();
+    }
+
     pSwapChain0->Release();
     pSwapChain1->Release();
     dxgiFactory->Release();
@@ -921,7 +1020,49 @@ bool Initialize() {
         void** pResourceVtable = *reinterpret_cast<void***>(pDummyResource);
         mapAddress = pResourceVtable[8];
         unmapAddress = pResourceVtable[9];
+        collectReleaseTarget(pDummyResource);
         pDummyResource->Release();
+    }
+    if (pDevice) {
+        D3D12_HEAP_DESC heapDesc = {};
+        heapDesc.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        heapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heapDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+
+        D3D12_RESOURCE_DESC probeBufferDesc = {};
+        probeBufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        probeBufferDesc.Alignment = 0;
+        probeBufferDesc.Width = 256;
+        probeBufferDesc.Height = 1;
+        probeBufferDesc.DepthOrArraySize = 1;
+        probeBufferDesc.MipLevels = 1;
+        probeBufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+        probeBufferDesc.SampleDesc = {1, 0};
+        probeBufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        probeBufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        ID3D12Heap* pDummyHeap = nullptr;
+        if (SUCCEEDED(pDevice->CreateHeap(&heapDesc, IID_PPV_ARGS(&pDummyHeap))) && pDummyHeap) {
+            ID3D12Resource* pPlacedRes = nullptr;
+            if (SUCCEEDED(pDevice->CreatePlacedResource(
+                    pDummyHeap, 0, &probeBufferDesc, D3D12_RESOURCE_STATE_COMMON,
+                    nullptr, IID_PPV_ARGS(&pPlacedRes))) && pPlacedRes) {
+                collectReleaseTarget(pPlacedRes);
+                pPlacedRes->Release();
+            }
+            pDummyHeap->Release();
+        }
+
+        D3D12_RESOURCE_DESC reservedDesc = probeBufferDesc;
+        reservedDesc.Width = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        ID3D12Resource* pReservedRes = nullptr;
+        if (SUCCEEDED(pDevice->CreateReservedResource(
+                &reservedDesc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(&pReservedRes))) && pReservedRes) {
+            collectReleaseTarget(pReservedRes);
+            pReservedRes->Release();
+        }
     }
 
     // Extract Command List VTable for Reset, DrawIndexedInstanced, ExecuteIndirect, ResourceBarrier, OMSetRenderTargets, ClearDepthStencilView, ClearRenderTargetView, BeginRenderPass
@@ -1213,6 +1354,34 @@ bool Initialize() {
         MH_EnableHook(unmapAddress);
     }
 
+    size_t installedReleaseHooks = 0;
+    for (size_t i = 0; i < g_collectedReleaseTargetCountDX12 && i < kMaxResourceReleaseHooks; ++i) {
+        void* target = g_collectedReleaseTargetsDX12[i];
+        void* detour = GetResourceReleaseHookTrampoline(i);
+        if (!target || !IsValidHookTarget(target) || !detour) {
+            continue;
+        }
+        if (MH_CreateHook(target, detour, reinterpret_cast<void**>(&OriginalResourceRelease[i])) == MH_OK) {
+            g_targetResourceRelease[i] = target;
+            if (MH_EnableHook(target) == MH_OK) {
+                ++installedReleaseHooks;
+            } else {
+                LOG_WARN("DX12Hook: Failed to enable Resource::Release hook slot %zu", i);
+                MH_RemoveHook(target);
+                g_targetResourceRelease[i] = nullptr;
+                OriginalResourceRelease[i] = nullptr;
+            }
+        } else {
+            LOG_WARN("DX12Hook: Failed to create Resource::Release hook slot %zu", i);
+        }
+    }
+    const bool releaseHooksReady = (installedReleaseHooks > 0);
+    g_dx12HooksActive.store(true, std::memory_order_release);
+    DX12BarrierBridge::SetResourceReleaseHookActive(releaseHooksReady);
+    if (releaseHooksReady) {
+        LOG_INFO("DX12Hook: Armed %zu unique ID3D12Resource::Release lifetime hook(s)", installedReleaseHooks);
+    }
+
     LOG_DEBUG("DX12Hook: Dummy Initialize success (Map/Unmap/RootCBV CBV scanner armed), waiting for DynamicHook");
     return true;
 }
@@ -1245,7 +1414,16 @@ void Shutdown() {
     removeHook(g_targetResizeBuffers1);
     removeHook(g_targetSetGraphicsRootCbv);
     removeHook(g_targetMapDX12);
+    g_dx12HooksActive.store(false, std::memory_order_release);
+    DX12BarrierBridge::SetResourceReleaseHookActive(false);
+
     removeHook(g_targetUnmapDX12);
+    for (size_t i = 0; i < kMaxResourceReleaseHooks; ++i) {
+        removeHook(g_targetResourceRelease[i]);
+        OriginalResourceRelease[i] = nullptr;
+        g_collectedReleaseTargetsDX12[i] = nullptr;
+    }
+    g_collectedReleaseTargetCountDX12 = 0;
 
     DX12BarrierBridge::Clear();
     DX12UiSurfaceBridge::Clear();

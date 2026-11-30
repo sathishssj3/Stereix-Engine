@@ -51,6 +51,7 @@ public:
     void NotifyCameraLocked();
     void NotifyCameraLost();
     void RequestRescan();
+    bool IsScanActive() const { return m_scanRunning.load(std::memory_order_relaxed); }
 
     PageScanner() = default;
     ~PageScanner() { StopDynamicScan(); }

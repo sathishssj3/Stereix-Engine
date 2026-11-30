@@ -127,6 +127,14 @@ public:
         const float* laserOrigin = nullptr,
         const float* laserHit = nullptr);
 
+    // Clears retained COM refs for a fenced slot once GPU work on that slot completes
+    void ClearSlotRetainedResources(uint32_t frameSlot);
+    void ClearAllRetainedResources();
+
+    // Disables stereo depth sampling for a slot and rebinds GameDepth (t1) to a safe owned dummy
+    void DisableStereoDepthForSlot(uint32_t frameSlot);
+    void DisableUiOverlayForSlot(uint32_t frameSlot);
+
     bool HasActiveUiOverlay() const { return m_hasActiveUiOverlay; }
 
     uint32_t GetActiveFrameSlot() const { return m_activeFrameSlot; }
@@ -169,6 +177,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> m_leftEyeTexture;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_rightEyeTexture;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_constantBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_dummyColorTexture;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_dummyDepthTexture;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_slotRetainedResources[MAX_FRAMES_IN_FLIGHT][3];
     
     // Memory mapped CBV
     void* m_mappedConstantBuffer = nullptr;
@@ -183,8 +194,18 @@ private:
     bool CreateEyeTextures(uint32_t width, uint32_t height);
     bool CreateDescriptorHeaps();
     bool CreateConstantBuffer();
+    bool CreateDummyFallbackTextures();
+    void BindDummyDepthSrvLocked(uint32_t slot);
+    void BindDummyUiSrvLocked(uint32_t slot);
     
-    void UpdateViews(const CameraSnapshot& cam, const DepthSnapshot& depth, uint32_t frameSlot, ID3D12Resource* uiOverlay = nullptr);
+    void UpdateViews(
+        const CameraSnapshot& cam,
+        const DepthSnapshot& depth,
+        uint32_t frameSlot,
+        ID3D12Resource* uiOverlay,
+        bool& outDepthBoundGameTex,
+        bool& outUiBoundGameTex,
+        bool& outColorOk);
     bool m_hasActiveUiOverlay = false;
     
     CutsceneDetector m_cutsceneDetector;

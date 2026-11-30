@@ -26,6 +26,7 @@ public:
     // Used by OpenXRManager to update the global emulated state
     void UpdateEmulatedState(const XINPUT_STATE& state);
     void SetVRControllersActive(bool active) { m_vrControllersActive.store(active, std::memory_order_release); }
+    bool PollFirstPhysicalXInput(XINPUT_GAMEPAD& outPad);
 
     // Used by OpenXRManager to inject 1:1 motion aiming
     void InjectAimDelta(float pitchDeg, float yawDeg);

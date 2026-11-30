@@ -1,7 +1,13 @@
 #include <gtest/gtest.h>
+#include <wrl/client.h>
+#include <dxgi1_4.h>
 #include "rendering/dx12/dx12_command_state_tracker.h"
 #include "rendering/dx12/dx12_descriptor_tracker.h"
+#include "rendering/dx12/dx12_resource_state_tracker.h"
 #include "rendering/dx12/dx12_ui_surface_tracker.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
+#include "core/seh_shield.h"
+#include <atomic>
 
 namespace vrinject {
 namespace {
@@ -342,6 +348,253 @@ TEST(DX12UiSurfaceTrackerTest, PromotesVerifiedTransparentRgba8UiRtAndExcludesBa
 
     DX12UiSurfaceBridge::Clear();
     DX12BarrierBridge::Clear();
+}
+
+TEST(DX12CommandStateTrackerTest, ResourceStateTrackerSurvivesDanglingBarrierAndIsolatesHealthyResources) {
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        GTEST_SKIP() << "DXGI factory unavailable";
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        adapter->GetDesc1(&desc);
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+        if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+            break;
+        }
+    }
+    if (!device) {
+        GTEST_SKIP() << "No hardware DX12 device available";
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)));
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList)));
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC texDesc{};
+    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texDesc.Width = 64;
+    texDesc.Height = 64;
+    texDesc.DepthOrArraySize = 1;
+    texDesc.MipLevels = 1;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D12Resource> validTex;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&validTex)));
+
+    // Unmapped non-null pointer simulates a concurrently freed ID3D12Resource* dangling in D3D12
+    auto* danglingRes = reinterpret_cast<ID3D12Resource*>(0x00001234DEAD0000ULL);
+    D3D12_RESOURCE_DESC tmpDesc{};
+    EXPECT_FALSE(dx12_seh::SafeGetResourceDesc(danglingRes, tmpDesc));
+
+    DX12ResourceStateTracker stateTracker;
+    stateTracker.RegisterResource(validTex.Get(), D3D12_RESOURCE_STATE_COMMON);
+    stateTracker.TransitionResource(validTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    stateTracker.RegisterResource(danglingRes, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    stateTracker.TransitionResource(danglingRes, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    // Must NOT crash or throw SEH; batch fails over to per-barrier isolation so validTex STILL transitions
+    // and pending barriers are cleanly drained.
+    EXPECT_FALSE(stateTracker.FlushBarriers(cmdList.Get()));
+    EXPECT_TRUE(stateTracker.GetPendingBarriers().empty());
+
+    // Subsequent transition on validTex MUST succeed cleanly
+    stateTracker.TransitionResource(validTex.Get(), D3D12_RESOURCE_STATE_COMMON);
+    EXPECT_TRUE(stateTracker.FlushBarriers(cmdList.Get()));
+    EXPECT_HRESULT_SUCCEEDED(cmdList->Close());
+}
+
+TEST(DX12CommandStateTrackerTest, VehHardwareFaultCaptureTracksExternalModuleFaultsOnWatchThread) {
+    seh::ResetLastHardwareFaultForCurrentThread();
+
+    EXCEPTION_RECORD er{};
+    er.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    er.ExceptionAddress = reinterpret_cast<PVOID>(&seh::FormatLastHardwareFault);
+    EXCEPTION_POINTERS ep{};
+    ep.ExceptionRecord = &er;
+
+    EXPECT_EQ(seh::VrinjectVehHandler(&ep), EXCEPTION_CONTINUE_SEARCH);
+    EXPECT_EQ(seh::GetVehLastHardwareCode().load(std::memory_order_acquire),
+              static_cast<DWORD>(EXCEPTION_ACCESS_VIOLATION));
+
+    char summary[256]{};
+    EXPECT_TRUE(seh::FormatLastHardwareFault(summary, sizeof(summary)));
+    EXPECT_NE(std::string(summary).find("0xC0000005"), std::string::npos);
+
+    seh::ResetLastHardwareFaultForCurrentThread();
+    EXPECT_FALSE(seh::FormatLastHardwareFault(summary, sizeof(summary)));
+}
+
+class RefCountedTextureResource final : public ID3D12Resource {
+public:
+    explicit RefCountedTextureResource(UINT64 w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        m_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        m_desc.Width = w;
+        m_desc.Height = h;
+        m_desc.DepthOrArraySize = 1;
+        m_desc.MipLevels = 1;
+        m_desc.Format = fmt;
+        m_desc.SampleDesc.Count = 1;
+        m_desc.SampleDesc.Quality = 0;
+        m_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        m_desc.Flags = flags;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG remaining = --m_refs;
+        if (remaining == 0) {
+            delete this;
+        }
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Map(UINT, const D3D12_RANGE*, void**) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE*) override {}
+    D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { return m_desc; }
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return 0; }
+    HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT, const D3D12_BOX*, const void*, UINT, UINT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ReadFromSubresource(void*, UINT, UINT, UINT, const D3D12_BOX*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS*) override { return E_NOTIMPL; }
+
+private:
+    D3D12_RESOURCE_DESC m_desc{};
+    std::atomic<ULONG> m_refs{1};
+};
+
+TEST(DX12CommandStateTrackerTest, AliasingBarrierDeactivatesBeforeResourceAndClearsStaleTracking) {
+    DX12CommandStateTracker tracker;
+    auto* cl1 = reinterpret_cast<ID3D12GraphicsCommandList*>(0x3001);
+    auto* cl2 = reinterpret_cast<ID3D12GraphicsCommandList*>(0x3002);
+    auto* resA = reinterpret_cast<ID3D12Resource*>(0x4001);
+    auto* resB = reinterpret_cast<ID3D12Resource*>(0x4002);
+
+    D3D12_RESOURCE_BARRIER setup[2] = {
+        MakeTransition(resA, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+        MakeTransition(resB, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)
+    };
+    tracker.RecordResourceBarriers(cl1, 2, setup);
+    ID3D12CommandList* initLists[1] = { cl1 };
+    tracker.CommitCommandLists(D3D12_COMMAND_LIST_TYPE_DIRECT, 1, initLists);
+
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    ASSERT_TRUE(tracker.TryGetKnownState(resA, 0, state));
+    EXPECT_EQ(state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    ASSERT_TRUE(tracker.TryGetKnownState(resB, 0, state));
+    EXPECT_EQ(state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    D3D12_RESOURCE_BARRIER alias{};
+    alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    alias.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    alias.Aliasing.pResourceBefore = resA;
+    alias.Aliasing.pResourceAfter = resB;
+    tracker.RecordResourceBarriers(cl2, 1, &alias);
+    ID3D12CommandList* aliasLists[1] = { cl2 };
+    tracker.CommitCommandLists(D3D12_COMMAND_LIST_TYPE_DIRECT, 1, aliasLists);
+
+    EXPECT_FALSE(tracker.TryGetKnownState(resA, 0, state));
+
+    D3D12_RESOURCE_BARRIER clearB{};
+    clearB.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    clearB.Aliasing.pResourceBefore = resB;
+    clearB.Aliasing.pResourceAfter = nullptr;
+    tracker.RecordResourceBarriers(cl1, 1, &clearB);
+    tracker.CommitCommandLists(D3D12_COMMAND_LIST_TYPE_DIRECT, 1, initLists);
+    EXPECT_FALSE(tracker.TryGetKnownState(resB, 0, state));
+}
+
+TEST(DX12CommandStateTrackerTest, InterceptResourceReleasePurgesLifetimeAndExternalTrackersOnZeroRef) {
+    DX12BarrierBridge::Clear();
+    DX12UiSurfaceBridge::Clear();
+    auto& descTracker = Dx12DescriptorTracker::Get();
+    descTracker.Clear();
+
+    auto* dev = reinterpret_cast<ID3D12Device*>(0x7101);
+    auto* depthRes = new RefCountedTextureResource(428, 240, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    auto* uiRes = new RefCountedTextureResource(1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle{ 0xB00100 };
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle{ 0xB00200 };
+    descTracker.RegisterDescriptor(dev, dsvHandle, depthRes, nullptr);
+    DX12UiSurfaceBridge::RegisterRtvDescriptor(dev, rtvHandle, uiRes, nullptr);
+    EXPECT_EQ(descTracker.GetTrackedDescriptorCount(), 1u);
+
+    DX12BarrierBridge::SetResourceReleaseHookActive(true);
+    DX12BarrierBridge::TrackLiveResource(depthRes);
+
+    auto rawRelease = [](ID3D12Resource* r) -> ULONG { return r->Release(); };
+    depthRes->AddRef(); // refs = 2
+    bool destroyedTracked = false;
+    EXPECT_EQ(DX12BarrierBridge::InterceptResourceRelease(depthRes, rawRelease, destroyedTracked), 1u);
+    EXPECT_FALSE(destroyedTracked);
+
+    EXPECT_EQ(DX12BarrierBridge::InterceptResourceRelease(depthRes, rawRelease, destroyedTracked), 0u);
+    EXPECT_TRUE(destroyedTracked);
+
+    // Post-destruction bridge notifications remove stale entries without touching freed memory
+    descTracker.OnResourceReleased(depthRes);
+    DX12UiSurfaceBridge::OnResourceReleased(uiRes);
+    EXPECT_EQ(descTracker.GetTrackedDescriptorCount(), 0u);
+
+    const float transparentClear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    FakeUiTextureResource backBuffer(1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM);
+    DX12UiSurfaceBridge::OnClearRenderTargetView(rtvHandle, transparentClear);
+    DX12UiSurfaceBridge::OnDepthlessRenderTargetBound(1, &rtvHandle, false, 32);
+    DX12UiSurfaceCandidate best{};
+    DX12UiSurfaceStats stats{};
+    EXPECT_FALSE(DX12UiSurfaceBridge::ConsumeFrameUiSurface(&backBuffer, 1920, 1080, best, stats));
+
+    delete uiRes;
+    DX12BarrierBridge::SetResourceReleaseHookActive(false);
+    DX12BarrierBridge::Clear();
+    DX12UiSurfaceBridge::Clear();
+    descTracker.Clear();
+}
+
+TEST(DX12CommandStateTrackerTest, ResourceStateTrackerReportsFirstFaultingResource) {
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        GTEST_SKIP() << "DXGI factory unavailable";
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        adapter->GetDesc1(&desc);
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+        if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+            break;
+        }
+    }
+    if (!device) {
+        GTEST_SKIP() << "No hardware DX12 device available";
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)));
+    ASSERT_HRESULT_SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList)));
+
+    auto* danglingRes = reinterpret_cast<ID3D12Resource*>(0x00001234DEAD0000ULL);
+    DX12ResourceStateTracker stateTracker;
+    stateTracker.RegisterResource(danglingRes, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    stateTracker.TransitionResource(danglingRes, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    ID3D12Resource* faultRes = nullptr;
+    EXPECT_FALSE(stateTracker.FlushBarriers(cmdList.Get(), &faultRes));
+    EXPECT_EQ(faultRes, danglingRes);
 }
 
 } // namespace

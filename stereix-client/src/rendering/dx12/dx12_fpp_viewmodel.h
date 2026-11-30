@@ -24,7 +24,8 @@ public:
         ID3D12Resource* leftEye,
         ID3D12Resource* rightEye,
         const VrFramePosePacket& posePacket,
-        float timeSeconds);
+        float timeSeconds,
+        bool authorized = false);
 
 private:
     bool EnsurePipelineForFormat(ID3D12Device* device, DXGI_FORMAT rtvFormat);

@@ -1,5 +1,6 @@
 #include "rendering/dx12/dx12_osr_reconstructor.h"
 #include "rendering/dx12/dx12_fence_manager.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 #include "core/logger.h"
 #include <cstring>
 
@@ -277,14 +278,18 @@ bool DX12OsrReconstructor::Dispatch(
     colorSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     colorSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     colorSrv.Texture2D.MipLevels = 1;
-    m_device->CreateShaderResourceView(srcColor, &colorSrv, cpuAt(8));
+    if (!dx12_seh::SafeCreateShaderResourceView(m_device.Get(), srcColor, &colorSrv, cpuAt(8))) {
+        return false;
+    }
 
     D3D12_SHADER_RESOURCE_VIEW_DESC depthSrv{};
     depthSrv.Format = depthSrvFmt;
     depthSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     depthSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     depthSrv.Texture2D.MipLevels = 1;
-    m_device->CreateShaderResourceView(srcDepth, &depthSrv, cpuAt(9));
+    if (!dx12_seh::SafeCreateShaderResourceView(m_device.Get(), srcDepth, &depthSrv, cpuAt(9))) {
+        return false;
+    }
 
     const bool hasUiOverlay = (uiOverlay != nullptr && uiOverlaySrvFmt != DXGI_FORMAT_UNKNOWN && params.uiOverlayMode != 0u);
     D3D12_SHADER_RESOURCE_VIEW_DESC histColorSrv{};
@@ -292,27 +297,42 @@ bool DX12OsrReconstructor::Dispatch(
     histColorSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     histColorSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     histColorSrv.Texture2D.MipLevels = 1;
-    m_device->CreateShaderResourceView(hasUiOverlay ? uiOverlay : m_fallbackHistoryColor.Get(), &histColorSrv, cpuAt(10));
+    if (!dx12_seh::SafeCreateShaderResourceView(
+            m_device.Get(),
+            hasUiOverlay ? uiOverlay : m_fallbackHistoryColor.Get(),
+            &histColorSrv,
+            cpuAt(10))) {
+        if (!hasUiOverlay ||
+            !dx12_seh::SafeCreateShaderResourceView(m_device.Get(), m_fallbackHistoryColor.Get(), &histColorSrv, cpuAt(10))) {
+            return false;
+        }
+    }
 
     D3D12_SHADER_RESOURCE_VIEW_DESC histDepthSrv{};
     histDepthSrv.Format = DXGI_FORMAT_R32_FLOAT;
     histDepthSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     histDepthSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     histDepthSrv.Texture2D.MipLevels = 1;
-    m_device->CreateShaderResourceView(m_fallbackHistoryDepth.Get(), &histDepthSrv, cpuAt(11));
+    if (!dx12_seh::SafeCreateShaderResourceView(m_device.Get(), m_fallbackHistoryDepth.Get(), &histDepthSrv, cpuAt(11))) {
+        return false;
+    }
 
     // Update UAVs: u0=SplatDepthKey, u1=SplatColorPacked, u2=OutLeftEye, u3=OutRightEye
     D3D12_UNORDERED_ACCESS_VIEW_DESC scratchUav{};
     scratchUav.Format = DXGI_FORMAT_R32_UINT;
     scratchUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    m_device->CreateUnorderedAccessView(m_splatDepthKey.Get(), nullptr, &scratchUav, cpuAt(12));
-    m_device->CreateUnorderedAccessView(m_splatColorPacked.Get(), nullptr, &scratchUav, cpuAt(13));
+    if (!dx12_seh::SafeCreateUnorderedAccessView(m_device.Get(), m_splatDepthKey.Get(), nullptr, &scratchUav, cpuAt(12)) ||
+        !dx12_seh::SafeCreateUnorderedAccessView(m_device.Get(), m_splatColorPacked.Get(), nullptr, &scratchUav, cpuAt(13))) {
+        return false;
+    }
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC eyeUav{};
     eyeUav.Format = eyeUavFmt;
     eyeUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    m_device->CreateUnorderedAccessView(outLeftEye, nullptr, &eyeUav, cpuAt(14));
-    m_device->CreateUnorderedAccessView(outRightEye, nullptr, &eyeUav, cpuAt(15));
+    if (!dx12_seh::SafeCreateUnorderedAccessView(m_device.Get(), outLeftEye, nullptr, &eyeUav, cpuAt(14)) ||
+        !dx12_seh::SafeCreateUnorderedAccessView(m_device.Get(), outRightEye, nullptr, &eyeUav, cpuAt(15))) {
+        return false;
+    }
 
     // Populate all 8 CBVs (2 eyes * 4 passes) in this ring slot
     auto* cbBase = static_cast<uint8_t*>(m_mappedConstantBuffer) +
@@ -394,24 +414,32 @@ bool DX12OsrReconstructor::Dispatch(
 
         // Pass 0: Clear scratch buffers
         cmdList->SetComputeRootDescriptorTable(0, gpuAt(eye * 4 + 0));
-        cmdList->Dispatch(groupsX, groupsY, 1);
-        cmdList->ResourceBarrier(2, scratchBarriers);
+        if (!dx12_seh::SafeDispatchCompute(cmdList, groupsX, groupsY, 1) ||
+            !dx12_seh::SafeRecordResourceBarriers(cmdList, 2, scratchBarriers)) {
+            return false;
+        }
 
         // Pass 1: Forward depth-aware scatter splat (InterlockedMin)
         cmdList->SetComputeRootDescriptorTable(0, gpuAt(eye * 4 + 1));
-        cmdList->Dispatch(groupsX, groupsY, 1);
-        cmdList->ResourceBarrier(2, scratchBarriers);
+        if (!dx12_seh::SafeDispatchCompute(cmdList, groupsX, groupsY, 1) ||
+            !dx12_seh::SafeRecordResourceBarriers(cmdList, 2, scratchBarriers)) {
+            return false;
+        }
 
         // Pass 2: Resolve splatted pixels + background-biased hole fill
         cmdList->SetComputeRootDescriptorTable(0, gpuAt(eye * 4 + 2));
-        cmdList->Dispatch(groupsX, groupsY, 1);
-        cmdList->ResourceBarrier(2, scratchBarriers);
-        cmdList->ResourceBarrier(1, &eyeBarrier);
+        if (!dx12_seh::SafeDispatchCompute(cmdList, groupsX, groupsY, 1) ||
+            !dx12_seh::SafeRecordResourceBarriers(cmdList, 2, scratchBarriers) ||
+            !dx12_seh::SafeRecordResourceBarriers(cmdList, 1, &eyeBarrier)) {
+            return false;
+        }
 
         // Pass 3: Edge-aware seam polish on filled disocclusion pixels
         cmdList->SetComputeRootDescriptorTable(0, gpuAt(eye * 4 + 3));
-        cmdList->Dispatch(groupsX, groupsY, 1);
-        cmdList->ResourceBarrier(1, &eyeBarrier);
+        if (!dx12_seh::SafeDispatchCompute(cmdList, groupsX, groupsY, 1) ||
+            !dx12_seh::SafeRecordResourceBarriers(cmdList, 1, &eyeBarrier)) {
+            return false;
+        }
     }
 
     return true;

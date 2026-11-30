@@ -310,6 +310,46 @@ void InputHook::UpdateEmulatedState(const XINPUT_STATE& state) {
     m_emulatedState = state;
 }
 
+bool InputHook::PollFirstPhysicalXInput(XINPUT_GAMEPAD& outPad) {
+    outPad = {};
+    XInputGetState_t fnGetState = OriginalXInputGetState;
+    if (!fnGetState) {
+        static XInputGetState_t s_fallbackGetState = []() -> XInputGetState_t {
+            const char* libs[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
+            for (const char* lib : libs) {
+                if (HMODULE mod = GetModuleHandleA(lib)) {
+                    if (auto fn = reinterpret_cast<XInputGetState_t>(GetProcAddress(mod, "XInputGetState"))) {
+                        return fn;
+                    }
+                }
+            }
+            for (const char* lib : libs) {
+                if (HMODULE mod = LoadLibraryA(lib)) {
+                    if (auto fn = reinterpret_cast<XInputGetState_t>(GetProcAddress(mod, "XInputGetState"))) {
+                        return fn;
+                    }
+                }
+            }
+            return nullptr;
+        }();
+        fnGetState = s_fallbackGetState;
+        // Guard against calling our own hook if hooks were initialized without caching OriginalXInputGetState
+        if (reinterpret_cast<void*>(fnGetState) == m_targetXInputGetState && !OriginalXInputGetState) {
+            return false;
+        }
+    }
+    if (!fnGetState) return false;
+
+    for (DWORD userIdx = 0; userIdx < 4; ++userIdx) {
+        XINPUT_STATE st{};
+        if (fnGetState(userIdx, &st) == ERROR_SUCCESS) {
+            outPad = st.Gamepad;
+            return true;
+        }
+    }
+    return false;
+}
+
 DWORD WINAPI InputHook::HookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
     InputHook& self = GetInstance();
     
@@ -359,9 +399,7 @@ DWORD WINAPI InputHook::HookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pS
 
                 static bool s_lastToggleCombo = false;
                 if (toggleCombo && !s_lastToggleCombo) {
-                    OverlayManager::GetInstance().ToggleOverlay();
-                    LOG_INFO("OverlayManager: In-headset menu toggled via gamepad (%s)",
-                             OverlayManager::GetInstance().IsOverlayVisible() ? "OPEN" : "CLOSED");
+                    OverlayManager::GetInstance().ToggleOverlayFromGamepadChord("Gamepad (XInput)");
                 }
                 s_lastToggleCombo = toggleCombo;
 
@@ -398,7 +436,7 @@ DWORD WINAPI InputHook::HookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pS
 
                     static bool s_lastVrToggleCombo = false;
                     if (toggleCombo && !s_lastVrToggleCombo) {
-                        OverlayManager::GetInstance().ToggleOverlay();
+                        OverlayManager::GetInstance().ToggleOverlayFromGamepadChord("VR Emulated Gamepad");
                     }
                     s_lastVrToggleCombo = toggleCombo;
 

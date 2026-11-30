@@ -30,6 +30,9 @@ public:
     // DX12StereoResourceManager updates CBV/SRV descriptors for the frame (HIGH-08).
     uint32_t PrepareNextFrameSlot(DX12FenceManager* fenceManager);
 
+    // Releases all per-slot retained game resource ComPtrs (call only after GPU queue drain before ResizeBuffers)
+    void ClearInFlightGameResources();
+
     // Renders the stereo reprojection. Returns true on success, false if degraded/skipped.
     // Enforces the single-queue constraint.
     bool RenderStereo(
@@ -65,6 +68,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_commandAllocators[MAX_FRAMES_IN_FLIGHT];
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> m_commandLists[MAX_FRAMES_IN_FLIGHT];
     Microsoft::WRL::ComPtr<ID3D12Resource> m_uiProbeReadback[MAX_FRAMES_IN_FLIGHT];
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_inFlightCam[MAX_FRAMES_IN_FLIGHT];
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_inFlightDepth[MAX_FRAMES_IN_FLIGHT];
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_inFlightUi[MAX_FRAMES_IN_FLIGHT];
     bool m_uiProbePending[MAX_FRAMES_IN_FLIGHT] = {false, false, false};
     uint32_t m_lastUiOpaqueSamples = 0;
     uint32_t m_lastUiSolidSamples = 0;

@@ -179,6 +179,8 @@ bool ConfigManager::Load(const std::string& moduleDir, const std::string& explic
         m_config.seatedMode = j.value("seatedMode", true);
         m_config.enableDredDiagnostics = j.value("enableDredDiagnostics", false);
         m_config.enableLayer2Adapter = j.value("enableLayer2Adapter", false);
+        m_config.allowSyntheticFppViewmodel = j.value("allowSyntheticFppViewmodel", false);
+        m_config.thirdPersonObstructionCleared = j.value("thirdPersonObstructionCleared", false);
         
         LOG_INFO("Configuration loaded successfully from %s", m_configPath.c_str());
         return true;
@@ -259,6 +261,8 @@ bool ConfigManager::Save() {
         j["seatedMode"] = m_config.seatedMode;
         j["enableDredDiagnostics"] = m_config.enableDredDiagnostics;
         j["enableLayer2Adapter"] = m_config.enableLayer2Adapter;
+        j["allowSyntheticFppViewmodel"] = m_config.allowSyntheticFppViewmodel;
+        j["thirdPersonObstructionCleared"] = m_config.thirdPersonObstructionCleared;
         
         // FIX (portable): Use wide path for saving as well.
         int wLen = MultiByteToWideChar(CP_UTF8, 0, m_configPath.c_str(), -1, nullptr, 0);

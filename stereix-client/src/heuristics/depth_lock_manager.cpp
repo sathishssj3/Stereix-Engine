@@ -21,6 +21,20 @@ void DepthLockManager::OnDeviceLost() {
     SubsystemContext::Get().GetDepthCandidateCollector()->Clear();
 }
 
+void DepthLockManager::OnDepthSurfaceReleased(void* resourcePointer) {
+    if (!resourcePointer) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_snapshot.identity.nativeHandle == resourcePointer) {
+        m_snapshot = DepthSnapshot();
+        m_verificationFrames = 0;
+        if (m_state == DepthLockState::LOCKED ||
+            m_state == DepthLockState::VERIFYING ||
+            m_state == DepthLockState::REVERIFYING) {
+            m_state = DepthLockState::LOST;
+        }
+    }
+}
+
 void DepthLockManager::OnFrameEnd(uint64_t frameNumber, uint32_t deviceGeneration, uint32_t swapchainGeneration, uint32_t swapchainWidth, uint32_t swapchainHeight) {
     std::lock_guard<std::mutex> lock(m_mutex);
 

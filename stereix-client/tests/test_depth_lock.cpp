@@ -93,3 +93,37 @@ TEST_F(DepthLockTest, CollectorPrunesInactiveCandidatesWithoutDroppingActive) {
     ASSERT_EQ(snap.size(), 1u);
     EXPECT_EQ(snap[0].identity.nativeHandle, activeId.nativeHandle);
 }
+
+TEST_F(DepthLockTest, ReleasingLockedDepthSurfaceTransitionsToLostAndPurgesCollector) {
+    DepthLockManager& manager = *SubsystemContext::Get().GetDepthLockManager();
+    auto* collector = SubsystemContext::Get().GetDepthCandidateCollector();
+    manager.OnDeviceLost();
+    collector->Clear();
+
+    void* trackedPtr = reinterpret_cast<void*>(0x2468);
+    void* unrelatedPtr = reinterpret_cast<void*>(0x1357);
+    collector->OnDepthSurfaceCreated(trackedPtr, 428, 240, 55, 1, 1, 1, 1);
+    collector->OnOMSetRenderTargets(trackedPtr);
+    collector->OnClearDepthStencilView(trackedPtr, 1.0f);
+
+    for (uint64_t f = 0; f < 5; ++f) {
+        manager.OnFrameEnd(f, 1, 1, 1920, 1080);
+    }
+    ASSERT_EQ(manager.GetState(), DepthLockState::LOCKED);
+    ASSERT_TRUE(manager.GetSnapshot().IsValid());
+
+    // Unrelated resource release must preserve current depth lock
+    manager.OnDepthSurfaceReleased(unrelatedPtr);
+    EXPECT_EQ(manager.GetState(), DepthLockState::LOCKED);
+
+    // Releasing the locked depth surface must immediately purge collector & drop lock
+    collector->OnDepthSurfaceReleased(trackedPtr);
+    manager.OnDepthSurfaceReleased(trackedPtr);
+    EXPECT_EQ(manager.GetState(), DepthLockState::LOST);
+    EXPECT_FALSE(manager.GetSnapshot().IsValid());
+
+    auto snap = collector->GetCandidatesSnapshot();
+    for (const auto& candidate : snap) {
+        EXPECT_NE(candidate.identity.nativeHandle, trackedPtr);
+    }
+}

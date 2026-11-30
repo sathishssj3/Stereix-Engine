@@ -225,13 +225,22 @@ void ImGuiVulkanIntegration::Render(VkCommandBuffer cmdBuffer, VkImage leftDest,
         fbRight = GetOrCreateFramebuffer(rightDest, m_cachedRight, extent);
     }
 
+    OverlayManager::GetInstance().SetRenderTargetSize(
+        static_cast<float>(extent.width),
+        static_cast<float>(extent.height));
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplWin32_NewFrame();
 
     OverlayManager::GetInstance().Render();
+    OverlayManager::GetInstance().ClearRenderTargetSize();
 
     ImDrawData* drawData = ImGui::GetDrawData();
     if (!drawData || drawData->TotalVtxCount <= 0) return;
+
+    const ImVec2 origDisplayPos = drawData->DisplayPos;
+    float leftShiftX = 0.0f, leftShiftY = 0.0f;
+    OverlayManager::GetInstance().GetEyeConvergenceOffsetPixels(
+        0, static_cast<float>(extent.width), static_cast<float>(extent.height), leftShiftX, leftShiftY);
 
     auto dt = VulkanDispatchTable::Get().GetDeviceDispatch(m_device);
     if (!dt) return;
@@ -246,18 +255,28 @@ void ImGuiVulkanIntegration::Render(VkCommandBuffer cmdBuffer, VkImage leftDest,
     info.pClearValues = nullptr;
 
     if (dt->CmdBeginRenderPass) {
+        drawData->DisplayPos.x = origDisplayPos.x - leftShiftX;
+        drawData->DisplayPos.y = origDisplayPos.y - leftShiftY;
         dt->CmdBeginRenderPass(cmdBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
         ImGui_ImplVulkan_RenderDrawData(drawData, cmdBuffer);
         dt->CmdEndRenderPass(cmdBuffer);
 
-        // Draw to Right Eye (same draw data, zero frame re-generation)
+        // Draw to Right Eye converged through Right Eye OpenXR asymmetric FOV + IPD
         if (fbRight) {
+            float rightShiftX = 0.0f, rightShiftY = 0.0f;
+            OverlayManager::GetInstance().GetEyeConvergenceOffsetPixels(
+                1, static_cast<float>(extent.width), static_cast<float>(extent.height), rightShiftX, rightShiftY);
+
+            drawData->DisplayPos.x = origDisplayPos.x - rightShiftX;
+            drawData->DisplayPos.y = origDisplayPos.y - rightShiftY;
             info.framebuffer = fbRight;
             dt->CmdBeginRenderPass(cmdBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
             ImGui_ImplVulkan_RenderDrawData(drawData, cmdBuffer);
             dt->CmdEndRenderPass(cmdBuffer);
         }
     }
+
+    drawData->DisplayPos = origDisplayPos;
 }
 
 void ImGuiVulkanIntegration::Shutdown() {

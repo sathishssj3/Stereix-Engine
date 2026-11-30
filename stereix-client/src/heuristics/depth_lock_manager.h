@@ -23,6 +23,7 @@ public:
     ~DepthLockManager() = default;
 
     void OnFrameEnd(uint64_t frameNumber, uint32_t deviceGeneration, uint32_t swapchainGeneration, uint32_t swapchainWidth, uint32_t swapchainHeight);
+    void OnDepthSurfaceReleased(void* resourcePointer);
     
     DepthSnapshot GetSnapshot() const;
     DepthLockState GetState() const { return m_state; }

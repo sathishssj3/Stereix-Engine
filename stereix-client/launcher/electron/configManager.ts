@@ -28,6 +28,8 @@ const defaultVRConfig: VRConfig = {
   seatedMode: true,
   enableDredDiagnostics: false,
   enableLayer2Adapter: false,
+  allowSyntheticFppViewmodel: false,
+  thirdPersonObstructionCleared: false,
 };
 
 const curatedProfiles: Record<string, Partial<VRConfig>> = {
@@ -317,6 +319,8 @@ function loadProfilesFromDisk(): Record<string, Partial<VRConfig>> {
                   seatedMode: typeof data.seatedMode === 'boolean' ? data.seatedMode : undefined,
                   enableDredDiagnostics: typeof data.enableDredDiagnostics === 'boolean' ? data.enableDredDiagnostics : undefined,
                   enableLayer2Adapter: typeof data.enableLayer2Adapter === 'boolean' ? data.enableLayer2Adapter : undefined,
+                  allowSyntheticFppViewmodel: typeof data.allowSyntheticFppViewmodel === 'boolean' ? data.allowSyntheticFppViewmodel : undefined,
+                  thirdPersonObstructionCleared: typeof data.thirdPersonObstructionCleared === 'boolean' ? data.thirdPersonObstructionCleared : undefined,
                   aiNotes: typeof data.aiNotes === 'string' ? data.aiNotes : undefined,
                 };
               }
@@ -466,6 +470,8 @@ ipcMain.handle('config:write', async (event, id: string, cfg: unknown) => {
       seatedMode: validCfg.seatedMode ?? baseProfile.seatedMode,
       enableDredDiagnostics: validCfg.enableDredDiagnostics ?? baseProfile.enableDredDiagnostics,
       enableLayer2Adapter: validCfg.enableLayer2Adapter ?? baseProfile.enableLayer2Adapter,
+      allowSyntheticFppViewmodel: validCfg.allowSyntheticFppViewmodel ?? baseProfile.allowSyntheticFppViewmodel,
+      thirdPersonObstructionCleared: validCfg.thirdPersonObstructionCleared ?? baseProfile.thirdPersonObstructionCleared,
       aiNotes: validCfg.aiNotes ?? baseProfile.aiNotes,
     };
 

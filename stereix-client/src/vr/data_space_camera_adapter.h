@@ -93,6 +93,11 @@ public:
     static void InvertRigid4x4(const float in[16], float out[16]);
     static bool LooksLikeWorldTransform(const float m[16]);
 
+    void SetWriteAuthorized(bool authorized);
+    bool IsWriteAuthorized() const;
+    bool HasAttachedCamera() const;
+    bool DidOverrideFail() const;
+
 private:
     static int  StaticProbeCapabilities(void* ctx, StereixAdapterDescriptor* outDesc);
     static int  StaticOnFrameUpdate(void* ctx, const StereixAdapterFrameInput* input, StereixAdapterFrameOutput* output);
@@ -111,6 +116,7 @@ private:
     FirstPersonPreset m_preset = FirstPersonPreset::OffThirdPerson;
 
     // Snapshot of the exact original bytes/matrices we modified, for guaranteed bit-exact restoration
+    bool m_writeAuthorized = false;
     bool m_hasAppliedWrite = false;
     bool m_lastWritePersisted = false;
     uint64_t m_successfulWrites = 0;

@@ -1,4 +1,5 @@
 #include "rendering/dx12/dx12_fpp_viewmodel.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 #include "core/logger.h"
 #include <d3dcompiler.h>
 #include <DirectXMath.h>
@@ -367,10 +368,19 @@ bool DX12FppViewmodelRenderer::Render(
     ID3D12Resource* leftEye,
     ID3D12Resource* rightEye,
     const VrFramePosePacket& posePacket,
-    float timeSeconds)
+    float timeSeconds,
+    bool authorized)
 {
-    if (!device || !cmdList || !leftEye || !rightEye) return false;
-    const D3D12_RESOURCE_DESC eyeDesc = leftEye->GetDesc();
+    if (!authorized || !device || !cmdList || !leftEye || !rightEye) return false;
+    if (!posePacket.trackingValid || (posePacket.rawHeadPose.validFlags & 3u) != 3u) return false;
+    auto isValidFov = [](const StereixFovTangents& f) {
+        return std::isfinite(f.tanLeft) && std::isfinite(f.tanRight) &&
+               std::isfinite(f.tanDown) && std::isfinite(f.tanUp) &&
+               (f.tanRight > f.tanLeft + 0.05f) && (f.tanUp > f.tanDown + 0.05f);
+    };
+    if (!isValidFov(posePacket.eyeFovTan[0]) || !isValidFov(posePacket.eyeFovTan[1])) return false;
+    D3D12_RESOURCE_DESC eyeDesc{};
+    if (!dx12_seh::SafeGetResourceDesc(leftEye, eyeDesc)) return false;
     DXGI_FORMAT fmt = eyeDesc.Format;
     if (fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     if (fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS) fmt = DXGI_FORMAT_B8G8R8A8_UNORM;

@@ -61,6 +61,10 @@ public:
     // Rejects the currently locked view address for a cooldown window (e.g. non-persisting staging buffers)
     void RejectLockedAddress(uint64_t cooldownFrames = 2400ULL);
 
+    // Read-only candidate/validation status for honest FppCameraState reporting (Stage A)
+    size_t GetCandidateCount() const { return m_candidates.size(); }
+    bool IsValidating() const { return m_lockedPointer == nullptr && !m_candidates.empty(); }
+
 private:
     std::unordered_map<uint8_t*, DynamicCandidate> m_candidates;
     std::unordered_map<uint8_t*, uint64_t> m_rejectedUntilFrame;

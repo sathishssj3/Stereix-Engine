@@ -1,4 +1,5 @@
 #include "rendering/dx12/dx12_resource_state_tracker.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 
 namespace vrinject {
 
@@ -68,13 +69,56 @@ const std::vector<D3D12_RESOURCE_BARRIER>& DX12ResourceStateTracker::GetPendingB
     return m_pendingBarriers;
 }
 
-void DX12ResourceStateTracker::FlushBarriers(ID3D12GraphicsCommandList* commandList) {
-    if (!commandList) return;
-    
+bool DX12ResourceStateTracker::FlushBarriers(ID3D12GraphicsCommandList* commandList, ID3D12Resource** outFirstFaultResource) {
+    if (outFirstFaultResource) *outFirstFaultResource = nullptr;
+    if (!commandList) return false;
+
+    std::vector<D3D12_RESOURCE_BARRIER> localBarriers;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_pendingBarriers.empty()) return true;
+        localBarriers.swap(m_pendingBarriers);
+    }
+
+    ID3D12Resource* faultResource = nullptr;
+    const bool ok = dx12_seh::SafeRecordResourceBarriers(
+        commandList,
+        static_cast<UINT>(localBarriers.size()),
+        localBarriers.data(),
+        &faultResource);
+    if (outFirstFaultResource) {
+        *outFirstFaultResource = faultResource;
+    }
+    if (!ok && faultResource != nullptr) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_resourceStates.erase(faultResource);
+    }
+    return ok;
+}
+
+void DX12ResourceStateTracker::ClearPendingBarriers() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_pendingBarriers.empty()) {
-        commandList->ResourceBarrier(static_cast<UINT>(m_pendingBarriers.size()), m_pendingBarriers.data());
-        m_pendingBarriers.clear();
+    m_pendingBarriers.clear();
+}
+
+std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> DX12ResourceStateTracker::CaptureStatesSnapshot() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> out;
+    out.reserve(m_resourceStates.size());
+    for (const auto& kv : m_resourceStates) {
+        out.emplace(kv.first, kv.second.state);
+    }
+    return out;
+}
+
+void DX12ResourceStateTracker::RestoreStatesSnapshot(
+    const std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES>& snapshot)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_resourceStates.clear();
+    m_pendingBarriers.clear();
+    for (const auto& kv : snapshot) {
+        m_resourceStates[kv.first] = ResourceState{kv.second};
     }
 }
 

@@ -34,6 +34,14 @@ struct SceneClassifierInputs {
     StereixAdapterSceneHint adapterSceneHint = STEREIX_SCENE_HINT_UNKNOWN;
     bool autoTheaterEnabled = true;
     TheaterOverrideMode manualOverride = TheaterOverrideMode::AUTO;
+    // Stage A safety & camera backend capability inputs (fail-closed defaults):
+    bool profileAllowSyntheticFppViewmodel = false;
+    bool thirdPersonObstructionCleared = false;
+    bool hasValidProjectionMatrix = false;
+    bool stereoSessionActive = false;
+    bool pageScanActive = false;
+    uint32_t trackerCandidateCount = 0;
+    bool trackerValidating = false;
 };
 
 struct CinemaAnchorPose {

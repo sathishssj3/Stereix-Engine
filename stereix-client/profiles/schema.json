@@ -109,6 +109,16 @@
       "default": false,
       "description": "Opt-in flag to deploy optional Layer 2 engine adapter host binaries for verified titles only."
     },
+    "allowSyntheticFppViewmodel": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in capability gate permitting STEREIX F4 synthetic FPP viewmodel only when camera/scene prerequisites pass."
+    },
+    "thirdPersonObstructionCleared": {
+      "type": "boolean",
+      "default": false,
+      "description": "Profile flag confirming the third-person character mesh is culled/cleared so FPP view is unobstructed."
+    },
     "aiNotes": {
       "type": "string",
       "description": "Curated diagnostic notes for the profile."

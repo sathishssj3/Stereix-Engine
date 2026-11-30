@@ -719,12 +719,14 @@ int wmain(int argc, wchar_t* argv[]) {
         return 22;
     }
 
-    // Open log file ONLY AFTER auth token + caller verification, with full reparse-point & final-path checks
+    // Open log file ONLY AFTER auth token + caller verification, with full reparse-point & final-path checks.
+    // Note: NEVER pass ", ccs=UTF-8" here — on a 0-byte log file UCRT switches the stream to _O_U8TEXT (wide-only),
+    // causing subsequent narrow std::fprintf() calls to trigger _invalid_parameter -> 0xC0000409 (__fastfail).
     if (!job.logPath.empty()) {
         HANDLE hLogCheck = OpenSafeOutputFileHandle(job.logPath, true);
         if (hLogCheck != INVALID_HANDLE_VALUE) {
             ::CloseHandle(hLogCheck);
-            _wfopen_s(&g_logFile, job.logPath.c_str(), L"a, ccs=UTF-8");
+            _wfopen_s(&g_logFile, job.logPath.c_str(), L"a");
         }
     }
 

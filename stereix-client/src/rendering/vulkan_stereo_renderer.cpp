@@ -1,5 +1,7 @@
 #include "rendering/vulkan_stereo_renderer.h"
 #include "rendering/vulkan/vulkan_dispatch_table.h"
+#include "rendering/vulkan/imgui_vulkan_integration.h"
+#include "core/overlay_manager.h"
 #include <iostream>
 
 namespace vrinject {
@@ -216,6 +218,12 @@ bool VulkanStereoRenderer::Render(const CameraSnapshot& camera,
                                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                      m_queueFamilyIndex);
+    }
+
+    // Draw converged in-headset ImGui dashboard directly onto OpenXR eye images in stereo mode
+    if (OverlayManager::GetInstance().IsOverlayVisible() && oxrLeftDest) {
+        VkExtent2D ext = { resourceManager.GetWidth(), resourceManager.GetHeight() };
+        ImGuiVulkanIntegration::GetInstance().Render(cmd, oxrLeftDest, oxrRightDest, ext);
     }
 
     if (colorImage) {

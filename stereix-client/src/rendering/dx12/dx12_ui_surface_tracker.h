@@ -125,6 +125,7 @@ bool ConsumeFrameUiSurface(
 
 // Device-scoped clear (preserves RTV map on same device across swapchain resize, clears on new device)
 bool ClearIfDeviceChanged(ID3D12Device* currentDevice);
+void OnResourceReleased(ID3D12Resource* resource);
 void Clear();
 
 } // namespace DX12UiSurfaceBridge

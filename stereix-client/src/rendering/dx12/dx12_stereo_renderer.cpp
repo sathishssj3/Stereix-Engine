@@ -2,6 +2,7 @@
 #include "rendering/dx12/imgui_dx12_integration.h"
 #include "rendering/dx12/dx12_command_state_tracker.h"
 #include "rendering/dx12/dx12_ui_surface_tracker.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 #include "core/overlay_manager.h"
 #include "core/logger.h"
 #include <algorithm>
@@ -9,16 +10,6 @@
 #include <cassert>
 
 namespace vrinject {
-
-static bool SafeGetResourceDesc(ID3D12Resource* res, D3D12_RESOURCE_DESC& outDesc) {
-    if (!res) return false;
-    __try {
-        outDesc = res->GetDesc();
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 
 static int GetDX12CopyFormatFamily(DXGI_FORMAT fmt) {
     switch (fmt) {
@@ -50,7 +41,7 @@ static bool SafeCopyDX12Texture(ID3D12GraphicsCommandList* cmdList, ID3D12Resour
     if (!cmdList || !dst || !src) return false;
     D3D12_RESOURCE_DESC dstDesc = {};
     D3D12_RESOURCE_DESC srcDesc = {};
-    if (!SafeGetResourceDesc(dst, dstDesc) || !SafeGetResourceDesc(src, srcDesc)) {
+    if (!dx12_seh::SafeGetResourceDesc(dst, dstDesc) || !dx12_seh::SafeGetResourceDesc(src, srcDesc)) {
         return false;
     }
     const int dstFam = GetDX12CopyFormatFamily(dstDesc.Format);
@@ -68,8 +59,7 @@ static bool SafeCopyDX12Texture(ID3D12GraphicsCommandList* cmdList, ID3D12Resour
 
     if (dstDesc.Width == srcDesc.Width && dstDesc.Height == srcDesc.Height &&
         dstDesc.Dimension == srcDesc.Dimension && dstDesc.SampleDesc.Count == srcDesc.SampleDesc.Count) {
-        cmdList->CopyResource(dst, src);
-        return true;
+        return dx12_seh::SafeCopyResource(cmdList, dst, src);
     }
 
     // Compatible format family with differing dimensions: use CopyTextureRegion clamped to overlap
@@ -88,8 +78,7 @@ static bool SafeCopyDX12Texture(ID3D12GraphicsCommandList* cmdList, ID3D12Resour
     srcLoc.SubresourceIndex = 0;
 
     D3D12_BOX srcBox = {0, 0, 0, copyW, copyH, 1};
-    cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
-    return true;
+    return dx12_seh::SafeCopyTextureRegion(cmdList, &dstLoc, 0, 0, 0, &srcLoc, &srcBox);
 }
 
 uint32_t DX12StereoRenderer::PrepareNextFrameSlot(DX12FenceManager* fenceManager) {
@@ -99,9 +88,21 @@ uint32_t DX12StereoRenderer::PrepareNextFrameSlot(DX12FenceManager* fenceManager
         fenceManager->WaitForFenceValue(m_frameFences[slot]);
         m_frameFences[slot] = 0;
     }
+    m_inFlightCam[slot].Reset();
+    m_inFlightDepth[slot].Reset();
+    m_inFlightUi[slot].Reset();
     m_preparedSlotIndex = slot;
     m_hasPreparedSlot = true;
     return slot;
+}
+
+void DX12StereoRenderer::ClearInFlightGameResources() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        m_inFlightCam[i].Reset();
+        m_inFlightDepth[i].Reset();
+        m_inFlightUi[i].Reset();
+    }
 }
 
 DX12StereoRenderer::~DX12StereoRenderer() {
@@ -149,6 +150,9 @@ void DX12StereoRenderer::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_fppViewmodel.reset();
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        m_inFlightCam[i].Reset();
+        m_inFlightDepth[i].Reset();
+        m_inFlightUi[i].Reset();
         m_commandLists[i].Reset();
         m_commandAllocators[i].Reset();
         m_uiProbeReadback[i].Reset();
@@ -212,7 +216,11 @@ bool DX12StereoRenderer::RenderStereo(
         frameIndex = (m_currentFrameIndex++) % MAX_FRAMES_IN_FLIGHT;
         if (m_frameFences[frameIndex] != 0) {
             fenceManager->WaitForFenceValue(m_frameFences[frameIndex]);
+            m_frameFences[frameIndex] = 0;
         }
+        m_inFlightCam[frameIndex].Reset();
+        m_inFlightDepth[frameIndex].Reset();
+        m_inFlightUi[frameIndex].Reset();
     }
 
     // Consume completed zero-stall 16-point UI alpha probe from this already-fenced frame slot
@@ -237,9 +245,42 @@ bool DX12StereoRenderer::RenderStereo(
         m_uiProbePending[frameIndex] = false;
     }
 
-    m_commandAllocators[frameIndex]->Reset();
+    ID3D12CommandAllocator* allocator = m_commandAllocators[frameIndex].Get();
     ID3D12GraphicsCommandList* cmdList = m_commandLists[frameIndex].Get();
-    cmdList->Reset(m_commandAllocators[frameIndex].Get(), nullptr);
+    HRESULT allocHr = S_OK;
+    if (!dx12_seh::SafeCommandAllocatorReset(allocator, &allocHr)) {
+        // Recover if a prior frame aborted mid-recording before Close()
+        dx12_seh::SafeCommandListClose(cmdList);
+        if (!dx12_seh::SafeCommandAllocatorReset(allocator, &allocHr)) {
+            LOG_WARN("DX12StereoRenderer: CommandAllocator[%u]->Reset() failed (hr=0x%08X); skipping frame safely.",
+                     frameIndex, static_cast<unsigned>(allocHr));
+            stateTracker->ClearPendingBarriers();
+            return false;
+        }
+    }
+    HRESULT resetHr = S_OK;
+    if (!dx12_seh::SafeCommandListReset(cmdList, allocator, nullptr, &resetHr)) {
+        dx12_seh::SafeCommandListClose(cmdList);
+        if (!dx12_seh::SafeCommandListReset(cmdList, allocator, nullptr, &resetHr)) {
+            LOG_WARN("DX12StereoRenderer: cmdList[%u]->Reset() failed (hr=0x%08X); skipping frame safely.",
+                     frameIndex, static_cast<unsigned>(resetHr));
+            stateTracker->ClearPendingBarriers();
+            return false;
+        }
+    }
+
+    // Ensure command list is NEVER left open in recording state if an error or exception aborts mid-frame.
+    struct ScopedCommandListClose {
+        ID3D12GraphicsCommandList* cl = nullptr;
+        DX12ResourceStateTracker* st = nullptr;
+        bool closed = false;
+        ~ScopedCommandListClose() {
+            if (!closed) {
+                if (cl) dx12_seh::SafeCommandListClose(cl);
+                if (st) st->ClearPendingBarriers();
+            }
+        }
+    } cmdCloseGuard{cmdList, stateTracker, false};
 
     ID3D12Resource* camTex = (cam.IsValid() && cam.resourceIdentity.nativeHandle) ? 
         reinterpret_cast<ID3D12Resource*>(cam.resourceIdentity.nativeHandle) : 
@@ -253,9 +294,24 @@ bool DX12StereoRenderer::RenderStereo(
         camTex;
     
     if (!camTex) {
-        cmdList->Close();
+        dx12_seh::SafeCommandListClose(cmdList);
+        cmdCloseGuard.closed = true;
         return true;
     }
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> retainedCam;
+    if (!DX12BarrierBridge::SafeRetainTrackedResource(camTex, retainedCam)) {
+        ID3D12Resource* bb = Dx12LifecycleManager::Get().GetBackBuffer();
+        if (bb && bb != camTex && DX12BarrierBridge::SafeRetainTrackedResource(bb, retainedCam)) {
+            camTex = bb;
+        } else {
+            LOG_WARN("DX12StereoRenderer: Camera texture %p not retained/alive; skipping frame safely.", camTex);
+            dx12_seh::SafeCommandListClose(cmdList);
+            cmdCloseGuard.closed = true;
+            return false;
+        }
+    }
+    m_inFlightCam[frameIndex] = retainedCam;
 
     bool isBackBuffer = (camTex == Dx12LifecycleManager::Get().GetBackBuffer());
     D3D12_RESOURCE_STATES camInitialState = D3D12_RESOURCE_STATE_COMMON;
@@ -267,7 +323,7 @@ bool DX12StereoRenderer::RenderStereo(
             camInitialState = trackedCamState;
         } else {
             D3D12_RESOURCE_DESC camDesc = {};
-            if (SafeGetResourceDesc(camTex, camDesc) &&
+            if (dx12_seh::SafeGetResourceDesc(camTex, camDesc) &&
                 (camDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
                 camInitialState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             } else {
@@ -298,7 +354,7 @@ bool DX12StereoRenderer::RenderStereo(
     bool hasKnownDepthState = false;
     if (depthTex && depthTex != camTex) {
         D3D12_RESOURCE_DESC dDesc = {};
-        if (SafeGetResourceDesc(depthTex, dDesc)) {
+        if (dx12_seh::SafeGetResourceDesc(depthTex, dDesc)) {
             bool denyShader = (dDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
             bool isTypelessOrFloat = (
                 dDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
@@ -319,6 +375,39 @@ bool DX12StereoRenderer::RenderStereo(
                          (cam.IsValid() && depth.IsValid() && cam.resourceIdentity.nativeHandle && depth.identity.nativeHandle) &&
                          isDepthShaderReadable && hasKnownDepthState;
 
+    Microsoft::WRL::ComPtr<ID3D12Resource> retainedDepth;
+    if (isStereoValid && depthTex && depthTex != camTex) {
+        if (!DX12BarrierBridge::SafeRetainTrackedResource(depthTex, retainedDepth)) {
+            LOG_WARN("DX12StereoRenderer: Depth resource %p released/aliased concurrently before barrier; falling back to mono.", depthTex);
+            DX12BarrierBridge::OnResourceReleased(depthTex);
+            resourceManager->DisableStereoDepthForSlot(frameIndex);
+            isStereoValid = false;
+            hasKnownDepthState = false;
+            depthTex = camTex;
+        }
+    }
+    m_inFlightDepth[frameIndex] = retainedDepth;
+
+    const bool uiIsOwnedSnapshot = (uiMask != nullptr) && DX12UiSurfaceBridge::IsOwnedUiSnapshotResource(uiMask);
+    Microsoft::WRL::ComPtr<ID3D12Resource> retainedUi;
+    if (uiMask && uiMask != camTex) {
+        bool uiRetainedOk = false;
+        if (uiIsOwnedSnapshot) {
+            if (dx12_seh::SafeAddRefResource(uiMask)) {
+                retainedUi.Attach(uiMask);
+                uiRetainedOk = true;
+            }
+        } else {
+            uiRetainedOk = DX12BarrierBridge::SafeRetainTrackedResource(uiMask, retainedUi);
+        }
+        if (!uiRetainedOk) {
+            DX12BarrierBridge::OnResourceReleased(uiMask);
+            resourceManager->DisableUiOverlayForSlot(frameIndex);
+            uiMask = nullptr;
+        }
+    }
+    m_inFlightUi[frameIndex] = retainedUi;
+
     bool canRunShader = (hasPso && leftEye && rightEye && camTex);
     if (!canRunShader) {
         if (camTex && oxrLeftDest && oxrRightDest) {
@@ -328,7 +417,14 @@ bool DX12StereoRenderer::RenderStereo(
             stateTracker->TransitionResource(oxrLeftDest, D3D12_RESOURCE_STATE_COPY_DEST);
             stateTracker->ForceResourceState(oxrRightDest, D3D12_RESOURCE_STATE_COMMON);
             stateTracker->TransitionResource(oxrRightDest, D3D12_RESOURCE_STATE_COPY_DEST);
-            stateTracker->FlushBarriers(cmdList);
+            ID3D12Resource* preCopyFault = nullptr;
+            if (!stateTracker->FlushBarriers(cmdList, &preCopyFault)) {
+                if (preCopyFault) DX12BarrierBridge::OnResourceReleased(preCopyFault);
+                stateTracker->ClearPendingBarriers();
+                dx12_seh::SafeCommandListClose(cmdList);
+                cmdCloseGuard.closed = true;
+                return false;
+            }
 
             SafeCopyDX12Texture(cmdList, oxrLeftDest, camTex);
             SafeCopyDX12Texture(cmdList, oxrRightDest, camTex);
@@ -336,26 +432,94 @@ bool DX12StereoRenderer::RenderStereo(
             stateTracker->TransitionResource(camTex, camInitialState);
             stateTracker->TransitionResource(oxrLeftDest, D3D12_RESOURCE_STATE_COMMON);
             stateTracker->TransitionResource(oxrRightDest, D3D12_RESOURCE_STATE_COMMON);
-            stateTracker->FlushBarriers(cmdList);
+            ID3D12Resource* postCopyFault = nullptr;
+            if (!stateTracker->FlushBarriers(cmdList, &postCopyFault)) {
+                if (postCopyFault) DX12BarrierBridge::OnResourceReleased(postCopyFault);
+                stateTracker->ClearPendingBarriers();
+                dx12_seh::SafeCommandListClose(cmdList);
+                cmdCloseGuard.closed = true;
+                return false;
+            }
         }
-        cmdList->Close();
+        dx12_seh::SafeCommandListClose(cmdList);
+        cmdCloseGuard.closed = true;
         ID3D12CommandList* ppCommandLists[] = { cmdList };
-        gameQueue->ExecuteCommandLists(1, ppCommandLists);
+        dx12_seh::SafeExecuteCommandLists(gameQueue, 1, ppCommandLists);
         m_frameFences[frameIndex] = fenceManager->Signal(gameQueue);
         return false;
     }
+
+    const auto preFrameStateSnapshot = stateTracker->CaptureStatesSnapshot();
+    bool frameRecorded = false;
+    for (int attempt = 0; attempt < 2 && !frameRecorded; ++attempt) {
+        if (attempt > 0) {
+            stateTracker->RestoreStatesSnapshot(preFrameStateSnapshot);
+            isStereoValid = false;
+            hasKnownDepthState = false;
+            depthTex = camTex;
+            uiMask = nullptr;
+            resourceManager->DisableStereoDepthForSlot(frameIndex);
+            resourceManager->DisableUiOverlayForSlot(frameIndex);
+            m_inFlightDepth[frameIndex].Reset();
+            m_inFlightUi[frameIndex].Reset();
+        }
+
+        auto handleFaultedBarrier = [&](ID3D12Resource* faultResource, const char* stageTag) -> bool {
+            if (faultResource != nullptr) {
+                DX12BarrierBridge::OnResourceReleased(faultResource);
+            }
+            resourceManager->DisableStereoDepthForSlot(frameIndex);
+            resourceManager->DisableUiOverlayForSlot(frameIndex);
+            m_inFlightDepth[frameIndex].Reset();
+            m_inFlightUi[frameIndex].Reset();
+            if (faultResource == camTex) {
+                m_inFlightCam[frameIndex].Reset();
+            }
+            stateTracker->ClearPendingBarriers();
+            dx12_seh::SafeCommandListClose(cmdList);
+
+            const bool canRetryMono = (attempt == 0 && faultResource != camTex && camTex != nullptr);
+            if (canRetryMono) {
+                HRESULT retryResetHr = S_OK;
+                if (dx12_seh::SafeCommandListReset(cmdList, allocator, nullptr, &retryResetHr)) {
+                    LOG_WARN("DX12StereoRenderer: Retrying frame in clean mono after barrier fault in %s (faultRes=%p).",
+                             stageTag ? stageTag : "FlushBarriers", faultResource);
+                    return true;
+                }
+            }
+
+            cmdCloseGuard.closed = true;
+            LOG_WARN("DX12StereoRenderer: Aborted poisoned command list during %s (faultRes=%p); skipping GPU submission.",
+                     stageTag ? stageTag : "FlushBarriers", faultResource);
+            return false;
+        };
 
     if (gpuProfiler) {
         gpuProfiler->BeginPass(cmdList, frameIndex);
     }
 
+    stateTracker->TransitionResource(leftEye, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    stateTracker->TransitionResource(rightEye, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     stateTracker->ForceResourceState(camTex, camInitialState);
     stateTracker->TransitionResource(camTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* faultResource = nullptr;
+    if (!stateTracker->FlushBarriers(cmdList, &faultResource)) {
+        if (handleFaultedBarrier(faultResource, "camTex pre-barrier")) {
+            continue;
+        }
+        return false;
+    }
 
-    const bool transitionedDepth = isStereoValid && depthTex && depthTex != camTex && hasKnownDepthState;
+    bool transitionedDepth = isStereoValid && depthTex && depthTex != camTex && hasKnownDepthState;
     if (transitionedDepth) {
         stateTracker->ForceResourceState(depthTex, depthObservedState);
         stateTracker->TransitionResource(depthTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (!stateTracker->FlushBarriers(cmdList, &faultResource)) {
+            if (handleFaultedBarrier(faultResource ? faultResource : depthTex, "depthTex pre-barrier")) {
+                continue;
+            }
+            return false;
+        }
     }
 
     // Inspect optional verified transparent UI RT (used for in-shader stereo 3D HUD fallback and/or 16-pt alpha probe)
@@ -366,14 +530,13 @@ bool DX12StereoRenderer::RenderStereo(
     bool uiDescOk = false;
     DXGI_FORMAT uiSrvFmt = DXGI_FORMAT_UNKNOWN;
     bool uiSrvIsSrgb = false;
-    const bool uiIsOwnedSnapshot = (uiMask != nullptr) && DX12UiSurfaceBridge::IsOwnedUiSnapshotResource(uiMask);
     if (uiMask && uiMask != camTex &&
         (uiIsOwnedSnapshot || DX12BarrierBridge::TryGetTrackedResourceState(uiMask, 0, uiInitialState))) {
         if (uiIsOwnedSnapshot) {
             uiInitialState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
         uiStateTracked = true;
-        uiDescOk = SafeGetResourceDesc(uiMask, uiDesc);
+        uiDescOk = dx12_seh::SafeGetResourceDesc(uiMask, uiDesc);
         if (uiDescOk && uiDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
             uiDesc.Width >= 16u && uiDesc.Height >= 16u && uiDesc.SampleDesc.Count == 1u &&
             (uiDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) {
@@ -408,12 +571,15 @@ bool DX12StereoRenderer::RenderStereo(
     if (wantShaderUiOverlay) {
         stateTracker->ForceResourceState(uiMask, uiInitialState);
         stateTracker->TransitionResource(uiMask, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        uiTransitionedToSrv = true;
+        if (stateTracker->FlushBarriers(cmdList, &faultResource)) {
+            uiTransitionedToSrv = true;
+        } else {
+            if (handleFaultedBarrier(faultResource ? faultResource : uiMask, "uiMask SRV barrier")) {
+                continue;
+            }
+            return false;
+        }
     }
-
-    stateTracker->TransitionResource(leftEye, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    stateTracker->TransitionResource(rightEye, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    stateTracker->FlushBarriers(cmdList);
 
     UINT eyeW = resourceManager->GetWidth();
     UINT eyeH = resourceManager->GetHeight();
@@ -425,9 +591,9 @@ bool DX12StereoRenderer::RenderStereo(
         D3D12_RESOURCE_DESC camDesc = {};
         D3D12_RESOURCE_DESC depthDesc = {};
         D3D12_RESOURCE_DESC eyeDesc = {};
-        if (SafeGetResourceDesc(camTex, camDesc) &&
-            SafeGetResourceDesc(depthTex, depthDesc) &&
-            SafeGetResourceDesc(leftEye, eyeDesc)) {
+        if (dx12_seh::SafeGetResourceDesc(camTex, camDesc) &&
+            dx12_seh::SafeGetResourceDesc(depthTex, depthDesc) &&
+            dx12_seh::SafeGetResourceDesc(leftEye, eyeDesc)) {
             DXGI_FORMAT colorSrvFmt = camDesc.Format;
             switch (colorSrvFmt) {
                 case DXGI_FORMAT_R8G8B8A8_TYPELESS:    colorSrvFmt = DXGI_FORMAT_R8G8B8A8_UNORM; break;
@@ -487,7 +653,7 @@ bool DX12StereoRenderer::RenderStereo(
 
         UINT dispatchX = (eyeW + 7) / 8;
         UINT dispatchY = (eyeH + 7) / 8;
-        cmdList->Dispatch(dispatchX, dispatchY, 1);
+        dx12_seh::SafeDispatchCompute(cmdList, dispatchX, dispatchY, 1);
 
         // UAV Barrier to ensure compute writes are visible before copy to swapchain
         D3D12_RESOURCE_BARRIER uavBarriers[2] = {};
@@ -495,23 +661,25 @@ bool DX12StereoRenderer::RenderStereo(
         uavBarriers[0].UAV.pResource = leftEye;
         uavBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarriers[1].UAV.pResource = rightEye;
-        cmdList->ResourceBarrier(2, uavBarriers);
+        dx12_seh::SafeRecordResourceBarriers(cmdList, 2, uavBarriers);
     }
 
     // Optional true-stereo 3D First-Person Katana & Hands Viewmodel pass (per-eye asymmetric OpenXR depth rasterization)
-    if (renderFppViewmodel && fppPosePacket && device && leftEye && rightEye) {
+    if (renderFppViewmodel && isStereoValid && fppPosePacket && device && leftEye && rightEye) {
         if (!m_fppViewmodel) {
             m_fppViewmodel = std::make_unique<DX12FppViewmodelRenderer>();
         }
         const float timeSec = static_cast<float>(GetTickCount64() % 3600000ULL) * 0.001f;
-        m_fppViewmodel->Render(device.Get(), cmdList, leftEye, rightEye, *fppPosePacket, timeSec);
+        m_fppViewmodel->Render(device.Get(), cmdList, leftEye, rightEye, *fppPosePacket, timeSec, true);
     }
 
     // If in-headset menu is active, draw it directly onto eye buffers in the same command list
     if (OverlayManager::GetInstance().IsOverlayVisible() && device) {
-        DXGI_FORMAT rtvFmt = leftEye->GetDesc().Format;
-        ImGuiDX12Integration::GetInstance().Initialize(device.Get(), rtvFmt);
-        ImGuiDX12Integration::GetInstance().Render(device.Get(), cmdList, leftEye, rightEye);
+        D3D12_RESOURCE_DESC eyeRtvDesc{};
+        if (dx12_seh::SafeGetResourceDesc(leftEye, eyeRtvDesc)) {
+            ImGuiDX12Integration::GetInstance().Initialize(device.Get(), eyeRtvDesc.Format);
+            ImGuiDX12Integration::GetInstance().Render(device.Get(), cmdList, leftEye, rightEye);
+        }
     }
 
     // Transition Outputs for OpenXR Copy Source
@@ -527,7 +695,12 @@ bool DX12StereoRenderer::RenderStereo(
         stateTracker->ForceResourceState(oxrRightDest, D3D12_RESOURCE_STATE_COMMON);
         stateTracker->TransitionResource(oxrRightDest, D3D12_RESOURCE_STATE_COPY_DEST);
     }
-    stateTracker->FlushBarriers(cmdList);
+    if (!stateTracker->FlushBarriers(cmdList, &faultResource)) {
+        if (handleFaultedBarrier(faultResource, "copy pre-barrier")) {
+            continue;
+        }
+        return false;
+    }
 
     // Copy to OpenXR Swapchain (format/dimension-safe copy, MED-11)
     if (oxrLeftDest) {
@@ -571,45 +744,59 @@ bool DX12StereoRenderer::RenderStereo(
                 stateTracker->ForceResourceState(oxrHudDest, D3D12_RESOURCE_STATE_COMMON);
                 stateTracker->TransitionResource(oxrHudDest, D3D12_RESOURCE_STATE_COPY_DEST);
             }
-            stateTracker->FlushBarriers(cmdList);
-
-            if (doCopyHud) {
-                SafeCopyDX12Texture(cmdList, oxrHudDest, uiMask);
-            }
-            if (doProbe) {
-                static constexpr float kGrid[4] = { 0.22f, 0.41f, 0.59f, 0.78f };
-                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-                srcLoc.pResource = uiMask;
-                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                srcLoc.SubresourceIndex = 0;
-
-                uint32_t sampleIdx = 0;
-                for (uint32_t gy = 0; gy < 4u; ++gy) {
-                    const UINT py = (std::min)(static_cast<UINT>(uiDesc.Height - 1u),
-                                               static_cast<UINT>(kGrid[gy] * static_cast<float>(uiDesc.Height)));
-                    for (uint32_t gx = 0; gx < 4u; ++gx) {
-                        const UINT px = (std::min)(static_cast<UINT>(uiDesc.Width - 1u),
-                                                   static_cast<UINT>(kGrid[gx] * static_cast<float>(uiDesc.Width)));
-                        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-                        dstLoc.pResource = m_uiProbeReadback[frameIndex].Get();
-                        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                        dstLoc.PlacedFootprint.Offset = static_cast<UINT64>(sampleIdx) * UI_PROBE_SAMPLE_STRIDE;
-                        dstLoc.PlacedFootprint.Footprint.Format = probeFmt;
-                        dstLoc.PlacedFootprint.Footprint.Width = 1;
-                        dstLoc.PlacedFootprint.Footprint.Height = 1;
-                        dstLoc.PlacedFootprint.Footprint.Depth = 1;
-                        dstLoc.PlacedFootprint.Footprint.RowPitch = 256;
-
-                        D3D12_BOX box{ px, py, 0, px + 1u, py + 1u, 1 };
-                        cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
-                        ++sampleIdx;
-                    }
+            const bool uiBarrierOk = stateTracker->FlushBarriers(cmdList, &faultResource);
+            if (!uiBarrierOk) {
+                if (handleFaultedBarrier(faultResource ? faultResource : uiMask, "uiMask copy/probe barrier")) {
+                    continue;
                 }
-                m_uiProbePending[frameIndex] = true;
+                return false;
             }
 
-            stateTracker->TransitionResource(uiMask, uiInitialState);
-            if (doCopyHud) {
+            if (uiBarrierOk) {
+                if (doCopyHud) {
+                    SafeCopyDX12Texture(cmdList, oxrHudDest, uiMask);
+                }
+                if (doProbe) {
+                    static constexpr float kGrid[4] = { 0.22f, 0.41f, 0.59f, 0.78f };
+                    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                    srcLoc.pResource = uiMask;
+                    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    srcLoc.SubresourceIndex = 0;
+
+                    uint32_t sampleIdx = 0;
+                    bool probeOk = true;
+                    for (uint32_t gy = 0; gy < 4u && probeOk; ++gy) {
+                        const UINT py = (std::min)(static_cast<UINT>(uiDesc.Height - 1u),
+                                                   static_cast<UINT>(kGrid[gy] * static_cast<float>(uiDesc.Height)));
+                        for (uint32_t gx = 0; gx < 4u; ++gx) {
+                            const UINT px = (std::min)(static_cast<UINT>(uiDesc.Width - 1u),
+                                                       static_cast<UINT>(kGrid[gx] * static_cast<float>(uiDesc.Width)));
+                            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                            dstLoc.pResource = m_uiProbeReadback[frameIndex].Get();
+                            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                            dstLoc.PlacedFootprint.Offset = static_cast<UINT64>(sampleIdx) * UI_PROBE_SAMPLE_STRIDE;
+                            dstLoc.PlacedFootprint.Footprint.Format = probeFmt;
+                            dstLoc.PlacedFootprint.Footprint.Width = 1;
+                            dstLoc.PlacedFootprint.Footprint.Height = 1;
+                            dstLoc.PlacedFootprint.Footprint.Depth = 1;
+                            dstLoc.PlacedFootprint.Footprint.RowPitch = 256;
+
+                            D3D12_BOX box{ px, py, 0, px + 1u, py + 1u, 1 };
+                            if (!dx12_seh::SafeCopyTextureRegion(cmdList, &dstLoc, 0, 0, 0, &srcLoc, &box)) {
+                                probeOk = false;
+                                break;
+                            }
+                            ++sampleIdx;
+                        }
+                    }
+                    m_uiProbePending[frameIndex] = probeOk;
+                }
+
+                stateTracker->TransitionResource(uiMask, uiInitialState);
+                if (doCopyHud) {
+                    stateTracker->TransitionResource(oxrHudDest, D3D12_RESOURCE_STATE_COMMON);
+                }
+            } else if (doCopyHud) {
                 stateTracker->TransitionResource(oxrHudDest, D3D12_RESOURCE_STATE_COMMON);
             }
         } else if (uiTransitionedToSrv) {
@@ -630,23 +817,35 @@ bool DX12StereoRenderer::RenderStereo(
     if (transitionedDepth) {
         stateTracker->TransitionResource(depthTex, depthObservedState);
     }
-    stateTracker->FlushBarriers(cmdList);
+    if (!stateTracker->FlushBarriers(cmdList, &faultResource)) {
+        if (handleFaultedBarrier(faultResource, "post-render restore barrier")) {
+            continue;
+        }
+        return false;
+    }
 
     if (gpuProfiler) {
         gpuProfiler->EndPass(cmdList, frameIndex);
     }
+    frameRecorded = true;
+    }
 
     // Execute Command List
-    HRESULT closeHr = cmdList->Close();
-    if (FAILED(closeHr)) {
+    HRESULT closeHr = S_OK;
+    if (!dx12_seh::SafeCommandListClose(cmdList, &closeHr)) {
+        cmdCloseGuard.closed = true;
         LOG_ERROR("DX12StereoRenderer: cmdList->Close() failed (hr=0x%08X)", static_cast<unsigned>(closeHr));
         if (dredDiagnostics && device) {
             dredDiagnostics->LogDeviceRemovedDiagnostics(device.Get(), "RenderStereo::Close");
         }
         return false;
     }
+    cmdCloseGuard.closed = true;
     ID3D12CommandList* ppCommandLists[] = { cmdList };
-    gameQueue->ExecuteCommandLists(1, ppCommandLists);
+    if (!dx12_seh::SafeExecuteCommandLists(gameQueue, 1, ppCommandLists)) {
+        LOG_ERROR("DX12StereoRenderer: ExecuteCommandLists faulted under SEH; skipping fence signal for frame.");
+        return false;
+    }
 
     if (device && FAILED(device->GetDeviceRemovedReason())) {
         if (dredDiagnostics) {

@@ -23,6 +23,8 @@ public:
     bool AcquireImages(uint32_t& outLeftIndex, uint32_t& outRightIndex);
     bool WaitImages();
     bool ReleaseImages();
+    void ReleaseImagesIfAcquired();
+    bool HasAcquiredImages() const { return leftAcquired_ || rightAcquired_; }
 
     // Floating HUD Quad Swapchain
     bool CreateHudSwapchain(XrSession session, int64_t format, uint32_t width, uint32_t height, GraphicsBackend backendAPI);
@@ -32,6 +34,8 @@ public:
     bool AcquireHudImage(uint32_t& outIndex);
     bool WaitHudImage();
     bool ReleaseHudImage();
+    void ReleaseHudImageIfAcquired();
+    bool HasAcquiredHudImage() const { return hudAcquired_; }
 
     ID3D11Texture2D* GetLeftSwapchainImage(uint32_t index) const;
     ID3D11Texture2D* GetRightSwapchainImage(uint32_t index) const;
@@ -64,9 +68,12 @@ private:
     
     XrSwapchain leftSwapchain_ = XR_NULL_HANDLE;
     XrSwapchain rightSwapchain_ = XR_NULL_HANDLE;
+    bool leftAcquired_ = false;
+    bool rightAcquired_ = false;
 
     // HUD Quad Swapchain handles
     XrSwapchain hudSwapchain_ = XR_NULL_HANDLE;
+    bool hudAcquired_ = false;
     uint32_t hudWidth_ = 0;
     uint32_t hudHeight_ = 0;
     std::vector<XrSwapchainImageD3D11KHR> hudImagesD3D11_;

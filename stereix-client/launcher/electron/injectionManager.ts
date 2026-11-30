@@ -339,8 +339,41 @@ let activeWatchedLogPaths: string[] = [];
 let activeWatchers: fs.FSWatcher[] = [];
 let watchedSizes: Record<string, number> = {};
 let watchedRemainders: Record<string, string> = {};
+let watchedPerFileLineCounts: Record<string, Map<string, number>> = {};
+let emittedSessionLineCounts = new Map<string, number>();
+let orphanMonitorTimer: NodeJS.Timeout | null = null;
 export let currentSessionLogPath = '';
 export let latestSessionLogPath = '';
+
+function stopOrphanGameLogMonitor(): void {
+  if (orphanMonitorTimer) {
+    clearInterval(orphanMonitorTimer);
+    orphanMonitorTimer = null;
+  }
+}
+
+function filterDeduplicatedLogLines(sourceKey: string, lines: string[]): string[] {
+  let fileMap = watchedPerFileLineCounts[sourceKey];
+  if (!fileMap) {
+    fileMap = new Map<string, number>();
+    watchedPerFileLineCounts[sourceKey] = fileMap;
+  }
+  const unique: string[] = [];
+  for (const line of lines) {
+    const countInSource = (fileMap.get(line) ?? 0) + 1;
+    fileMap.set(line, countInSource);
+    const emittedCount = emittedSessionLineCounts.get(line) ?? 0;
+    if (countInSource > emittedCount) {
+      emittedSessionLineCounts.set(line, countInSource);
+      unique.push(line);
+      if (emittedSessionLineCounts.size > 4000) {
+        const oldestKey = emittedSessionLineCounts.keys().next().value;
+        if (oldestKey !== undefined) emittedSessionLineCounts.delete(oldestKey);
+      }
+    }
+  }
+  return unique;
+}
 
 export function getLogsDir(): string {
   const logsDir = path.join(app.getPath('userData'), 'logs');
@@ -367,81 +400,98 @@ export function emitLogLine(event: Electron.IpcMainInvokeEvent, line: string): v
   const chunk = trimmed + '\n';
   try {
     if (currentSessionLogPath) {
-      fs.appendFile(currentSessionLogPath, chunk, 'utf-8', () => {});
+      fs.appendFileSync(currentSessionLogPath, chunk, 'utf-8');
     }
     if (latestSessionLogPath) {
-      fs.appendFile(latestSessionLogPath, chunk, 'utf-8', () => {});
+      fs.appendFileSync(latestSessionLogPath, chunk, 'utf-8');
     }
   } catch {}
 }
 
 let isReadingLogs = false;
-function readNewBytes(normalized: string, event: Electron.IpcMainInvokeEvent): void {
-  if (!fs.existsSync(normalized) || isReadingLogs) return;
+function readNewBytes(
+  normalized: string,
+  event: Electron.IpcMainInvokeEvent | null,
+  forceFlushRemainder = false
+): void {
+  if (isReadingLogs) return;
   isReadingLogs = true;
 
   try {
-    const fd = fs.openSync(normalized, 'r');
-    try {
-      const stat = fs.fstatSync(fd);
-      let lastSize = watchedSizes[normalized] ?? 0;
-      if (stat.size < lastSize) {
-        lastSize = 0;
-        watchedSizes[normalized] = 0;
-        watchedRemainders[normalized] = '';
+    const validLines: string[] = [];
+    if (fs.existsSync(normalized)) {
+      const fd = fs.openSync(normalized, 'r');
+      try {
+        const stat = fs.fstatSync(fd);
+        let lastSize = watchedSizes[normalized] ?? 0;
+        if (stat.size < lastSize) {
+          lastSize = 0;
+          watchedSizes[normalized] = 0;
+          watchedRemainders[normalized] = '';
+          delete watchedPerFileLineCounts[normalized];
+        }
+        if (stat.size > lastSize) {
+          const length = Math.min(stat.size - lastSize, 2 * 1024 * 1024);
+          const buf = Buffer.alloc(length);
+          const bytesRead = fs.readSync(fd, buf, 0, length, lastSize);
+          watchedSizes[normalized] = lastSize + bytesRead;
+
+          const text = (watchedRemainders[normalized] || '') + buf.subarray(0, bytesRead).toString('utf-8');
+          const lines = text.split(/\r?\n/);
+          watchedRemainders[normalized] = lines.pop() || '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed) validLines.push(trimmed);
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
       }
-      if (stat.size <= lastSize) return;
+    }
 
-      const length = Math.min(stat.size - lastSize, 2 * 1024 * 1024);
-      const buf = Buffer.alloc(length);
-      const bytesRead = fs.readSync(fd, buf, 0, length, lastSize);
-      watchedSizes[normalized] = lastSize + bytesRead;
+    if (forceFlushRemainder) {
+      const rem = (watchedRemainders[normalized] || '').trim();
+      watchedRemainders[normalized] = '';
+      if (rem) validLines.push(rem);
+    }
 
-      const text = (watchedRemainders[normalized] || '') + buf.subarray(0, bytesRead).toString('utf-8');
-      const lines = text.split(/\r?\n/);
-      watchedRemainders[normalized] = lines.pop() || '';
-
-      const validLines: string[] = [];
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed) validLines.push(trimmed);
-      }
-
-      if (validLines.length > 0) {
-        // Non-blocking asynchronous batch append to session logs
-        const chunk = validLines.join('\n') + '\n';
+    if (validLines.length > 0) {
+      const dedupedLines = filterDeduplicatedLogLines(normalized, validLines);
+      if (dedupedLines.length > 0) {
+        // Synchronous batch append so Alt+F4 or launcher close never drops pending session logs
+        const chunk = dedupedLines.join('\n') + '\n';
         if (currentSessionLogPath) {
-          fs.appendFile(currentSessionLogPath, chunk, 'utf-8', () => {});
+          fs.appendFileSync(currentSessionLogPath, chunk, 'utf-8');
         }
         if (latestSessionLogPath) {
-          fs.appendFile(latestSessionLogPath, chunk, 'utf-8', () => {});
+          fs.appendFileSync(latestSessionLogPath, chunk, 'utf-8');
         }
 
         // Bounded IPC dispatch to prevent event loop starvation
-        if (!event.sender.isDestroyed()) {
-          const toSend = validLines.length > 60 ? validLines.slice(validLines.length - 60) : validLines;
+        if (event && !event.sender.isDestroyed()) {
+          const toSend = dedupedLines.length > 60 ? dedupedLines.slice(dedupedLines.length - 60) : dedupedLines;
           for (const l of toSend) {
             event.sender.send('log:line', l.slice(0, 2000));
           }
         }
       }
-    } finally {
-      fs.closeSync(fd);
     }
   } catch {} finally {
     isReadingLogs = false;
   }
 }
 
-function flushWatchedLogs(event: Electron.IpcMainInvokeEvent): void {
+function flushWatchedLogs(event: Electron.IpcMainInvokeEvent | null, forceFlushRemainder = false): void {
   for (const p of [...activeWatchedLogPaths]) {
     try {
-      readNewBytes(p, event);
+      readNewBytes(p, event, forceFlushRemainder);
     } catch {}
   }
 }
 
 function stopActiveLogWatch(): void {
+  stopOrphanGameLogMonitor();
   for (const p of activeWatchedLogPaths) {
     try {
       fs.unwatchFile(p);
@@ -456,31 +506,68 @@ function stopActiveLogWatch(): void {
   activeWatchedLogPaths = [];
   watchedSizes = {};
   watchedRemainders = {};
+  watchedPerFileLineCounts = {};
+  emittedSessionLineCounts.clear();
   activeLogPath = '';
   isReadingLogs = false;
 }
 
-function startWatchingLogFile(filePath: string, event: Electron.IpcMainInvokeEvent): void {
+export function flushAndStopLogsOnShutdown(): void {
+  try {
+    flushWatchedLogs(null, true);
+  } catch {}
+  stopActiveLogWatch();
+}
+
+function startOrphanGameLogMonitor(pid: number, event: Electron.IpcMainInvokeEvent): void {
+  stopOrphanGameLogMonitor();
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+
+  orphanMonitorTimer = setInterval(async () => {
+    flushWatchedLogs(event, false);
+    try {
+      const { stdout } = await execFileAsync(
+        'tasklist.exe',
+        ['/fi', `PID eq ${pid}`, '/fo', 'csv', '/nh'],
+        { encoding: 'utf-8', timeout: 2000, killSignal: 'SIGKILL', windowsHide: true }
+      );
+      if (!stdout.includes(`"${pid}"`)) {
+        flushWatchedLogs(event, true);
+        stopActiveLogWatch();
+      }
+    } catch {
+      flushWatchedLogs(event, true);
+      stopActiveLogWatch();
+    }
+  }, 2000);
+  if (typeof orphanMonitorTimer.unref === 'function') {
+    orphanMonitorTimer.unref();
+  }
+}
+
+function startWatchingLogFile(filePath: string, event: Electron.IpcMainInvokeEvent, fromBeginning = false): void {
   const normalized = path.resolve(filePath);
   if (activeWatchedLogPaths.includes(normalized)) return;
   activeWatchedLogPaths.push(normalized);
 
   let initialSize = 0;
-  try {
-    if (fs.existsSync(normalized)) {
-      initialSize = fs.statSync(normalized).size;
-    }
-  } catch {}
+  if (!fromBeginning) {
+    try {
+      if (fs.existsSync(normalized)) {
+        initialSize = fs.statSync(normalized).size;
+      }
+    } catch {}
+  }
   watchedSizes[normalized] = initialSize;
   watchedRemainders[normalized] = '';
 
   // Clean, focused 150ms handle polling without directory storm noise
   fs.watchFile(normalized, { interval: 150 }, () => {
-    readNewBytes(normalized, event);
+    readNewBytes(normalized, event, false);
   });
 
   // Flush any content already written
-  readNewBytes(normalized, event);
+  readNewBytes(normalized, event, false);
 }
 
 ipcMain.handle('inject:cancel', async (event) => {
@@ -565,9 +652,10 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
       try {
         const vrDir = path.dirname(appDataLog);
         if (!fs.existsSync(vrDir)) fs.mkdirSync(vrDir, { recursive: true });
-        if (!fs.existsSync(appDataLog)) fs.writeFileSync(appDataLog, '', 'utf-8');
+        // Clear any days-old APPDATA vrinject.log so stale content never leaks or masks this session
+        fs.writeFileSync(appDataLog, '', 'utf-8');
       } catch {}
-      startWatchingLogFile(appDataLog, event);
+      startWatchingLogFile(appDataLog, event, true);
     }
 
     const candidateBinDirs = [
@@ -591,7 +679,7 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
     const canonCli = fs.existsSync(bundledCli)
       ? canonicalExistingPath(bundledCli, 'file')
       : bundledCli;
-    const cliSource = pickPreferredAsset(canonCli, otaCli, 10000);
+    let cliSource = pickPreferredAsset(canonCli, otaCli, 10000);
     const candidateShaderDirs = [
       resolveWithinRoot(canonicalBinSourceDir, 'shaders'),
       path.resolve(__dirname, '../../../../build/bin/shaders'),
@@ -987,6 +1075,12 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
             ...(baseProfile.enableLayer2Adapter !== undefined
               ? { enableLayer2Adapter: Boolean(baseProfile.enableLayer2Adapter) }
               : (cur.enableLayer2Adapter !== undefined ? { enableLayer2Adapter: Boolean(cur.enableLayer2Adapter) } : {})),
+            ...(baseProfile.allowSyntheticFppViewmodel !== undefined
+              ? { allowSyntheticFppViewmodel: Boolean(baseProfile.allowSyntheticFppViewmodel) }
+              : (cur.allowSyntheticFppViewmodel !== undefined ? { allowSyntheticFppViewmodel: Boolean(cur.allowSyntheticFppViewmodel) } : {})),
+            ...(baseProfile.thirdPersonObstructionCleared !== undefined
+              ? { thirdPersonObstructionCleared: Boolean(baseProfile.thirdPersonObstructionCleared) }
+              : (cur.thirdPersonObstructionCleared !== undefined ? { thirdPersonObstructionCleared: Boolean(cur.thirdPersonObstructionCleared) } : {})),
           };
         } catch {}
       }
@@ -1222,13 +1316,19 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
       targetExeDir = path.dirname(selectedCandidate.path);
       if (targetExeDir && path.resolve(targetExeDir) !== path.resolve(installPath)) {
         const targetDirLog = path.join(targetExeDir, 'vrinject.log');
-        startWatchingLogFile(targetDirLog, event);
+        let createdDuringSession = false;
+        try {
+          if (fs.existsSync(targetDirLog)) {
+            createdDuringSession = fs.statSync(targetDirLog).mtimeMs >= (activeSessionStartTime - 2000);
+          }
+        } catch {}
+        startWatchingLogFile(targetDirLog, event, createdDuringSession);
       }
       break;
     }
 
     if (!targetPid) {
-      flushWatchedLogs(event);
+      flushWatchedLogs(event, true);
       stopActiveLogWatch();
       sendDiscordTelemetry({
         gameId: validId,
@@ -1246,7 +1346,17 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
       ? canonicalExistingPath(bundledDll, 'file')
       : bundledDll;
     const otaDll = path.join(app.getPath('userData'), 'updates', 'vrinject.dll');
-    const sourceDll = pickPreferredAsset(canonicalDll, otaDll, 100000);
+    let sourceDll = pickPreferredAsset(canonicalDll, otaDll, 100000);
+
+    // Pair-lock vr-inject-cli.exe and vrinject.dll to the exact same verified tier
+    // so EXPECTED_DLL_HASH in vr-inject-cli.exe never mismatches a cross-tier OTA/bundled DLL.
+    const usingOtaCli = path.resolve(cliSource) === path.resolve(otaCli);
+    const usingOtaDll = path.resolve(sourceDll) === path.resolve(otaDll);
+    if (usingOtaCli !== usingOtaDll) {
+      console.warn('[Security] OTA/bundled pair mismatch between vr-inject-cli.exe and vrinject.dll; pinning both to bundled binaries.');
+      cliSource = canonCli;
+      sourceDll = canonicalDll;
+    }
     let dllTarget = resolveWithinRoot(targetExeDir, 'vrinject.dll');
     
     // Check if target directory DLL matches sourceDll SHA-256 (not merely mtimeMs, which can be stale across upgrades/rollbacks).
@@ -1351,9 +1461,16 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
         resolved = true;
         clearTimeout(timeout);
         cleanupJobFiles();
-        // Flush any newly written CLI output before stopping log watchers so the UI sees root cause lines
-        flushWatchedLogs(event);
-        if (!result.success) stopActiveLogWatch();
+        // Flush any newly written CLI output before deciding whether to keep watching a proxy-loaded game session
+        flushWatchedLogs(event, !result.success);
+        if (!result.success) {
+          if (targetPid > 0) {
+            // Keep flushing vrinject.log until the game closes (including Alt+F4) in case proxy DLL loaded the engine
+            startOrphanGameLogMonitor(targetPid, event);
+          } else {
+            stopActiveLogWatch();
+          }
+        }
         resolve(result);
       };
 
@@ -1462,6 +1579,7 @@ ipcMain.handle('inject:monitor', async (event, pid: number) => {
   const finishedExeName = activeTargetExeName;
   const logFileToSend = currentSessionLogPath || latestSessionLogPath;
 
+  flushWatchedLogs(event, true);
   stopActiveLogWatch();
   activeTargetPid = 0;
   activeTargetExeName = '';

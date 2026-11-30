@@ -232,6 +232,7 @@ HRESULT ProcessPresent(SwapChainType* pSwapChain, OriginalFunc originalFunc, boo
         }
 
         // Exception-safe RAII frame lifecycle
+        seh::ResetLastHardwareFaultForCurrentThread();
         auto* frameCoord = SubsystemContext::Get().GetFrameCoordinator();
         if (frameCoord) {
             ScopedFrame frame(*frameCoord, snapshot);
@@ -248,7 +249,11 @@ HRESULT ProcessPresent(SwapChainType* pSwapChain, OriginalFunc originalFunc, boo
     } catch (const std::exception& e) {
         LOG_ERROR("DX11Hook: ProcessPresent exception caught: %s", e.what());
     } catch (...) {
-        LOG_ERROR("DX11Hook: ProcessPresent unknown exception caught. Check VEH observer logs for SEH code.");
+        char faultBuf[256]{};
+        seh::FormatLastHardwareFault(faultBuf, sizeof(faultBuf));
+        LOG_ERROR("DX11Hook: ProcessPresent unknown exception caught (%s, inModCount=%llu).",
+                  faultBuf,
+                  static_cast<unsigned long long>(seh::GetVehObservedCount().load(std::memory_order_relaxed)));
     }
 
     return hr;

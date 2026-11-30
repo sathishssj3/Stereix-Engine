@@ -1,4 +1,5 @@
 #include "rendering/dx12/imgui_dx12_integration.h"
+#include "rendering/dx12/dx12_seh_helpers.h"
 #include "core/logger.h"
 #include "core/overlay_manager.h"
 #include "imgui.h"
@@ -55,7 +56,8 @@ void ImGuiDX12Integration::Render(ID3D12Device* device, ID3D12GraphicsCommandLis
     cmdList->SetDescriptorHeaps(1, heaps);
 
     // Generate ImGui DrawData ONCE per frame at exact eye render-target resolution (prevents aspect stretch & click offset)
-    const D3D12_RESOURCE_DESC leftDesc = leftDest->GetDesc();
+    D3D12_RESOURCE_DESC leftDesc{};
+    if (!dx12_seh::SafeGetResourceDesc(leftDest, leftDesc)) return;
     OverlayManager::GetInstance().SetRenderTargetSize(
         static_cast<float>(leftDesc.Width),
         static_cast<float>(leftDesc.Height));
@@ -67,12 +69,14 @@ void ImGuiDX12Integration::Render(ID3D12Device* device, ID3D12GraphicsCommandLis
 
     if (drawData && drawData->TotalVtxCount > 0) {
         const ImVec2 origDisplayPos = drawData->DisplayPos;
-        const float stereoOffset = static_cast<float>(leftDest->GetDesc().Width) * 0.022f;
+        float leftShiftX = 0.0f, leftShiftY = 0.0f;
+        OverlayManager::GetInstance().GetEyeConvergenceOffsetPixels(
+            0, static_cast<float>(leftDesc.Width), static_cast<float>(leftDesc.Height), leftShiftX, leftShiftY);
 
-        // 1. Draw into Left Eye (slot 0, shifted nasally right)
+        // 1. Draw into Left Eye (slot 0, converged through Left Eye OpenXR asymmetric FOV + IPD)
         D3D12_CPU_DESCRIPTOR_HANDLE rtvLeft = m_rtvDescHeap->GetCPUDescriptorHandleForHeapStart();
         D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-        rtvDesc.Format = leftDest->GetDesc().Format;
+        rtvDesc.Format = leftDesc.Format;
         rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
         device->CreateRenderTargetView(leftDest, &rtvDesc, rtvLeft);
 
@@ -82,22 +86,28 @@ void ImGuiDX12Integration::Render(ID3D12Device* device, ID3D12GraphicsCommandLis
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        cmdList->ResourceBarrier(1, &barrier);
+        dx12_seh::SafeRecordResourceBarriers(cmdList, 1, &barrier);
 
-        drawData->DisplayPos.x = origDisplayPos.x - stereoOffset;
+        drawData->DisplayPos.x = origDisplayPos.x - leftShiftX;
+        drawData->DisplayPos.y = origDisplayPos.y - leftShiftY;
         cmdList->OMSetRenderTargets(1, &rtvLeft, FALSE, nullptr);
         ImGui_ImplDX12_RenderDrawData(drawData, cmdList);
 
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        cmdList->ResourceBarrier(1, &barrier);
+        dx12_seh::SafeRecordResourceBarriers(cmdList, 1, &barrier);
 
-        // 2. Draw directly into Right Eye (slot 1, shifted nasally left) without overwriting Right Eye stereo image
-        if (rightDest && rightDest != leftDest) {
+        // 2. Draw directly into Right Eye (slot 1, converged through Right Eye OpenXR asymmetric FOV + IPD)
+        D3D12_RESOURCE_DESC rightDesc{};
+        if (rightDest && rightDest != leftDest && dx12_seh::SafeGetResourceDesc(rightDest, rightDesc)) {
+            float rightShiftX = 0.0f, rightShiftY = 0.0f;
+            OverlayManager::GetInstance().GetEyeConvergenceOffsetPixels(
+                1, static_cast<float>(rightDesc.Width), static_cast<float>(rightDesc.Height), rightShiftX, rightShiftY);
+
             D3D12_CPU_DESCRIPTOR_HANDLE rtvRight = m_rtvDescHeap->GetCPUDescriptorHandleForHeapStart();
             rtvRight.ptr += m_rtvDescriptorSize;
             D3D12_RENDER_TARGET_VIEW_DESC rtvDescRight = {};
-            rtvDescRight.Format = rightDest->GetDesc().Format;
+            rtvDescRight.Format = rightDesc.Format;
             rtvDescRight.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
             device->CreateRenderTargetView(rightDest, &rtvDescRight, rtvRight);
 
@@ -107,15 +117,16 @@ void ImGuiDX12Integration::Render(ID3D12Device* device, ID3D12GraphicsCommandLis
             rightBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             rightBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             rightBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            cmdList->ResourceBarrier(1, &rightBarrier);
+            dx12_seh::SafeRecordResourceBarriers(cmdList, 1, &rightBarrier);
 
-            drawData->DisplayPos.x = origDisplayPos.x + stereoOffset;
+            drawData->DisplayPos.x = origDisplayPos.x - rightShiftX;
+            drawData->DisplayPos.y = origDisplayPos.y - rightShiftY;
             cmdList->OMSetRenderTargets(1, &rtvRight, FALSE, nullptr);
             ImGui_ImplDX12_RenderDrawData(drawData, cmdList);
 
             rightBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             rightBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            cmdList->ResourceBarrier(1, &rightBarrier);
+            dx12_seh::SafeRecordResourceBarriers(cmdList, 1, &rightBarrier);
         }
 
         drawData->DisplayPos = origDisplayPos;

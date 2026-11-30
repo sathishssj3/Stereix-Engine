@@ -19,6 +19,31 @@
 
 namespace vrinject {
 
+enum class FppCameraState : uint8_t {
+    NO_CAMERA_BACKEND = 0,
+    SCANNING = 1,
+    CANDIDATE_FOUND = 2,
+    CANDIDATE_VALIDATING = 3,
+    CAMERA_ATTACHED = 4,
+    OVERRIDE_ACTIVE = 5,
+    OVERRIDE_FAILED = 6
+};
+
+struct FppViewmodelPrereqStatus {
+    bool profilePermitted = false;
+    bool cameraBackendAttached = false;
+    bool effectiveOverrideActive = false;
+    bool validCameraAndProj = false;
+    bool validStereoSession = false;
+    bool activeGameplayScene = false;
+    bool noMenuDeathLoadingCutsceneTrans = false;
+    bool noConflictingNativeViewmodel = false;
+    bool noThirdPersonObstruction = false;
+    bool userToggleEnabled = false;
+    bool allPassed = false;
+    std::string denialReason = "f4_toggle_off";
+};
+
 struct VrTelemetrySnapshot {
     std::string activeOpenXrRuntime = "Unknown";
     std::string activeSystemName = "Unknown";
@@ -43,6 +68,15 @@ struct VrTelemetrySnapshot {
     uint64_t dedicatedVramUsageBytes = 0;
     uint64_t dedicatedVramBudgetBytes = 0;
     uint64_t sharedVramUsageBytes = 0;
+
+    FppCameraState fppCameraState = FppCameraState::NO_CAMERA_BACKEND;
+    std::string fppCameraStateReason = "no_camera_backend_attached";
+    FirstPersonPreset requestedFppPreset = FirstPersonPreset::OffThirdPerson;
+    FirstPersonPreset effectiveFppPreset = FirstPersonPreset::OffThirdPerson;
+    bool     fppWriteAuthorized = false;
+    bool     fppViewmodelToggleRequested = false;
+    bool     fppViewmodelActive = false;
+    std::string fppViewmodelDenialReason = "f4_toggle_off";
 };
 
 class VrSessionOrchestrator {
@@ -68,6 +102,7 @@ public:
 
     static const char* StereoTierName(StereixStereoTier tier);
     static const char* CameraModeName(StereixCameraControlMode mode);
+    static const char* FppCameraStateName(FppCameraState state);
 
     // Accessors to owned Layer 1 modules (zero singletons)
     VrPoseRig& GetPoseRig() { return m_poseRig; }
@@ -131,6 +166,11 @@ public:
     bool IsOriginalHudHideRequested() const { return m_originalHudHideRequested; }
     TheaterOverrideMode GetTheaterOverride() const { return m_theaterOverride; }
     FirstPersonPreset GetFirstPersonPreset() const;
+    FirstPersonPreset GetRequestedFirstPersonPreset() const { return GetFirstPersonPreset(); }
+    FirstPersonPreset GetEffectiveFirstPersonPreset() const;
+    FppCameraState GetFppCameraState() const;
+    std::string GetFppCameraStateReason() const;
+    FppViewmodelPrereqStatus GetFppViewmodelPrereqStatus() const;
     uint32_t GetFppNonPersistingStreak() const;
 
 private:
@@ -157,6 +197,12 @@ private:
     bool m_vrHudRuntimeEnabled = true;
     bool m_originalHudHideRequested = true;
     TheaterOverrideMode m_theaterOverride = TheaterOverrideMode::AUTO;
+
+    FppCameraState m_fppCameraState = FppCameraState::NO_CAMERA_BACKEND;
+    FppCameraState m_lastLoggedFppState = FppCameraState::NO_CAMERA_BACKEND;
+    std::string m_fppCameraStateReason = "no_camera_backend_attached";
+    bool m_fppWriteAuthorized = false;
+    FppViewmodelPrereqStatus m_fppViewmodelPrereqs{};
 
     VrTelemetrySnapshot m_telemetry{};
 };

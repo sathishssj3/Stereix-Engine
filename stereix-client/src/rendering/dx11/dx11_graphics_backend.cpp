@@ -207,10 +207,16 @@ void DX11GraphicsBackend::SubmitStereoFrame(
                                               xrRuntime->GetReferenceSpace(),
                                               oxrSwapchain,
                                               leftPose, leftFov, rightPose, rightFov)) {
+            openxr::OpenXRFrameSubmitter::ScopedSubmissionGuard oxrGuard(
+                oxrSubmitter, xrRuntime->GetSession(), oxrSwapchain);
             currentSnapshot.leftPose = leftPose;
             currentSnapshot.leftFov = leftFov;
             currentSnapshot.rightPose = rightPose;
             currentSnapshot.rightFov = rightFov;
+            OverlayManager::GetInstance().SetEyeStereoCalibrationRadians(
+                leftFov.angleLeft, leftFov.angleRight, leftFov.angleDown, leftFov.angleUp,
+                rightFov.angleLeft, rightFov.angleRight, rightFov.angleDown, rightFov.angleUp,
+                params.ipd);
 
             gpuProfiler.EndSegment(static_cast<ID3D11DeviceContext*>(currentSnapshot.nativeContext),
                                    GpuSegment::OpenXrSubmission);
@@ -360,6 +366,7 @@ void DX11GraphicsBackend::SubmitStereoFrame(
                 static_cast<ID3D11DeviceContext*>(currentSnapshot.nativeContext),
                 leftSubmit,
                 rightSubmit);
+            oxrGuard.Commit();
 
             gpuProfiler.EndSegment(static_cast<ID3D11DeviceContext*>(currentSnapshot.nativeContext),
                                    GpuSegment::OpenXrSubmission);

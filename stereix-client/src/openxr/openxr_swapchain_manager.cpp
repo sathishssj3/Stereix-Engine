@@ -83,6 +83,9 @@ bool OpenXRSwapchainManager::CreateSwapchain(XrSession session, int64_t format, 
 }
 
 void OpenXRSwapchainManager::Shutdown() {
+    leftAcquired_ = false;
+    rightAcquired_ = false;
+    hudAcquired_ = false;
     if (leftSwapchain_ != XR_NULL_HANDLE) {
         xrDestroySwapchain(leftSwapchain_);
         leftSwapchain_ = XR_NULL_HANDLE;
@@ -109,6 +112,7 @@ void OpenXRSwapchainManager::Shutdown() {
 }
 
 bool OpenXRSwapchainManager::CreateHudSwapchain(XrSession session, int64_t format, uint32_t width, uint32_t height, GraphicsBackend backendAPI) {
+    hudAcquired_ = false;
     if (hudSwapchain_ != XR_NULL_HANDLE) {
         xrDestroySwapchain(hudSwapchain_);
         hudSwapchain_ = XR_NULL_HANDLE;
@@ -164,7 +168,11 @@ bool OpenXRSwapchainManager::CreateHudSwapchain(XrSession session, int64_t forma
 bool OpenXRSwapchainManager::AcquireHudImage(uint32_t& outIndex) {
     if (hudSwapchain_ == XR_NULL_HANDLE) return false;
     XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    return XR_SUCCEEDED(xrAcquireSwapchainImage(hudSwapchain_, &acquireInfo, &outIndex));
+    if (XR_SUCCEEDED(xrAcquireSwapchainImage(hudSwapchain_, &acquireInfo, &outIndex))) {
+        hudAcquired_ = true;
+        return true;
+    }
+    return false;
 }
 
 bool OpenXRSwapchainManager::WaitHudImage() {
@@ -175,12 +183,26 @@ bool OpenXRSwapchainManager::WaitHudImage() {
 }
 
 bool OpenXRSwapchainManager::ReleaseHudImage() {
-    if (hudSwapchain_ == XR_NULL_HANDLE) return false;
+    if (hudSwapchain_ == XR_NULL_HANDLE) {
+        hudAcquired_ = false;
+        return false;
+    }
     XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    return XR_SUCCEEDED(xrReleaseSwapchainImage(hudSwapchain_, &releaseInfo));
+    const XrResult res = xrReleaseSwapchainImage(hudSwapchain_, &releaseInfo);
+    hudAcquired_ = false;
+    return XR_SUCCEEDED(res);
+}
+
+void OpenXRSwapchainManager::ReleaseHudImageIfAcquired() {
+    if (hudAcquired_) {
+        ReleaseHudImage();
+    }
 }
 
 bool OpenXRSwapchainManager::AcquireImages(uint32_t& outLeftIndex, uint32_t& outRightIndex) {
+    if (leftSwapchain_ == XR_NULL_HANDLE || rightSwapchain_ == XR_NULL_HANDLE) {
+        return false;
+    }
     XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     
     XrResult resL = xrAcquireSwapchainImage(leftSwapchain_, &acquireInfo, &outLeftIndex);
@@ -188,12 +210,18 @@ bool OpenXRSwapchainManager::AcquireImages(uint32_t& outLeftIndex, uint32_t& out
         if (healthMonitor_) healthMonitor_->RecordAcquireTimeout();
         return false;
     }
+    leftAcquired_ = true;
 
     XrResult resR = xrAcquireSwapchainImage(rightSwapchain_, &acquireInfo, &outRightIndex);
     if (XR_FAILED(resR)) {
+        // Never leak the already-acquired left swapchain image if right acquire fails.
+        XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo);
+        leftAcquired_ = false;
         if (healthMonitor_) healthMonitor_->RecordAcquireTimeout();
         return false;
     }
+    rightAcquired_ = true;
     return true;
 }
 
@@ -214,13 +242,34 @@ bool OpenXRSwapchainManager::WaitImages() {
 bool OpenXRSwapchainManager::ReleaseImages() {
     XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
-    XrResult resL = xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo);
-    if (XR_FAILED(resL)) return false;
+    bool okL = true;
+    if (leftSwapchain_ != XR_NULL_HANDLE) {
+        okL = XR_SUCCEEDED(xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo));
+    }
+    leftAcquired_ = false;
 
-    XrResult resR = xrReleaseSwapchainImage(rightSwapchain_, &releaseInfo);
-    if (XR_FAILED(resR)) return false;
+    bool okR = true;
+    if (rightSwapchain_ != XR_NULL_HANDLE) {
+        okR = XR_SUCCEEDED(xrReleaseSwapchainImage(rightSwapchain_, &releaseInfo));
+    }
+    rightAcquired_ = false;
 
-    return true;
+    return okL && okR;
+}
+
+void OpenXRSwapchainManager::ReleaseImagesIfAcquired() {
+    if (!leftAcquired_ && !rightAcquired_) {
+        return;
+    }
+    XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (leftAcquired_ && leftSwapchain_ != XR_NULL_HANDLE) {
+        xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo);
+    }
+    leftAcquired_ = false;
+    if (rightAcquired_ && rightSwapchain_ != XR_NULL_HANDLE) {
+        xrReleaseSwapchainImage(rightSwapchain_, &releaseInfo);
+    }
+    rightAcquired_ = false;
 }
 
 ID3D11Texture2D* OpenXRSwapchainManager::GetLeftSwapchainImage(uint32_t index) const {

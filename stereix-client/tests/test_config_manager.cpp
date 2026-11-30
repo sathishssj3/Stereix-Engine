@@ -191,13 +191,19 @@ TEST_F(ConfigManagerTest, Layer2AdapterDefaultsOffAndRoundTrips) {
     vrinject::ConfigManager& config = (*vrinject::SubsystemContext::Get().GetConfig());
     ASSERT_TRUE(config.Load(testDir.string()));
     EXPECT_FALSE(config.GetConfig().enableLayer2Adapter);
+    EXPECT_FALSE(config.GetConfig().allowSyntheticFppViewmodel);
+    EXPECT_FALSE(config.GetConfig().thirdPersonObstructionCleared);
 
     config.GetConfigMutable().enableLayer2Adapter = true;
+    config.GetConfigMutable().allowSyntheticFppViewmodel = true;
+    config.GetConfigMutable().thirdPersonObstructionCleared = true;
     ASSERT_TRUE(config.Save());
 
     vrinject::ConfigManager reloaded;
     ASSERT_TRUE(reloaded.Load(testDir.string()));
     EXPECT_TRUE(reloaded.GetConfig().enableLayer2Adapter);
+    EXPECT_TRUE(reloaded.GetConfig().allowSyntheticFppViewmodel);
+    EXPECT_TRUE(reloaded.GetConfig().thirdPersonObstructionCleared);
 }
 
 TEST_F(ConfigManagerTest, PerGameEngineProfileOverrides) {

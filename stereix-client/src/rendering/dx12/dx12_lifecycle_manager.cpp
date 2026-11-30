@@ -1,4 +1,5 @@
 #include "rendering/dx12/dx12_lifecycle_manager.h"
+#include "rendering/dx12/dx12_command_state_tracker.h"
 #include "core/logger.h"
 
 namespace vrinject {
@@ -55,6 +56,9 @@ RenderFrameSnapshot Dx12LifecycleManager::ProcessPresent(IDXGISwapChain* swapCha
             // The buffer that was just rendered by the game is the PREVIOUS index:
             UINT presentedIdx = (currentIdx + bufCount - 1) % bufCount;
             m_swapchainResources.swapChain->GetBuffer(presentedIdx, IID_PPV_ARGS(&m_swapchainResources.backBuffer));
+            if (m_swapchainResources.backBuffer) {
+                DX12BarrierBridge::TrackLiveResource(m_swapchainResources.backBuffer.Get());
+            }
         }
     }
 
@@ -151,6 +155,9 @@ bool Dx12LifecycleManager::Rebuild() {
     if (FAILED(m_swapchainResources.swapChain->GetBuffer(0, __uuidof(ID3D12Resource), (void**)&m_swapchainResources.backBuffer))) {
         LOG_ERROR("Dx12LifecycleManager: Failed to get backbuffer during rebuild");
         return false;
+    }
+    if (m_swapchainResources.backBuffer) {
+        DX12BarrierBridge::TrackLiveResource(m_swapchainResources.backBuffer.Get());
     }
 
     if (m_state.load() == RenderState::RESIZE_PENDING) {

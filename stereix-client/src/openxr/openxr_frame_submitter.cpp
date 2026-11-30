@@ -172,11 +172,38 @@ bool OpenXRFrameSubmitter::WaitAndBeginFrame(XrSession session) {
         if (healthMonitor_) healthMonitor_->RecordFrameDropped();
         return false;
     }
+    frameBegun_ = true;
 
     // Immediately trigger background pacing for the NEXT frame now that xrBeginFrame has been called
     TriggerNextPacingWait(session);
 
     return true;
+}
+
+void OpenXRFrameSubmitter::EndEmptyFrame(XrSession session) {
+    if (!frameBegun_ || session == XR_NULL_HANDLE) {
+        frameBegun_ = false;
+        return;
+    }
+    state_ = SubmitterState::END_FRAME;
+    XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
+    endInfo.displayTime = currentFrameState_.predictedDisplayTime;
+    endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    endInfo.layerCount = 0;
+    xrEndFrame(session, &endInfo);
+    frameBegun_ = false;
+}
+
+void OpenXRFrameSubmitter::AbortFrame(XrSession session, OpenXRSwapchainManager* swapchainManager) {
+    if (swapchainManager) {
+        swapchainManager->ReleaseHudImageIfAcquired();
+        swapchainManager->ReleaseImagesIfAcquired();
+    }
+    if (frameBegun_) {
+        EndEmptyFrame(session);
+        if (healthMonitor_) healthMonitor_->RecordFrameDropped();
+    }
+    state_ = SubmitterState::WAIT_FRAME;
 }
 
 bool OpenXRFrameSubmitter::LocateViews(XrSession session, XrSpace referenceSpace, 
@@ -255,18 +282,9 @@ bool OpenXRFrameSubmitter::BeginAndAcquireDX11(
 
     if (!WaitAndBeginFrame(session)) return false;
 
-    auto endEmptyFrame = [&]() {
-        state_ = SubmitterState::END_FRAME;
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
-    };
-
     if (!currentFrameState_.shouldRender || !swapchainManager) {
         // App is not in focus/visible (or swapchain unavailable): pair xrEndFrame cleanly and skip render (HIGH-09)
-        endEmptyFrame();
+        EndEmptyFrame(session);
         return false;
     }
 
@@ -278,7 +296,7 @@ bool OpenXRFrameSubmitter::BeginAndAcquireDX11(
     uint32_t leftIndex = 0;
     uint32_t rightIndex = 0;
     if (!swapchainManager->AcquireImages(leftIndex, rightIndex)) {
-        endEmptyFrame();
+        EndEmptyFrame(session);
         return false;
     }
     lastAcquiredLeftIndex_ = leftIndex;
@@ -287,8 +305,8 @@ bool OpenXRFrameSubmitter::BeginAndAcquireDX11(
     // 4. Wait Images
     state_ = SubmitterState::WAIT_IMAGES;
     if (!swapchainManager->WaitImages()) {
-        swapchainManager->ReleaseImages();
-        endEmptyFrame();
+        swapchainManager->ReleaseImagesIfAcquired();
+        EndEmptyFrame(session);
         return false;
     }
 
@@ -338,12 +356,7 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX11(
     auto startTime = std::chrono::high_resolution_clock::now();
 
     if (!currentFrameState_.shouldRender) {
-        state_ = SubmitterState::END_FRAME;
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
+        EndEmptyFrame(session);
         return true;
     }
 
@@ -480,6 +493,7 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX11(
     endInfo.layers = layers;
 
     XrResult res = xrEndFrame(session, &endInfo);
+    frameBegun_ = false;
     if (XR_FAILED(res)) {
         // OpenXR forbids calling xrEndFrame twice for one xrBeginFrame; latch fallback immediately
         // so the very next frame submits Projection-only (layers=1) with in-shader stereo 3D HUD.
@@ -521,12 +535,7 @@ bool OpenXRFrameSubmitter::BeginAndAcquireDX12(
     if (!WaitAndBeginFrame(session)) return false;
 
     if (!currentFrameState_.shouldRender || !swapchainManager) {
-        state_ = SubmitterState::END_FRAME;
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
+        EndEmptyFrame(session);
         return false;
     }
 
@@ -538,23 +547,15 @@ bool OpenXRFrameSubmitter::BeginAndAcquireDX12(
     uint32_t leftIndex = 0;
     uint32_t rightIndex = 0;
     if (!swapchainManager->AcquireImages(leftIndex, rightIndex)) {
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
+        EndEmptyFrame(session);
         return false;
     }
 
     // 4. Wait Images
     state_ = SubmitterState::WAIT_IMAGES;
     if (!swapchainManager->WaitImages()) {
-        swapchainManager->ReleaseImages();
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
+        swapchainManager->ReleaseImagesIfAcquired();
+        EndEmptyFrame(session);
         return false;
     }
 
@@ -638,6 +639,7 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX12(
     endInfo.layers = layers;
 
     XrResult res = xrEndFrame(session, &endInfo);
+    frameBegun_ = false;
     if (XR_FAILED(res)) {
         // OpenXR forbids calling xrEndFrame twice per xrBeginFrame; latch fallback immediately
         // so the very next frame submits Projection-only (layers=1) + in-shader stereo 3D transparent HUD.
@@ -688,12 +690,7 @@ bool OpenXRFrameSubmitter::BeginAndAcquireVulkan(
     if (!WaitAndBeginFrame(session)) return false;
 
     if (!currentFrameState_.shouldRender || !swapchainManager) {
-        state_ = SubmitterState::END_FRAME;
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
+        EndEmptyFrame(session);
         return false;
     }
 
@@ -705,23 +702,15 @@ bool OpenXRFrameSubmitter::BeginAndAcquireVulkan(
     uint32_t leftIndex = 0;
     uint32_t rightIndex = 0;
     if (!swapchainManager->AcquireImages(leftIndex, rightIndex)) {
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
+        EndEmptyFrame(session);
         return false;
     }
 
     // 4. Wait Images
     state_ = SubmitterState::WAIT_IMAGES;
     if (!swapchainManager->WaitImages()) {
-        swapchainManager->ReleaseImages();
-        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-        endInfo.displayTime = currentFrameState_.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = 0;
-        xrEndFrame(session, &endInfo);
+        swapchainManager->ReleaseImagesIfAcquired();
+        EndEmptyFrame(session);
         return false;
     }
 
@@ -805,6 +794,7 @@ bool OpenXRFrameSubmitter::ReleaseAndEndVulkan(
     endInfo.layers = layers;
 
     XrResult res = xrEndFrame(session, &endInfo);
+    frameBegun_ = false;
     if (XR_FAILED(res)) {
         if (layerCount > 1 && !quadLayerFallbackActive_) {
             quadLayerFallbackActive_ = true;

@@ -132,8 +132,9 @@ TEST(DataSpaceCameraAdapterTest, DiscoversNeighborsAppliesFppAndRestoresBitExact
     ASSERT_EQ(cAbi.ProbeCapabilities(cAbi.userContext, &desc), 1);
     EXPECT_NE(desc.supportedCapabilities & STEREIX_CAP_FIRST_PERSON_ATTACH, 0u);
 
-    // Enable Eye-Level First Person (+2.10m forward along +Z, +0.18m up)
+    // Enable Eye-Level First Person (+2.10m forward along +Z, +0.18m up) with explicit write authorization
     adapter.SetFirstPersonPreset(FirstPersonPreset::EyeLevelFirstPerson);
+    adapter.SetWriteAuthorized(true);
 
     StereixAdapterFrameInput in{};
     in.structSize = sizeof(in);
@@ -196,6 +197,7 @@ TEST(DataSpaceCameraAdapterTest, AutoDetectsColumnMajorViewMatrixEvenWhenRowMajo
     EXPECT_FALSE(layout.rowMajorInMemory);
 
     adapter.SetFirstPersonPreset(FirstPersonPreset::EyeLevelFirstPerson);
+    adapter.SetWriteAuthorized(true);
     IStereixEngineAdapter cAbi = adapter.MakeCAbiAdapter();
     StereixAdapterFrameInput in{};
     in.structSize = sizeof(in);
@@ -235,6 +237,7 @@ TEST(DataSpaceCameraAdapterTest, AcceptsMemPrivateExecuteReadWriteHeapWhileRejec
     EXPECT_FALSE(adapter.GetDiscoveredLayout().rowMajorInMemory);
 
     adapter.SetFirstPersonPreset(FirstPersonPreset::EyeLevelFirstPerson);
+    adapter.SetWriteAuthorized(true);
     IStereixEngineAdapter cAbi = adapter.MakeCAbiAdapter();
     StereixAdapterFrameInput in{};
     in.structSize = sizeof(in);
@@ -285,6 +288,7 @@ TEST(DataSpaceCameraAdapterTest, PreservesAdjacentMatrixBytesWhenUpdatingCompact
     EXPECT_FALSE(layout.rowMajorInMemory);
 
     adapter.SetFirstPersonPreset(FirstPersonPreset::EyeLevelFirstPerson);
+    adapter.SetWriteAuthorized(true);
     IStereixEngineAdapter cAbi = adapter.MakeCAbiAdapter();
     StereixAdapterFrameInput in{};
     in.structSize = sizeof(in);
@@ -310,6 +314,68 @@ TEST(DataSpaceCameraAdapterTest, PreservesAdjacentMatrixBytesWhenUpdatingCompact
         EXPECT_NEAR(packed->matA[i], colView[i], 1e-4f);
         EXPECT_FLOAT_EQ(packed->matB[i], expectedMatB[i]);
     }
+}
+
+TEST(DataSpaceCameraAdapterTest, RefusesWriteUnlessWriteAuthorizedAndDetectsNonPersistingWrites) {
+    auto camHeap = std::make_unique<MockReEngineCameraStruct>();
+    auto& cam = *camHeap;
+    const float eye[3] = { 10.0f, 2.0f, 5.0f };
+    BuildLookAtRowMajorLH(eye, 0.0f, cam.view, cam.world);
+    BuildPerspectiveRowMajorLHRevZ(16.0f / 9.0f, 1.05f, 0.1f, cam.proj);
+    Mul4x4(cam.view, cam.proj, cam.viewProj);
+    cam.camPos[0] = eye[0];
+    cam.camPos[1] = eye[1];
+    cam.camPos[2] = eye[2];
+    cam.camPos[3] = 1.0f;
+
+    auto originalCopyHeap = std::make_unique<MockReEngineCameraStruct>(cam);
+    const auto& originalCopy = *originalCopyHeap;
+
+    DataSpaceCameraAdapter adapter;
+    adapter.UpdateLockedAddresses(
+        reinterpret_cast<uint8_t*>(cam.view),
+        reinterpret_cast<uint8_t*>(cam.proj),
+        false, true, true);
+    ASSERT_TRUE(adapter.HasAttachedCamera());
+    EXPECT_FALSE(adapter.IsWriteAuthorized());
+
+    // Cycling F5 WITHOUT write authorization must leave game memory untouched
+    adapter.SetFirstPersonPreset(FirstPersonPreset::EyeLevelFirstPerson);
+    IStereixEngineAdapter cAbi = adapter.MakeCAbiAdapter();
+    StereixAdapterFrameInput in{};
+    in.structSize = sizeof(in);
+    in.abiVersion = STEREIX_ADAPTER_ABI_VERSION;
+    in.frameIndex = 1;
+    in.requestFirstPerson = 1u;
+    StereixAdapterFrameOutput out{};
+    out.structSize = sizeof(out);
+    out.abiVersion = STEREIX_ADAPTER_ABI_VERSION;
+    ASSERT_EQ(cAbi.OnFrameUpdate(cAbi.userContext, &in, &out), 1);
+    EXPECT_EQ(out.cameraWriteApplied, 0u);
+    EXPECT_EQ(out.activeCameraMode, static_cast<uint32_t>(STEREIX_CAMERA_MODE_3DOF_INPUT_ONLY));
+    EXPECT_EQ(std::memcmp(&cam, &originalCopy, sizeof(cam)), 0);
+
+    // Authorize writes -> first write succeeds
+    adapter.SetWriteAuthorized(true);
+    in.frameIndex = 2;
+    ASSERT_EQ(cAbi.OnFrameUpdate(cAbi.userContext, &in, &out), 1);
+    EXPECT_EQ(out.cameraWriteApplied, 1u);
+    EXPECT_FALSE(adapter.DidOverrideFail());
+
+    // Simulate game engine overwriting our matrix every frame for 3 consecutive frames -> OVERRIDE_FAILED
+    for (uint64_t f = 3; f <= 5; ++f) {
+        std::memcpy(cam.view, originalCopy.view, sizeof(cam.view));
+        in.frameIndex = f;
+        out = {};
+        out.structSize = sizeof(out);
+        out.abiVersion = STEREIX_ADAPTER_ABI_VERSION;
+        ASSERT_EQ(cAbi.OnFrameUpdate(cAbi.userContext, &in, &out), 1);
+        EXPECT_FALSE(adapter.DidLastWritePersist());
+    }
+    EXPECT_GE(adapter.GetNonPersistingWriteStreak(), 3u);
+    EXPECT_TRUE(adapter.DidOverrideFail());
+    EXPECT_EQ(out.cameraWriteApplied, 0u);
+    EXPECT_EQ(out.activeCameraMode, static_cast<uint32_t>(STEREIX_CAMERA_MODE_3DOF_INPUT_ONLY));
 }
 
 } // namespace

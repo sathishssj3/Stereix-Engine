@@ -632,13 +632,37 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
     const reBridge = readRepoFile('adapters', 'reengine', 'stereix_re_bridge.cpp');
     const onimushaProfile = JSON.parse(readRepoFile('profiles', 'custom_1794136173946_onimushawots.json'));
 
-    // enableLayer2Adapter defaults OFF everywhere and syncs across C++/TS (BUG-06)
+    // enableLayer2Adapter, allowSyntheticFppViewmodel, and thirdPersonObstructionCleared default OFF and sync across C++/TS (BUG-06)
     expect(cfgH).toContain('bool enableLayer2Adapter = false;');
+    expect(cfgH).toContain('bool allowSyntheticFppViewmodel = false;');
+    expect(cfgH).toContain('bool thirdPersonObstructionCleared = false;');
     expect(cfgCpp).toContain('enableLayer2Adapter');
+    expect(cfgCpp).toContain('allowSyntheticFppViewmodel');
+    expect(cfgCpp).toContain('thirdPersonObstructionCleared');
     expect(cfgTs).toContain('enableLayer2Adapter: false');
+    expect(cfgTs).toContain('allowSyntheticFppViewmodel: false');
+    expect(cfgTs).toContain('thirdPersonObstructionCleared: false');
     expect(typesTs).toContain('enableLayer2Adapter');
+    expect(typesTs).toContain('allowSyntheticFppViewmodel');
+    expect(typesTs).toContain('thirdPersonObstructionCleared');
     expect(utilsTs).toContain('enableLayer2Adapter');
+    expect(utilsTs).toContain('allowSyntheticFppViewmodel');
+    expect(utilsTs).toContain('thirdPersonObstructionCleared');
+    expect(injectionMgr).toContain('allowSyntheticFppViewmodel');
+    expect(injectionMgr).toContain('thirdPersonObstructionCleared');
     expect(onimushaProfile.enableLayer2Adapter).toBe(false);
+    expect(onimushaProfile.allowSyntheticFppViewmodel).toBe(false);
+    expect(onimushaProfile.thirdPersonObstructionCleared).toBe(false);
+
+    // Stage A honest FPP state machine & 9-gate F4 defense-in-depth guards
+    const vrOrchCpp = readRepoFile('src', 'vr', 'vr_session_orchestrator.cpp');
+    const vmCpp = readRepoFile('src', 'rendering', 'dx12', 'dx12_fpp_viewmodel.cpp');
+    const injMainCpp = readRepoFile('src', 'injector', 'main.cpp');
+    expect(vrOrchCpp).toContain('FppCameraState::NO_CAMERA_BACKEND');
+    expect(vrOrchCpp).toContain('FppCameraState::OVERRIDE_FAILED');
+    expect(vmCpp).toContain('if (!authorized || !device');
+    expect(injMainCpp).not.toContain('L"a, ccs=UTF-8"');
+    expect(injMainCpp).toContain('_wfopen_s(&g_logFile, job.logPath.c_str(), L"a");');
 
     // Layer 2 REFramework deployment is opt-in only and actively cleans stale artifacts when OFF
     expect(injectionMgr).toContain('const allowReEngineLayer2 = activeConfig.enableLayer2Adapter === true;');
@@ -646,6 +670,55 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
 
     // Bridge never advertises active Layer 2 capabilities until TDB SDK + collision hook resolve cleanly
     expect(reBridge).toContain('g_state.sdk.resolved && g_state.sdk.collisionHooked');
+  });
+
+  test('v0.1.150 VR menu OpenXR FOV convergence, VR/DualSense/mouse click delivery, and launcher log integrity', () => {
+    const ovlH = readRepoFile('src', 'core', 'overlay_manager.h');
+    const ovlCpp = readRepoFile('src', 'core', 'overlay_manager.cpp');
+    const dx12Imgui = readRepoFile('src', 'rendering', 'dx12', 'imgui_dx12_integration.cpp');
+    const dx11Imgui = readRepoFile('src', 'rendering', 'dx11', 'imgui_dx11_integration.cpp');
+    const vkImgui = readRepoFile('src', 'rendering', 'vulkan', 'imgui_vulkan_integration.cpp');
+    const vkStereo = readRepoFile('src', 'rendering', 'vulkan_stereo_renderer.cpp');
+    const dx12Backend = readRepoFile('src', 'rendering', 'dx12', 'dx12_graphics_backend.cpp');
+    const dx11Backend = readRepoFile('src', 'rendering', 'dx11', 'dx11_graphics_backend.cpp');
+    const vkBackend = readRepoFile('src', 'rendering', 'vulkan', 'vulkan_graphics_backend.cpp');
+    const inputMgr = readRepoFile('src', 'hooks', 'input_manager.cpp');
+    const inputHook = readRepoFile('src', 'hooks', 'input_hook.cpp');
+    const frameCoord = readRepoFile('src', 'core', 'frame_coordinator.cpp');
+    const injMgr = readRepoFile('launcher', 'electron', 'injectionManager.ts');
+    const mainTs = readRepoFile('launcher', 'electron', 'main.ts');
+
+    // Per-eye OpenXR FOV asymmetric convergence & safe canted panel margin across DX12, DX11, Vulkan
+    expect(ovlH).toContain('SetEyeStereoCalibrationRadians');
+    expect(ovlCpp).toContain('ComputeEyeConvergenceShiftPixels');
+    expect(dx12Backend).toContain('SetEyeStereoCalibrationRadians');
+    expect(dx11Backend).toContain('SetEyeStereoCalibrationRadians');
+    expect(vkBackend).toContain('SetEyeStereoCalibrationRadians');
+    expect(dx12Imgui).toContain('GetEyeConvergenceOffsetPixels');
+    expect(dx11Imgui).toContain('GetEyeConvergenceOffsetPixels');
+    expect(vkImgui).toContain('GetEyeConvergenceOffsetPixels');
+    expect(vkImgui).toContain('SetRenderTargetSize');
+    expect(vkStereo).toContain('ImGuiVulkanIntegration::GetInstance().Render');
+
+    // Mouse fast-tap latch + VR laser trigger + Sony DualSense (0x054C) + global L3+R3 polling
+    expect(ovlCpp).toContain('ConvertJoyInfoToXInputGamepad');
+    expect(ovlCpp).toContain('0x054Cu');
+    expect(ovlCpp).toContain('m_wndMouseTapLatch');
+    expect(ovlCpp).toContain('s_pendingAutoReleaseMouse');
+    expect(inputHook).toContain('PollFirstPhysicalXInput');
+    expect(inputMgr).toContain('SetExternalTriggerState');
+    expect(dx12Backend).toContain('SetExternalPointerPosition');
+    expect(dx12Backend).toContain('stereixMenuVisible');
+    expect(frameCoord).toContain('PollHardwareToggleAndNavigation');
+
+    // Launcher synchronous session logging, cross-mirror dedup, shutdown/Alt+F4 flush, and CLI/DLL pair-lock
+    expect(injMgr).toContain('filterDeduplicatedLogLines');
+    expect(injMgr).toContain('fs.appendFileSync');
+    expect(injMgr).toContain('flushWatchedLogs(event, true)');
+    expect(injMgr).toContain('flushAndStopLogsOnShutdown');
+    expect(injMgr).toContain('startOrphanGameLogMonitor');
+    expect(injMgr).toContain('usingOtaCli !== usingOtaDll');
+    expect(mainTs).toContain('flushAndStopLogsOnShutdown');
   });
 });
 

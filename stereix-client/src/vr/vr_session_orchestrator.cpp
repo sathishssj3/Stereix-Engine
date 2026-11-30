@@ -144,6 +144,19 @@ const char* VrSessionOrchestrator::CameraModeName(StereixCameraControlMode mode)
     }
 }
 
+const char* VrSessionOrchestrator::FppCameraStateName(FppCameraState state) {
+    switch (state) {
+        case FppCameraState::SCANNING:             return "SCANNING";
+        case FppCameraState::CANDIDATE_FOUND:      return "CANDIDATE_FOUND";
+        case FppCameraState::CANDIDATE_VALIDATING: return "CANDIDATE_VALIDATING";
+        case FppCameraState::CAMERA_ATTACHED:      return "CAMERA_ATTACHED";
+        case FppCameraState::OVERRIDE_ACTIVE:      return "OVERRIDE_ACTIVE";
+        case FppCameraState::OVERRIDE_FAILED:      return "OVERRIDE_FAILED";
+        case FppCameraState::NO_CAMERA_BACKEND:
+        default:                                   return "NO_CAMERA_BACKEND";
+    }
+}
+
 void VrSessionOrchestrator::UpdateRuntimeInfo(
     const std::string& runtimeName,
     const std::string& systemName,
@@ -255,16 +268,40 @@ void VrSessionOrchestrator::UpdateFrame(
         m_externalFppAutoEnabled = true;
     }
     const FirstPersonPreset currentFppPreset = GetFirstPersonPreset();
-    const bool allowFppWrite =
-        mergedScene.manualOverride != TheaterOverrideMode::FORCE_THEATER &&
-        mergedScene.hasValidCameraLock &&
-        depthAvailableAndSafe;
-    const uint32_t adapterFirstPersonReq = externalLayer2Connected
-        ? ((currentFppPreset != FirstPersonPreset::OffThirdPerson &&
-            mergedScene.manualOverride != TheaterOverrideMode::FORCE_THEATER)
-               ? static_cast<uint32_t>(currentFppPreset)
-               : 0u)
-        : (allowFppWrite ? 1u : 0u);
+    auto* scanner = SubsystemContext::Get().GetUniversalScanner();
+    const bool cbvAttached = (scanner && scanner->HasLockedCamera());
+    const bool dsAttached = (m_dataSpaceCameraAdapter && m_dataSpaceCameraAdapter->HasAttachedCamera());
+    bool customAdapterAttached = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        customAdapterAttached = (m_hasAdapter && m_adapter.userContext != m_dataSpaceCameraAdapter.get());
+    }
+    const bool extOrCustomAttached = externalLayer2Connected || customAdapterAttached;
+    const bool anyBackendAttached = extOrCustomAttached || dsAttached || cbvAttached;
+    const bool gameplayBlockedByScene =
+        (mergedScene.manualOverride == TheaterOverrideMode::FORCE_THEATER) ||
+        mergedScene.cursorVisibleInGame ||
+        mergedScene.letterboxBarsDetected ||
+        (mergedScene.adapterSceneHint != STEREIX_SCENE_HINT_UNKNOWN &&
+         mergedScene.adapterSceneHint != STEREIX_SCENE_HINT_GAMEPLAY);
+
+    const bool allowExtOrCustomWrite =
+        extOrCustomAttached &&
+        (currentFppPreset != FirstPersonPreset::OffThirdPerson) &&
+        !gameplayBlockedByScene;
+    const bool allowDataSpaceWrite =
+        dsAttached &&
+        (currentFppPreset != FirstPersonPreset::OffThirdPerson) &&
+        !gameplayBlockedByScene &&
+        !(m_dataSpaceCameraAdapter && m_dataSpaceCameraAdapter->DidOverrideFail());
+
+    if (m_dataSpaceCameraAdapter) {
+        m_dataSpaceCameraAdapter->SetWriteAuthorized(allowDataSpaceWrite);
+    }
+
+    const uint32_t adapterFirstPersonReq = extOrCustomAttached
+        ? (allowExtOrCustomWrite ? static_cast<uint32_t>(currentFppPreset) : 0u)
+        : (allowDataSpaceWrite ? 1u : 0u);
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -325,11 +362,17 @@ void VrSessionOrchestrator::UpdateFrame(
 
     // Synchronize DX12 UniversalScanner GPU CBV FPP override independently of CPU heap lock
     const FirstPersonPreset fppPreset = GetFirstPersonPreset();
-    const bool fppRequested = (fppPreset != FirstPersonPreset::OffThirdPerson) &&
-                              !theaterActive &&
-                              (mergedScene.manualOverride != TheaterOverrideMode::FORCE_THEATER);
+    const bool cbvOverrideFailed = (scanner && scanner->WasOverrideAttemptFailed());
+    const bool allowCbvWrite =
+        cbvAttached &&
+        (fppPreset != FirstPersonPreset::OffThirdPerson) &&
+        !theaterActive &&
+        !gameplayBlockedByScene &&
+        !cbvOverrideFailed;
+    const bool anyFppWriteAuthorized = allowExtOrCustomWrite || allowDataSpaceWrite || allowCbvWrite;
+
     bool cbvOverrideApplied = false;
-    if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
+    if (scanner) {
         float fwdM = 0.0f, upM = 0.0f;
         switch (fppPreset) {
             case FirstPersonPreset::CloseOverShoulder:   fwdM = 1.35f; upM = 0.12f; break;
@@ -346,8 +389,8 @@ void VrSessionOrchestrator::UpdateFrame(
         }
         const bool isLeftHanded = m_dataSpaceCameraAdapter ? m_dataSpaceCameraAdapter->GetDiscoveredLayout().isLeftHanded : true;
         const bool rowMajorMem = m_dataSpaceCameraAdapter ? m_dataSpaceCameraAdapter->GetDiscoveredLayout().rowMajorInMemory : false;
-        scanner->SetFppOverride(fppRequested, fwdM + hmdFwd, upM + hmdUp, hmdRight, isLeftHanded, rowMajorMem);
-        cbvOverrideApplied = scanner->WasLastWriteApplied();
+        scanner->SetFppOverride(allowCbvWrite, fwdM + hmdFwd, upM + hmdUp, hmdRight, isLeftHanded, rowMajorMem, allowCbvWrite);
+        cbvOverrideApplied = allowCbvWrite && scanner->WasLastWriteApplied();
     }
     if (cbvOverrideApplied) {
         inGame6DofApplied = true;
@@ -355,16 +398,137 @@ void VrSessionOrchestrator::UpdateFrame(
         liveCaps |= (STEREIX_CAP_CAMERA_WRITE_6DOF | STEREIX_CAP_FIRST_PERSON_ATTACH);
     }
 
-    if (fppRequested) {
+    FppCameraState nextCamState = FppCameraState::NO_CAMERA_BACKEND;
+    std::string nextCamReason = "no_camera_backend_attached";
+    const bool dsOverrideFailed = (m_dataSpaceCameraAdapter && m_dataSpaceCameraAdapter->DidOverrideFail());
+
+    if (inGame6DofApplied && anyFppWriteAuthorized) {
+        nextCamState = FppCameraState::OVERRIDE_ACTIVE;
+        nextCamReason = cbvOverrideApplied ? "cbv_override_active"
+            : (extOrCustomAttached ? "adapter_override_active" : "dataspace_override_active");
+    } else if (fppPreset != FirstPersonPreset::OffThirdPerson && (dsOverrideFailed || cbvOverrideFailed)) {
+        nextCamState = FppCameraState::OVERRIDE_FAILED;
+        nextCamReason = dsOverrideFailed ? "dataspace_write_overwritten_by_game" : "cbv_write_failed";
+    } else if (anyBackendAttached) {
+        nextCamState = FppCameraState::CAMERA_ATTACHED;
+        if (fppPreset == FirstPersonPreset::OffThirdPerson) {
+            nextCamReason = "preset_off_third_person";
+        } else if (theaterActive || mergedScene.manualOverride == TheaterOverrideMode::FORCE_THEATER) {
+            nextCamReason = "theater_mode_active";
+        } else if (gameplayBlockedByScene) {
+            nextCamReason = "non_gameplay_scene";
+        } else {
+            nextCamReason = "awaiting_write_verification";
+        }
+    } else {
+        const bool validating = mergedScene.trackerValidating || (scanner && scanner->IsValidatingCandidates());
+        const bool candidatesFound = (mergedScene.trackerCandidateCount > 0u) || (scanner && scanner->GetCandidateCount() > 0u);
+        if (validating) {
+            nextCamState = FppCameraState::CANDIDATE_VALIDATING;
+            nextCamReason = "validating_camera_candidates";
+        } else if (candidatesFound) {
+            nextCamState = FppCameraState::CANDIDATE_FOUND;
+            nextCamReason = "candidates_awaiting_lock";
+        } else if (mergedScene.pageScanActive) {
+            nextCamState = FppCameraState::SCANNING;
+            nextCamReason = "scanning_memory_for_camera";
+        } else {
+            nextCamState = FppCameraState::NO_CAMERA_BACKEND;
+            nextCamReason = "no_camera_backend_attached";
+        }
+    }
+
+    const FirstPersonPreset effectiveFppPreset =
+        (nextCamState == FppCameraState::OVERRIDE_ACTIVE) ? fppPreset : FirstPersonPreset::OffThirdPerson;
+
+    if (theaterActive) {
+        camMode = STEREIX_CAMERA_MODE_THEATER_2D;
+    } else if (nextCamState != FppCameraState::OVERRIDE_ACTIVE && camMode == STEREIX_CAMERA_MODE_NATIVE_6DOF_FPP) {
+        // Honest fallback: never report NATIVE_6DOF_FPP unless OVERRIDE_ACTIVE succeeded.
+        camMode = STEREIX_CAMERA_MODE_3DOF_INPUT_ONLY;
+        inGame6DofApplied = false;
+    }
+
+    // Stage A 9-Prerequisite Capability Gate for [F4] Synthetic FPP Viewmodel
+    FppViewmodelPrereqStatus prereqs{};
+    prereqs.profilePermitted = mergedScene.profileAllowSyntheticFppViewmodel;
+    prereqs.cameraBackendAttached = anyBackendAttached;
+    prereqs.effectiveOverrideActive = (nextCamState == FppCameraState::OVERRIDE_ACTIVE) && inGame6DofApplied;
+    prereqs.validCameraAndProj = mergedScene.hasValidCameraLock && mergedScene.hasValidProjectionMatrix;
+    prereqs.validStereoSession = mergedScene.stereoSessionActive && depthAvailableAndSafe && !theaterActive;
+    prereqs.activeGameplayScene =
+        (outScene.mode == SceneDisplayMode::GAMEPLAY_STEREO) &&
+        (outScene.theaterBlendWeight <= 0.01f) &&
+        (mergedScene.draw3DCount >= 16u);
+    prereqs.noMenuDeathLoadingCutsceneTrans =
+        !mergedScene.cursorVisibleInGame &&
+        !mergedScene.letterboxBarsDetected &&
+        (mergedScene.adapterSceneHint == STEREIX_SCENE_HINT_UNKNOWN ||
+         mergedScene.adapterSceneHint == STEREIX_SCENE_HINT_GAMEPLAY) &&
+        (outScene.confidenceScore < 0.30f);
+    prereqs.noConflictingNativeViewmodel =
+        !(externalLayer2Connected && inGame6DofApplied) &&
+        ((liveCaps & STEREIX_CAP_SKELETON_JOINT_WRITE) == 0u);
+    prereqs.noThirdPersonObstruction = mergedScene.thirdPersonObstructionCleared;
+    prereqs.userToggleEnabled = m_fppViewmodelEnabled;
+
+    if (!prereqs.userToggleEnabled) {
+        prereqs.denialReason = "f4_toggle_off";
+    } else if (!prereqs.profilePermitted) {
+        prereqs.denialReason = "profile_disallowed";
+    } else if (!prereqs.cameraBackendAttached) {
+        prereqs.denialReason = "no_camera_backend";
+    } else if (!prereqs.effectiveOverrideActive) {
+        prereqs.denialReason = (nextCamState == FppCameraState::OVERRIDE_FAILED)
+            ? "fpp_override_failed"
+            : "fpp_override_inactive";
+    } else if (!prereqs.validCameraAndProj) {
+        prereqs.denialReason = "invalid_camera_or_projection";
+    } else if (!prereqs.validStereoSession) {
+        prereqs.denialReason = "stereo_or_depth_inactive";
+    } else if (!prereqs.activeGameplayScene) {
+        prereqs.denialReason = "non_gameplay_or_theater";
+    } else if (!prereqs.noMenuDeathLoadingCutsceneTrans) {
+        prereqs.denialReason = "menu_cutscene_death_or_transition";
+    } else if (!prereqs.noConflictingNativeViewmodel) {
+        prereqs.denialReason = "native_viewmodel_active";
+    } else if (!prereqs.noThirdPersonObstruction) {
+        prereqs.denialReason = "third_person_obstruction";
+    } else {
+        prereqs.allPassed = true;
+        prereqs.denialReason = "permitted";
+    }
+
+    if (m_lastLoggedFppState != nextCamState || (fppPreset != FirstPersonPreset::OffThirdPerson && (frameIndex % 360ULL) == 0ULL)) {
+        m_lastLoggedFppState = nextCamState;
+        LOG_INFO("[FPV] state=%s reason=%s requested=%s effective=%s writeAuth=%d attached=(ext=%d,ds=%d,cbv=%d) applied=%d f4=%s(%s)",
+                 FppCameraStateName(nextCamState),
+                 nextCamReason.c_str(),
+                 DataSpaceCameraAdapter::PresetName(fppPreset),
+                 DataSpaceCameraAdapter::PresetName(effectiveFppPreset),
+                 anyFppWriteAuthorized ? 1 : 0,
+                 extOrCustomAttached ? 1 : 0,
+                 dsAttached ? 1 : 0,
+                 cbvAttached ? 1 : 0,
+                 inGame6DofApplied ? 1 : 0,
+                 prereqs.allPassed ? "ACTIVE" : "BLOCKED",
+                 prereqs.denialReason.c_str());
+    }
+
+    if (nextCamState == FppCameraState::OVERRIDE_ACTIVE) {
         if (!m_loggedOcclusionStatus) {
             m_loggedOcclusionStatus = true;
             const bool hasSkeletalPlugin = (liveCaps & STEREIX_CAP_SKELETON_JOINT_WRITE) != 0;
-            LOG_INFO("[FPV] Third-person occlusion analysis: %s",
+            LOG_INFO("[FPV] Third-person occlusion analysis: %s (cleared=%d)",
                      hasSkeletalPlugin
                          ? "native skeletal joint/mesh visibility control active via Layer 2 adapter"
-                         : "unavailable externally (closed RE Engine .ecode binary without Layer 2 skeletal plugin)");
-            LOG_INFO("[FPV] Viewmodel availability detected: native=%d, stereixCustomViewmodel=%d",
-                     hasSkeletalPlugin ? 1 : 0, m_fppViewmodelEnabled ? 1 : 0);
+                         : "no Layer 2 skeletal mesh hiding active",
+                     prereqs.noThirdPersonObstruction ? 1 : 0);
+            LOG_INFO("[FPV] Viewmodel availability: native=%d, stereixCustomRequested=%d, customActive=%d (%s)",
+                     hasSkeletalPlugin ? 1 : 0,
+                     m_fppViewmodelEnabled ? 1 : 0,
+                     prereqs.allPassed ? 1 : 0,
+                     prereqs.denialReason.c_str());
         }
         if (pose.trackingValid && !m_loggedHmdFpvPose) {
             m_loggedHmdFpvPose = true;
@@ -376,17 +540,18 @@ void VrSessionOrchestrator::UpdateFrame(
             LOG_INFO("[FPV] Stereo synchronization validated (eyeL_x=%.3f, eyeR_x=%.3f, customViewmodel=%d)",
                      pose.rawEyePose[0].px - pose.rawHeadPose.px,
                      pose.rawEyePose[1].px - pose.rawHeadPose.px,
-                     ShouldRenderCustomFppViewmodel() ? 1 : 0);
+                     prereqs.allPassed ? 1 : 0);
         }
-    }
-
-    if (theaterActive) {
-        camMode = STEREIX_CAMERA_MODE_THEATER_2D;
     }
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_activeAdapterCaps = liveCaps;
+        m_fppCameraState = nextCamState;
+        m_fppCameraStateReason = nextCamReason;
+        m_fppWriteAuthorized = anyFppWriteAuthorized;
+        m_fppViewmodelPrereqs = prereqs;
+
         m_telemetry.activeStereoTier = outStereoTier;
         m_telemetry.activeCameraMode = camMode;
         m_telemetry.activeSceneMode = outScene.mode;
@@ -395,6 +560,15 @@ void VrSessionOrchestrator::UpdateFrame(
         m_telemetry.hudSeparationVerified = hudIsolationVerified;
         m_telemetry.originalHudHidden = originalHudHidden;
         m_telemetry.vrHudVisible = outHud.renderVrHudLayer;
+
+        m_telemetry.fppCameraState = nextCamState;
+        m_telemetry.fppCameraStateReason = nextCamReason;
+        m_telemetry.requestedFppPreset = fppPreset;
+        m_telemetry.effectiveFppPreset = effectiveFppPreset;
+        m_telemetry.fppWriteAuthorized = anyFppWriteAuthorized;
+        m_telemetry.fppViewmodelToggleRequested = m_fppViewmodelEnabled;
+        m_telemetry.fppViewmodelActive = prereqs.allPassed;
+        m_telemetry.fppViewmodelDenialReason = prereqs.denialReason;
     }
 }
 
@@ -437,25 +611,90 @@ void VrSessionOrchestrator::CycleFirstPersonCamera() {
     const FirstPersonPreset next = m_dataSpaceCameraAdapter->CycleFirstPersonPreset();
     m_loggedOcclusionStatus = false;
     m_loggedStereoSync = false;
-    if (next == FirstPersonPreset::OffThirdPerson) {
-        LOG_INFO("[FPV] First-person mode disabled [F5].");
-    }
+    const FppCameraState curState = GetFppCameraState();
+    const FirstPersonPreset effective = (curState == FppCameraState::OVERRIDE_ACTIVE) ? next : FirstPersonPreset::OffThirdPerson;
+    LOG_INFO("[FPV] [F5] requested=%s effective=%s state=%s reason=%s",
+             DataSpaceCameraAdapter::PresetName(next),
+             DataSpaceCameraAdapter::PresetName(effective),
+             FppCameraStateName(curState),
+             GetFppCameraStateReason().c_str());
 }
 
 void VrSessionOrchestrator::ToggleFppViewmodel() {
     m_fppViewmodelEnabled = !m_fppViewmodelEnabled;
-    LOG_INFO("[FPV] Stereoscopic First-Person Katana Viewmodel toggled -> %s [F4].",
-             m_fppViewmodelEnabled ? "ENABLED" : "DISABLED");
+    bool nowActive = false;
+    std::string reason = "f4_toggle_off";
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_fppViewmodelPrereqs.userToggleEnabled = m_fppViewmodelEnabled;
+        if (!m_fppViewmodelEnabled) {
+            m_fppViewmodelPrereqs.allPassed = false;
+            m_fppViewmodelPrereqs.denialReason = "f4_toggle_off";
+        } else {
+            const bool gatesOk =
+                m_fppViewmodelPrereqs.profilePermitted &&
+                m_fppViewmodelPrereqs.cameraBackendAttached &&
+                m_fppViewmodelPrereqs.effectiveOverrideActive &&
+                m_fppViewmodelPrereqs.validCameraAndProj &&
+                m_fppViewmodelPrereqs.validStereoSession &&
+                m_fppViewmodelPrereqs.activeGameplayScene &&
+                m_fppViewmodelPrereqs.noMenuDeathLoadingCutsceneTrans &&
+                m_fppViewmodelPrereqs.noConflictingNativeViewmodel &&
+                m_fppViewmodelPrereqs.noThirdPersonObstruction;
+            m_fppViewmodelPrereqs.allPassed = gatesOk;
+            if (gatesOk) {
+                m_fppViewmodelPrereqs.denialReason = "permitted";
+            } else if (!m_fppViewmodelPrereqs.profilePermitted) {
+                m_fppViewmodelPrereqs.denialReason = "profile_disallowed";
+            } else if (!m_fppViewmodelPrereqs.cameraBackendAttached) {
+                m_fppViewmodelPrereqs.denialReason = "no_camera_backend";
+            } else if (!m_fppViewmodelPrereqs.effectiveOverrideActive) {
+                m_fppViewmodelPrereqs.denialReason = "fpp_override_inactive";
+            } else if (!m_fppViewmodelPrereqs.validCameraAndProj) {
+                m_fppViewmodelPrereqs.denialReason = "invalid_camera_or_projection";
+            } else if (!m_fppViewmodelPrereqs.validStereoSession) {
+                m_fppViewmodelPrereqs.denialReason = "stereo_or_depth_inactive";
+            } else if (!m_fppViewmodelPrereqs.activeGameplayScene) {
+                m_fppViewmodelPrereqs.denialReason = "non_gameplay_or_theater";
+            } else if (!m_fppViewmodelPrereqs.noMenuDeathLoadingCutsceneTrans) {
+                m_fppViewmodelPrereqs.denialReason = "menu_cutscene_death_or_transition";
+            } else if (!m_fppViewmodelPrereqs.noConflictingNativeViewmodel) {
+                m_fppViewmodelPrereqs.denialReason = "native_viewmodel_active";
+            } else {
+                m_fppViewmodelPrereqs.denialReason = "third_person_obstruction";
+            }
+        }
+        nowActive = m_fppViewmodelPrereqs.allPassed;
+        reason = m_fppViewmodelPrereqs.denialReason;
+        m_telemetry.fppViewmodelToggleRequested = m_fppViewmodelEnabled;
+        m_telemetry.fppViewmodelActive = nowActive;
+        m_telemetry.fppViewmodelDenialReason = reason;
+    }
+    LOG_INFO("[FPV] [F4] Viewmodel requested=%s effective=%s reason=%s",
+             m_fppViewmodelEnabled ? "ENABLED" : "DISABLED",
+             nowActive ? "ACTIVE" : "BLOCKED",
+             reason.c_str());
 }
 
 bool VrSessionOrchestrator::ShouldRenderCustomFppViewmodel() const {
     if (!m_fppViewmodelEnabled) return false;
     if (GetFirstPersonPreset() == FirstPersonPreset::OffThirdPerson) return false;
-    if (m_externalBridge.IsPluginConnected() && m_telemetry.inGame6DofActive) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_fppCameraState != FppCameraState::OVERRIDE_ACTIVE) return false;
+    if (!m_telemetry.inGame6DofActive) return false;
+    if (m_externalBridge.IsPluginConnected() && m_telemetry.inGame6DofActive) return false;
     if ((m_activeAdapterCaps & STEREIX_CAP_SKELETON_JOINT_WRITE) != 0u) return false;
     if (m_telemetry.activeSceneMode == SceneDisplayMode::THEATER_2D) return false;
-    return true;
+    return m_fppViewmodelPrereqs.allPassed &&
+           m_fppViewmodelPrereqs.profilePermitted &&
+           m_fppViewmodelPrereqs.cameraBackendAttached &&
+           m_fppViewmodelPrereqs.effectiveOverrideActive &&
+           m_fppViewmodelPrereqs.validCameraAndProj &&
+           m_fppViewmodelPrereqs.validStereoSession &&
+           m_fppViewmodelPrereqs.activeGameplayScene &&
+           m_fppViewmodelPrereqs.noMenuDeathLoadingCutsceneTrans &&
+           m_fppViewmodelPrereqs.noConflictingNativeViewmodel &&
+           m_fppViewmodelPrereqs.noThirdPersonObstruction;
 }
 
 void VrSessionOrchestrator::UpdateLockedCameraMemory(
@@ -486,6 +725,29 @@ void VrSessionOrchestrator::UpdateLockedCameraMemory(
 
 FirstPersonPreset VrSessionOrchestrator::GetFirstPersonPreset() const {
     return m_dataSpaceCameraAdapter ? m_dataSpaceCameraAdapter->GetFirstPersonPreset() : FirstPersonPreset::OffThirdPerson;
+}
+
+FirstPersonPreset VrSessionOrchestrator::GetEffectiveFirstPersonPreset() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_fppCameraState != FppCameraState::OVERRIDE_ACTIVE) {
+        return FirstPersonPreset::OffThirdPerson;
+    }
+    return m_telemetry.effectiveFppPreset;
+}
+
+FppCameraState VrSessionOrchestrator::GetFppCameraState() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_fppCameraState;
+}
+
+std::string VrSessionOrchestrator::GetFppCameraStateReason() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_fppCameraStateReason;
+}
+
+FppViewmodelPrereqStatus VrSessionOrchestrator::GetFppViewmodelPrereqStatus() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_fppViewmodelPrereqs;
 }
 
 uint32_t VrSessionOrchestrator::GetFppNonPersistingStreak() const {

@@ -701,6 +701,7 @@ FirstPersonPreset DataSpaceCameraAdapter::CycleFirstPersonPreset() {
     std::lock_guard<std::mutex> lock(m_mutex);
     const int next = (static_cast<int>(m_preset) + 1) % 4;
     m_preset = static_cast<FirstPersonPreset>(next);
+    m_nonPersistingWrites = 0;
     m_diagFrameCounter = 0; // Log immediately on next frame after cycling [F5]
     if (m_preset == FirstPersonPreset::OffThirdPerson) {
         RestoreOriginalLocked();
@@ -713,17 +714,45 @@ FirstPersonPreset DataSpaceCameraAdapter::CycleFirstPersonPreset() {
         m_layout.hasCameraPos = false;
         ProbeNeighborhoodLocked(m_layout.viewAddress, nullptr);
     }
-    LOG_INFO("DataSpaceCameraAdapter: First-Person VR Camera cycled to %s [F5] (addr=%p rw=%d).",
-             PresetName(m_preset), m_layout.viewAddress, m_layout.writablePageVerified ? 1 : 0);
+    const bool attached = (m_layout.viewAddress != nullptr && m_layout.writablePageVerified);
+    const FirstPersonPreset effective = (attached && m_writeAuthorized) ? m_preset : FirstPersonPreset::OffThirdPerson;
+    LOG_INFO("DataSpaceCameraAdapter: [F5] requested=%s effective=%s attached=%d rw=%d auth=%d addr=%p.",
+             PresetName(m_preset), PresetName(effective),
+             attached ? 1 : 0, m_layout.writablePageVerified ? 1 : 0,
+             m_writeAuthorized ? 1 : 0, m_layout.viewAddress);
     return m_preset;
 }
 
 void DataSpaceCameraAdapter::SetFirstPersonPreset(FirstPersonPreset preset) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_preset = preset;
-    if (m_preset == FirstPersonPreset::OffThirdPerson) {
+    m_nonPersistingWrites = 0;
+    if (m_preset == FirstPersonPreset::OffThirdPerson || !m_writeAuthorized) {
         RestoreOriginalLocked();
     }
+}
+
+void DataSpaceCameraAdapter::SetWriteAuthorized(bool authorized) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_writeAuthorized = authorized;
+    if (!m_writeAuthorized && m_hasAppliedWrite) {
+        RestoreOriginalLocked();
+    }
+}
+
+bool DataSpaceCameraAdapter::IsWriteAuthorized() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_writeAuthorized;
+}
+
+bool DataSpaceCameraAdapter::HasAttachedCamera() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return (m_layout.viewAddress != nullptr && m_layout.writablePageVerified);
+}
+
+bool DataSpaceCameraAdapter::DidOverrideFail() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_nonPersistingWrites >= 3u;
 }
 
 FirstPersonPreset DataSpaceCameraAdapter::GetFirstPersonPreset() const {
@@ -807,13 +836,18 @@ int DataSpaceCameraAdapter::OnFrameUpdateImpl(const StereixAdapterFrameInput* in
     output->activeCameraMode = STEREIX_CAMERA_MODE_3DOF_INPUT_ONLY;
 
     if (!m_layout.viewAddress || !m_layout.writablePageVerified) {
+        if (m_hasAppliedWrite) {
+            RestoreOriginalLocked();
+        }
         return 1;
     }
     output->activeCapabilities |= STEREIX_CAP_CAMERA_READ;
 
-    if (m_preset == FirstPersonPreset::OffThirdPerson || input->requestFirstPerson == 0u) {
+    if (!m_writeAuthorized || m_preset == FirstPersonPreset::OffThirdPerson || input->requestFirstPerson == 0u) {
         if (m_preset != FirstPersonPreset::OffThirdPerson && (m_diagFrameCounter++ % 240ULL) == 0ULL) {
-            LOG_INFO("[L2-CAM-FPP] SKIPPED preset=%s reason=requestFirstPerson=0", PresetName(m_preset));
+            const char* reason = !m_writeAuthorized ? "write_not_authorized" : "requestFirstPerson=0";
+            LOG_INFO("[L2-CAM-FPP] SKIPPED requested=%s effective=%s reason=%s",
+                     PresetName(m_preset), PresetName(FirstPersonPreset::OffThirdPerson), reason);
         }
         if (m_hasAppliedWrite) {
             RestoreOriginalLocked();
@@ -852,6 +886,14 @@ int DataSpaceCameraAdapter::OnFrameUpdateImpl(const StereixAdapterFrameInput* in
         m_lastWritePersisted = false;
         if (m_hasAppliedWrite) {
             ++m_nonPersistingWrites;
+            if (m_nonPersistingWrites >= 3u) {
+                if ((m_diagFrameCounter++ % 240ULL) == 0ULL) {
+                    LOG_WARN("[L2-CAM-FPP] OVERRIDE_FAILED requested=%s reason=non_persisting_writes streak=%u addr=%p",
+                             PresetName(m_preset), m_nonPersistingWrites, m_layout.viewAddress);
+                }
+                m_hasAppliedWrite = false;
+                return 1;
+            }
         }
         std::memcpy(basePrimary, curPrimary, sizeof(basePrimary));
         std::memcpy(m_lastOriginalView, curPrimary, sizeof(m_lastOriginalView));
@@ -1012,8 +1054,9 @@ int DataSpaceCameraAdapter::OnFrameUpdateImpl(const StereixAdapterFrameInput* in
 
     const uint64_t fIdx = m_diagFrameCounter++;
     if (fIdx == 0ULL || fIdx == 1ULL || fIdx == 5ULL || (fIdx % 240ULL) == 0ULL) {
-        LOG_INFO("[L2-CAM-FPP] f=%llu preset=%s persisted=%d writes=%llu sibs=%u/%zu offset=(R=%.2f,U=%.2f,F=%.2f) newPos=(%.2f,%.2f,%.2f)",
+        LOG_INFO("[L2-CAM-FPP] f=%llu requested=%s effective=%s persisted=%d writes=%llu sibs=%u/%zu offset=(R=%.2f,U=%.2f,F=%.2f) newPos=(%.2f,%.2f,%.2f)",
                  static_cast<unsigned long long>(fIdx),
+                 PresetName(m_preset),
                  PresetName(m_preset),
                  m_lastWritePersisted ? 1 : 0,
                  static_cast<unsigned long long>(m_successfulWrites),
