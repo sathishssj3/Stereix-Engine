@@ -27,8 +27,12 @@ class CameraDeltaTracker {
 public:
     CameraDeltaTracker() = default;
 
-    // Pulls new candidates from MemoryScanner and tracks them over time with physical/HMD input correlation
+    // Pulls new candidates from PageScanner and tracks them over time with physical/HMD input correlation
     void PollAndTrackCandidates();
+
+    // Synchronizes a new PageScanner sweep generation deterministically (public for tests; safe at fixed cap sizes)
+    void IngestCandidates(uint64_t sweepGeneration, const std::vector<struct MemoryMatrixCandidate>& dynamicCands);
+    uint64_t GetLastSyncedSweepGeneration() const { return m_lastSyncedSweepGen; }
 
     // Returns the highest confidence locked camera view matrix
     bool GetLockedCamera(Matrix4x4& outMatrix);
@@ -79,7 +83,7 @@ private:
     bool m_cachedThisSession = false;
     float m_recentInputEnergy = 0.0f;
     uint32_t m_inputEnergyHoldFrames = 0;
-    size_t m_lastSyncedScanSize = 0;
+    uint64_t m_lastSyncedSweepGen = 0;
     
     // Cached OpenXR pose to apply to the locked matrix
     XrPosef m_cachedHeadsetPose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};

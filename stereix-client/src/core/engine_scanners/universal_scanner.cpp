@@ -167,7 +167,17 @@ bool UniversalScanner::Initialize() {
     m_fastLockedEndVA.store(0, std::memory_order_release);
     m_pendingSlices.clear();
     m_candidateStats.clear();
+    m_negativeCooldownUntilFrame.clear();
     m_rejectedKeys.clear();
+    m_totalSlicesObserved = 0;
+    m_slicesAnalyzed = 0;
+    m_projSlicesDetected = 0;
+    m_negativeCooldownHits = 0;
+    m_lockedHasCrossSliceProj = false;
+    m_lockedScore = 0.0f;
+    m_lockedMotionMatches = 0;
+    m_lockedHasInversePair = false;
+    m_hasObservedProj = false;
     m_initialized = true;
     return true;
 }
@@ -182,8 +192,10 @@ void UniversalScanner::Shutdown() {
     m_fastLockedEndVA.store(0, std::memory_order_release);
     m_pendingSlices.clear();
     m_candidateStats.clear();
+    m_negativeCooldownUntilFrame.clear();
     m_rejectedKeys.clear();
     m_hasBaseline = false;
+    m_hasObservedProj = false;
 }
 
 void UniversalScanner::Reset() {
@@ -197,8 +209,14 @@ void UniversalScanner::Reset() {
     m_overrideAttemptFailed = false;
     m_loggedOverrideEnabled = false;
     m_hasBaseline = false;
+    m_hasObservedProj = false;
+    m_lockedHasCrossSliceProj = false;
+    m_lockedScore = 0.0f;
+    m_lockedMotionMatches = 0;
+    m_lockedHasInversePair = false;
     m_pendingSlices.clear();
     m_candidateStats.clear();
+    m_negativeCooldownUntilFrame.clear();
     m_rejectedKeys.clear();
 }
 
@@ -242,16 +260,29 @@ void UniversalScanner::SetWriteAuthorized(bool authorized) {
 void UniversalScanner::BeginFrame() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_unknownScansThisFrame = 0;
+    ++m_frameCounter;
+    if ((m_frameCounter == 120ULL || (m_frameCounter % 600ULL) == 0ULL) && m_totalSlicesObserved > 0ULL && !m_hasLock) {
+        LOG_INFO("[CBV-DIAG] frame=%llu slicesObs=%llu analyzed=%llu projDetected=%llu negCooldown=%llu cands=%zu descTbl=%d copyBuf=%d",
+                 static_cast<unsigned long long>(m_frameCounter),
+                 static_cast<unsigned long long>(m_totalSlicesObserved),
+                 static_cast<unsigned long long>(m_slicesAnalyzed),
+                 static_cast<unsigned long long>(m_projSlicesDetected),
+                 static_cast<unsigned long long>(m_negativeCooldownHits),
+                 m_candidateStats.size(),
+                 0, 0);
+    }
 }
 
 void UniversalScanner::RecordBoundConstantBuffer(void* cpuData, size_t size, uint64_t gpuVA) {
-    if (!cpuData || size < 48 || size > 16384 || !m_initialized) return;
+    if (!cpuData || size < 48 || !m_initialized) return;
+    const size_t windowSize = (std::min)(size, static_cast<size_t>(16384));
     std::lock_guard<std::mutex> lock(m_mutex);
+    ++m_totalSlicesObserved;
     for (const auto& s : m_pendingSlices) {
         if (s.gpuVA == gpuVA || s.data == cpuData) return;
     }
-    if (m_pendingSlices.size() < 32) {
-        m_pendingSlices.push_back({ cpuData, size, gpuVA });
+    if (m_pendingSlices.size() < 48) {
+        m_pendingSlices.push_back({ cpuData, windowSize, gpuVA });
     }
 }
 
@@ -262,8 +293,12 @@ void UniversalScanner::ProcessPendingBoundConstantBuffers() {
         if (!m_initialized || m_pendingSlices.empty()) return;
         localSlices.swap(m_pendingSlices);
     }
+    std::sort(localSlices.begin(), localSlices.end(),
+              [](const PendingBoundSlice& a, const PendingBoundSlice& b) {
+                  return a.gpuVA < b.gpuVA;
+              });
     for (const auto& s : localSlices) {
-        ProcessConstantBuffer(s.data, s.size, s.gpuVA);
+        ProcessConstantBufferInternal(s.data, s.size, s.gpuVA, false);
     }
 }
 
@@ -274,10 +309,11 @@ bool UniversalScanner::AnalyzeBufferForCamera(
     CbvCameraLayout& outLayout,
     float& outScore)
 {
-    if (!data || size < 48 || size > 16384) return false;
+    if (!data || size < 48) return false;
     uint8_t localBuf[16384]{};
     const size_t copySize = (std::min)(size, sizeof(localBuf));
     if (!SafeReadCB(data, localBuf, copySize)) return false;
+    ++m_slicesAnalyzed;
 
     // 1. Scan for widescreen projection matrices (strongest anchor for a true camera/view CBV vs bone/model CBVs)
     int bestProjOff = -1;
@@ -318,6 +354,9 @@ bool UniversalScanner::AnalyzeBufferForCamera(
                 bestProjOff = static_cast<int>(off);
                 bestProjRowMajor = !isCol;
                 std::memcpy(bestProjCanonical, candProj, sizeof(candProj));
+                std::memcpy(m_lastObservedProj, candProj, sizeof(candProj));
+                m_hasObservedProj = true;
+                ++m_projSlicesDetected;
                 off += 48; // loop adds 16 -> advances 64 bytes past proj matrix
                 continue;
             }
@@ -404,15 +443,16 @@ bool UniversalScanner::AnalyzeBufferForCamera(
 
         int32_t vpOff = 0;
         bool hasVp = false;
-        if (bestProjOff >= 0 && !rc.compact3x4) {
+        const float* activeProjForVp = (bestProjOff >= 0) ? bestProjCanonical : (m_hasObservedProj ? m_lastObservedProj : nullptr);
+        if (activeProjForVp && !rc.compact3x4) {
             float expectedVp[16]{};
             for (int r = 0; r < 4; ++r) {
                 for (int c = 0; c < 4; ++c) {
                     expectedVp[r * 4 + c] =
-                        viewCanon[r * 4 + 0] * bestProjCanonical[0 * 4 + c] +
-                        viewCanon[r * 4 + 1] * bestProjCanonical[1 * 4 + c] +
-                        viewCanon[r * 4 + 2] * bestProjCanonical[2 * 4 + c] +
-                        viewCanon[r * 4 + 3] * bestProjCanonical[3 * 4 + c];
+                        viewCanon[r * 4 + 0] * activeProjForVp[0 * 4 + c] +
+                        viewCanon[r * 4 + 1] * activeProjForVp[1 * 4 + c] +
+                        viewCanon[r * 4 + 2] * activeProjForVp[2 * 4 + c] +
+                        viewCanon[r * 4 + 3] * activeProjForVp[3 * 4 + c];
                 }
             }
             for (size_t off = 0; off + 64 <= copySize; off += 16) {
@@ -589,29 +629,48 @@ bool UniversalScanner::ApplyOrRestoreOnLayout(void* data, size_t size, const Cbv
 }
 
 bool UniversalScanner::ProcessConstantBuffer(void* data, size_t size, uint64_t bufferKey) {
-    if (!data || size < 48 || size > 16384) return false;
+    return ProcessConstantBufferInternal(data, size, bufferKey, true);
+}
+
+bool UniversalScanner::ProcessConstantBufferInternal(void* data, size_t size, uint64_t bufferKey, bool countObserved) {
+    if (!data || size < 48) return false;
+    const size_t windowSize = (std::min)(size, static_cast<size_t>(16384));
 
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_initialized) return false;
+    if (countObserved) {
+        ++m_totalSlicesObserved;
+    }
 
     if (m_hasLock) {
         const bool keyMatches = (bufferKey != 0 && bufferKey == m_lockedLayout.bufferKey) ||
-                                (bufferKey == 0 && size == m_lockedLayout.bufferSize);
+                                (bufferKey == 0 && windowSize == m_lockedLayout.bufferSize);
         if (keyMatches) {
-            return ApplyOrRestoreOnLayout(data, size, m_lockedLayout);
+            return ApplyOrRestoreOnLayout(data, windowSize, m_lockedLayout);
         }
         return false;
     }
 
-    const uint64_t effectiveKey = (bufferKey != 0) ? bufferKey : (reinterpret_cast<uint64_t>(data) ^ (static_cast<uint64_t>(size) << 48));
+    const uint64_t effectiveKey = (bufferKey != 0) ? bufferKey : (reinterpret_cast<uint64_t>(data) ^ (static_cast<uint64_t>(windowSize) << 48));
     if (m_rejectedKeys.find(effectiveKey) != m_rejectedKeys.end()) return false;
+    if (auto negIt = m_negativeCooldownUntilFrame.find(effectiveKey); negIt != m_negativeCooldownUntilFrame.end()) {
+        if (m_frameCounter < negIt->second) {
+            ++m_negativeCooldownHits;
+            return false;
+        }
+        m_negativeCooldownUntilFrame.erase(negIt);
+    }
     if (m_unknownScansThisFrame >= 24u) return false;
     ++m_unknownScansThisFrame;
 
     CbvCameraLayout layout{};
     float layoutScore = 0.0f;
-    if (!AnalyzeBufferForCamera(data, size, effectiveKey, layout, layoutScore)) {
-        // Bound table size to stay constant-memory
+    if (!AnalyzeBufferForCamera(data, windowSize, effectiveKey, layout, layoutScore)) {
+        // Put non-camera CBVs on bounded cooldown so unique CBVs further down the frame get inspected
+        if (m_negativeCooldownUntilFrame.size() > 512) {
+            m_negativeCooldownUntilFrame.clear();
+        }
+        m_negativeCooldownUntilFrame[effectiveKey] = m_frameCounter + 60ULL;
         if (m_rejectedKeys.size() > 512) m_rejectedKeys.clear();
         return false;
     }
@@ -622,7 +681,23 @@ bool UniversalScanner::ProcessConstantBuffer(void* data, size_t size, uint64_t b
     }
 
     const uint64_t candKey = effectiveKey ^ (static_cast<uint64_t>(layout.viewOffset) << 40);
-    if (m_candidateStats.size() > 256) m_candidateStats.clear();
+    // Preserve correlating candidates instead of wiping the whole table at capacity
+    if (m_candidateStats.size() >= 256 && m_candidateStats.find(candKey) == m_candidateStats.end()) {
+        for (auto it = m_candidateStats.begin(); it != m_candidateStats.end();) {
+            if (it->second.motionMatches == 0 && it->second.score < 0.80f) {
+                it = m_candidateStats.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (m_candidateStats.size() >= 256) {
+            auto lowestIt = m_candidateStats.begin();
+            for (auto it = m_candidateStats.begin(); it != m_candidateStats.end(); ++it) {
+                if (it->second.score < lowestIt->second.score) lowestIt = it;
+            }
+            m_candidateStats.erase(lowestIt);
+        }
+    }
     auto& st = m_candidateStats[candKey];
     ++st.seenCount;
     st.hasProj = layout.hasProj;
@@ -642,27 +717,33 @@ bool UniversalScanner::ProcessConstantBuffer(void* data, size_t size, uint64_t b
     if (rDelta > 0.00015f && rDelta < 3.5f && fDelta < 25.0f) {
         ++st.motionMatches;
         st.score = (std::min)(2.5f, layoutScore + 0.25f * static_cast<float>(st.motionMatches));
-    } else if (layout.hasProj && (layout.hasWorld || layout.hasViewProj) && st.seenCount >= 3u) {
+    } else if ((layout.hasProj || (layout.hasViewProj && m_hasObservedProj)) &&
+               (layout.hasWorld || layout.hasViewProj) && st.seenCount >= 3u) {
         st.score = layoutScore + 0.30f;
     }
 
-    // Lock only when genuinely validated: either intra-CBV Proj + moving View, or >= 3 observed dynamic updates
-    const bool readyToLock = (layout.hasProj && st.seenCount >= 3u && st.score >= 1.10f) ||
+    // Lock only when genuinely validated: either Proj + paired View/VP, or >= 3 observed motion updates
+    const bool readyToLock = ((layout.hasProj || (layout.hasViewProj && m_hasObservedProj)) && st.seenCount >= 3u && st.score >= 1.10f) ||
                              (st.motionMatches >= 3u && st.score >= 1.15f);
     if (readyToLock) {
         m_lockedLayout = layout;
         m_hasLock = true;
         m_lockedInvalidStreak = 0;
+        m_lockedHasCrossSliceProj = (!layout.hasProj && layout.hasViewProj && m_hasObservedProj);
+        m_lockedScore = st.score;
+        m_lockedMotionMatches = st.motionMatches;
+        m_lockedHasInversePair = layout.hasWorld;
         m_fastLockedBaseVA.store(effectiveKey, std::memory_order_release);
-        m_fastLockedEndVA.store(effectiveKey + size, std::memory_order_release);
-        LOG_INFO("[FPV] Active gameplay camera candidate detected (cbKey=0x%llX off=+%u size=%zu compact=%d hasProj=%d hasWorld=%d hasVP=%d)",
-                 static_cast<unsigned long long>(effectiveKey), layout.viewOffset, size,
-                 layout.isCompact3x4 ? 1 : 0, layout.hasProj ? 1 : 0, layout.hasWorld ? 1 : 0, layout.hasViewProj ? 1 : 0);
+        m_fastLockedEndVA.store(effectiveKey + windowSize, std::memory_order_release);
+        LOG_INFO("[FPV] Active gameplay camera candidate detected (cbKey=0x%llX off=+%u size=%zu compact=%d hasProj=%d crossProj=%d hasWorld=%d hasVP=%d)",
+                 static_cast<unsigned long long>(effectiveKey), layout.viewOffset, windowSize,
+                 layout.isCompact3x4 ? 1 : 0, layout.hasProj ? 1 : 0, m_lockedHasCrossSliceProj ? 1 : 0,
+                 layout.hasWorld ? 1 : 0, layout.hasViewProj ? 1 : 0);
         LOG_INFO("[FPV] Candidate matrix classified (rowMaj=%d LH=%d pos=(%.2f,%.2f,%.2f))",
                  layout.rowMajorInMemory ? 1 : 0, layout.isLeftHanded ? 1 : 0,
                  curMat[12], curMat[13], curMat[14]);
         LOG_INFO("[FPV] Camera transform validated (score=%.2f, matches=%u)", st.score, st.motionMatches);
-        return ApplyOrRestoreOnLayout(data, size, m_lockedLayout);
+        return ApplyOrRestoreOnLayout(data, windowSize, m_lockedLayout);
     }
 
     return false;
@@ -713,6 +794,27 @@ bool UniversalScanner::IsLockedRange(uint64_t bufferKey, uint64_t spanBytes) con
     const uint64_t end = m_fastLockedEndVA.load(std::memory_order_acquire);
     if (base == 0ULL) return false;
     return bufferKey >= base && bufferKey + spanBytes <= end;
+}
+
+UniversalScanner::DiscoveryDiagnostics UniversalScanner::GetDiscoveryDiagnostics() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    DiscoveryDiagnostics d{};
+    d.totalSlicesObserved = m_totalSlicesObserved;
+    d.slicesAnalyzed = m_slicesAnalyzed;
+    d.projSlicesDetected = m_projSlicesDetected;
+    d.negativeCooldownHits = m_negativeCooldownHits;
+    d.candidateCount = m_candidateStats.size();
+    d.hasLockedCamera = m_hasLock;
+    d.lockedScore = m_lockedScore;
+    d.lockedHasSameSliceProj = m_hasLock && m_lockedLayout.hasProj;
+    d.lockedHasCrossSliceProj = m_hasLock && m_lockedHasCrossSliceProj;
+    d.lockedHasInversePair = m_hasLock && m_lockedHasInversePair;
+    d.lockedMotionMatches = m_lockedMotionMatches;
+    // Documented Phase B1 safety invariant: SetGraphicsRootDescriptorTable & CopyBufferRegion hooks
+    // remain disabled until explicit heap/bundle contention verification passes BUG-14 limits.
+    d.descriptorTableHooksActive = false;
+    d.copyBufferRegionHooksActive = false;
+    return d;
 }
 
 } // namespace engine_scanners

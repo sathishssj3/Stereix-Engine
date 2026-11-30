@@ -66,6 +66,23 @@ public:
     uint32_t GetLockedMatrixOffset() const;
     bool IsLockedRange(uint64_t bufferKey, uint64_t spanBytes) const;
 
+    struct DiscoveryDiagnostics {
+        uint64_t totalSlicesObserved = 0;
+        uint64_t slicesAnalyzed = 0;
+        uint64_t projSlicesDetected = 0;
+        uint64_t negativeCooldownHits = 0;
+        size_t candidateCount = 0;
+        bool hasLockedCamera = false;
+        float lockedScore = 0.0f;
+        bool lockedHasSameSliceProj = false;
+        bool lockedHasCrossSliceProj = false;
+        bool lockedHasInversePair = false;
+        uint32_t lockedMotionMatches = 0;
+        bool descriptorTableHooksActive = false;
+        bool copyBufferRegionHooksActive = false;
+    };
+    DiscoveryDiagnostics GetDiscoveryDiagnostics() const;
+
 private:
     struct CandidateMotion {
         float prevView[16] = {};
@@ -83,6 +100,7 @@ private:
         uint64_t gpuVA = 0;
     };
 
+    bool ProcessConstantBufferInternal(void* data, size_t size, uint64_t bufferKey, bool countObserved);
     bool AnalyzeBufferForCamera(const void* data, size_t size, uint64_t bufferKey, CbvCameraLayout& outLayout, float& outScore);
     bool ApplyOrRestoreOnLayout(void* data, size_t size, const CbvCameraLayout& layout);
 
@@ -117,11 +135,23 @@ private:
     float m_lastOriginalInvViewProj[16] = {};
     float m_lastOriginalCamPos[3] = {};
 
-    // Per-frame bounded discovery state (v0.1.147 perf invariant)
+    // Per-frame bounded discovery state (v0.1.147 perf + Phase B1 determinism invariants)
     uint32_t m_unknownScansThisFrame = 0;
+    uint64_t m_frameCounter = 0;
     uint64_t m_diagCount = 0;
+    uint64_t m_totalSlicesObserved = 0;
+    uint64_t m_slicesAnalyzed = 0;
+    uint64_t m_projSlicesDetected = 0;
+    uint64_t m_negativeCooldownHits = 0;
+    bool m_lockedHasCrossSliceProj = false;
+    float m_lockedScore = 0.0f;
+    uint32_t m_lockedMotionMatches = 0;
+    bool m_lockedHasInversePair = false;
+    bool m_hasObservedProj = false;
+    float m_lastObservedProj[16] = {};
     std::vector<PendingBoundSlice> m_pendingSlices;
     std::unordered_map<uint64_t, CandidateMotion> m_candidateStats;
+    std::unordered_map<uint64_t, uint64_t> m_negativeCooldownUntilFrame;
     std::unordered_set<uint64_t> m_rejectedKeys;
 };
 

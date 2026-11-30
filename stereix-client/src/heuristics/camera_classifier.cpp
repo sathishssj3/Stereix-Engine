@@ -12,40 +12,61 @@ static inline float M(const Matrix4x4& mat, int r, int c, bool rowMajor) {
 }
 
 bool CameraClassifier::IsPerspectiveProjection(const Matrix4x4& mat, bool rowMajor, bool& outReverseZ) {
-    // Check characteristic perspective projection traits
-    // m33 == 0 (w component getting mapped from z) or m33 == -1 (OpenGL style, but mostly DX here)
-    // m23 != 0 (w getting depth)
-    // DX perspective: m[3][3] = 0, m[2][3] = 1 or -1
-    
-    float m33 = M(mat, 3, 3, rowMajor);
-    float m23 = M(mat, 2, 3, rowMajor);
-
-    // M-8: Reject corrupted matrices with NaN/infinity elements
-    if (!std::isfinite(m33) || !std::isfinite(m23)) {
-        return false;
+    // Validate every element is finite before inspecting projection traits
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!std::isfinite(mat.m[r][c])) {
+                return false;
+            }
+        }
     }
 
+    const float m33 = M(mat, 3, 3, rowMajor);
+    const float m23 = M(mat, 2, 3, rowMajor);
     if (std::abs(m33) > 0.001f) {
-        return false; // Typically 0 in projection
+        return false; // Perspective divide requires w from z (m33 ~= 0)
     }
-
     if (std::abs(m23 - 1.0f) > 0.01f && std::abs(m23 + 1.0f) > 0.01f) {
         return false;
     }
 
-    // Check Z-mapping (m22 and m32)
-    float m22 = M(mat, 2, 2, rowMajor);
-    // float m32 = M(mat, 3, 2, rowMajor); // Unused for now, but part of depth bias
-    
-    // Standard Z goes to 1, Reverse Z goes to 0
-    // In DX, standard perspective has m22 around 1 (e.g. zf / (zf-zn))
-    // Reverse Z has m22 around 0 (e.g. zn / (zn-zf) )
-    if (std::abs(m22) < 0.1f) {
-        outReverseZ = true;
-    } else {
-        outReverseZ = false;
+    // Reject degenerate zero-scale buffers (e.g. Vulkan interop m00=0, m11=0, m23=1 false probes)
+    const float m00 = M(mat, 0, 0, rowMajor);
+    const float m10 = M(mat, 1, 0, rowMajor);
+    const float m20 = M(mat, 2, 0, rowMajor);
+    const float m01 = M(mat, 0, 1, rowMajor);
+    const float m11 = M(mat, 1, 1, rowMajor);
+    const float m21 = M(mat, 2, 1, rowMajor);
+    const float col0Norm = std::sqrt(m00 * m00 + m10 * m10 + m20 * m20);
+    const float col1Norm = std::sqrt(m01 * m01 + m11 * m11 + m21 * m21);
+    if (col0Norm < 0.05f || col0Norm > 20.0f || col1Norm < 0.05f || col1Norm > 20.0f) {
+        return false;
     }
 
+    const float m30 = M(mat, 3, 0, rowMajor);
+    const float m31 = M(mat, 3, 1, rowMajor);
+    const bool hasViewTranslation = (std::abs(m30) > 0.001f || std::abs(m31) > 0.001f);
+    if (!hasViewTranslation) {
+        // Pure projection matrix: diagonal focal scales must be nonzero and off-diagonals near zero
+        if (m00 <= 0.05f || std::abs(m11) < 0.05f) {
+            return false;
+        }
+        const float m02 = M(mat, 0, 2, rowMajor);
+        const float m12 = M(mat, 1, 2, rowMajor);
+        const float m03 = M(mat, 0, 3, rowMajor);
+        const float m13 = M(mat, 1, 3, rowMajor);
+        if (std::abs(m01) > 0.05f || std::abs(m10) > 0.05f ||
+            std::abs(m02) > 0.05f || std::abs(m12) > 0.05f ||
+            std::abs(m03) > 0.05f || std::abs(m13) > 0.05f) {
+            return false;
+        }
+    }
+
+    const float m22 = M(mat, 2, 2, rowMajor);
+    if (std::abs(m22) > 20.0f) {
+        return false;
+    }
+    outReverseZ = (std::abs(m22) < 0.1f);
     return true;
 }
 

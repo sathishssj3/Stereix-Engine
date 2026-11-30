@@ -202,3 +202,135 @@ TEST(UniversalScannerTest, BlocksCbvWriteWithoutWriteAuthorizationAndTracksCandi
     EXPECT_NEAR(cb.view3x4ColMajor[11], 5.0f, 1e-4f);
     EXPECT_NEAR(cb.view3x4ColMajor[7], -2.0f, 1e-4f);
 }
+
+TEST(UniversalScannerTest, LocksLargeUploadRingBufferAbove64KB) {
+    UniversalScanner scanner;
+    ASSERT_TRUE(scanner.Initialize());
+
+    // Simulate a large (> 64 KB) DX12 upload ring buffer containing a suballocated camera CBV
+    constexpr size_t kLargeRingBytes = 131072; // 128 KB
+    std::vector<uint8_t> ringBuf(kLargeRingBytes, 0);
+    const std::array<float, 16> proj = MakeProj16x9(false);
+
+    scanner.SetFppOverride(true, 1.5f, 0.2f, 0.0f, true, false, false);
+
+    for (int f = 0; f < 6; ++f) {
+        scanner.BeginFrame();
+        const float yaw = 0.08f * static_cast<float>(f);
+        const float c = std::cos(yaw);
+        const float s = std::sin(yaw);
+
+        float view3x4[12] = {
+            c,    0.0f,  s,    3.0f + 0.1f * static_cast<float>(f),
+            0.0f, 1.0f,  0.0f, -1.8f,
+            -s,   0.0f,  c,    7.0f
+        };
+        float guard[4] = { 11.0f, 22.0f, 33.0f, 44.0f };
+        std::memcpy(ringBuf.data() + 0, view3x4, sizeof(view3x4));
+        std::memcpy(ringBuf.data() + 48, guard, sizeof(guard));
+        std::memcpy(ringBuf.data() + 64, proj.data(), sizeof(float) * 16);
+
+        // Even with a 128 KB slice, analysis must inspect the sub-window and lock without rejecting
+        scanner.ProcessConstantBuffer(ringBuf.data(), ringBuf.size(), 0xABCD0000ULL);
+    }
+
+    EXPECT_TRUE(scanner.HasLockedCamera());
+    const auto diag = scanner.GetDiscoveryDiagnostics();
+    EXPECT_GE(diag.totalSlicesObserved, 6u);
+    EXPECT_GT(diag.slicesAnalyzed, 0u);
+    EXPECT_TRUE(diag.hasLockedCamera);
+    EXPECT_TRUE(diag.lockedHasSameSliceProj);
+    EXPECT_FALSE(diag.descriptorTableHooksActive);
+    EXPECT_FALSE(diag.copyBufferRegionHooksActive);
+}
+
+TEST(UniversalScannerTest, TracksCrossSliceProjNegativeCooldownAndEvictionSafety) {
+    UniversalScanner scanner;
+    ASSERT_TRUE(scanner.Initialize());
+
+    const std::array<float, 16> projCol = MakeProj16x9(false);
+    const std::array<float, 16> projRow = MakeProj16x9(true);
+    std::array<float, 64> noiseBuf{};
+    for (size_t i = 0; i < noiseBuf.size(); ++i) {
+        noiseBuf[i] = static_cast<float>(i + 1) * 0.37f;
+    }
+
+    // 260 stationary single-view CBVs (no proj) to exercise >=256 non-wiping candidate eviction
+    std::vector<std::array<float, 16>> dummyViews(260);
+    for (size_t d = 0; d < dummyViews.size(); ++d) {
+        dummyViews[d] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            1.0f + 0.05f * static_cast<float>(d), 2.0f, 5.0f, 1.0f
+        };
+    }
+
+    // Column-major CBV holding { View4x4, ViewProj4x4 } WITHOUT same-slice Proj
+    struct ViewAndVpCb {
+        float viewCol[16];
+        float vpCol[16];
+    } viewAndVp{};
+
+    scanner.SetFppOverride(true, 1.0f, 0.15f, 0.0f, true, false, false);
+
+    size_t dummyCursor = 0;
+    for (int f = 0; f < 14; ++f) {
+        scanner.BeginFrame();
+
+        // Separate projection CBV slice (like RE Engine per-view proj constant buffer)
+        std::array<float, 16> projCopy = projCol;
+        scanner.RecordBoundConstantBuffer(projCopy.data(), projCopy.size() * sizeof(float), 0x10001000ULL);
+
+        // Same noise buffer repeated each frame must trigger negative-probe cooldown
+        scanner.RecordBoundConstantBuffer(noiseBuf.data(), noiseBuf.size() * sizeof(float), 0x20002000ULL);
+
+        // Moving 4x4 column-major View + paired ViewProj (View * observed Proj)
+        const float yaw = 0.09f * static_cast<float>(f);
+        const float c = std::cos(yaw);
+        const float s = std::sin(yaw);
+        const float tz = 4.0f + 0.2f * static_cast<float>(f);
+        float viewRow[16] = {
+            c,    0.0f,  s,   0.0f,
+            0.0f, 1.0f,  0.0f, 0.0f,
+            -s,   0.0f,  c,   0.0f,
+            2.0f, 1.5f,  tz,  1.0f
+        };
+        float vpRow[16]{};
+        for (int r = 0; r < 4; ++r) {
+            for (int col = 0; col < 4; ++col) {
+                viewAndVp.viewCol[col * 4 + r] = viewRow[r * 4 + col];
+                vpRow[r * 4 + col] =
+                    viewRow[r * 4 + 0] * projRow[0 * 4 + col] +
+                    viewRow[r * 4 + 1] * projRow[1 * 4 + col] +
+                    viewRow[r * 4 + 2] * projRow[2 * 4 + col] +
+                    viewRow[r * 4 + 3] * projRow[3 * 4 + col];
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int col = 0; col < 4; ++col) {
+                viewAndVp.vpCol[col * 4 + r] = vpRow[r * 4 + col];
+            }
+        }
+
+        scanner.RecordBoundConstantBuffer(&viewAndVp, sizeof(viewAndVp), 0x30003000ULL);
+        scanner.ProcessPendingBoundConstantBuffers();
+
+        // Spread 260 stationary single-view CBVs across frames (<=20/frame within 24/frame budget)
+        for (int k = 0; k < 20 && dummyCursor < dummyViews.size(); ++k, ++dummyCursor) {
+            scanner.ProcessConstantBuffer(
+                dummyViews[dummyCursor].data(),
+                dummyViews[dummyCursor].size() * sizeof(float),
+                0x40000000ULL + (dummyCursor * 256ULL));
+        }
+    }
+
+    const auto diag = scanner.GetDiscoveryDiagnostics();
+    EXPECT_GE(diag.projSlicesDetected, 1u);
+    EXPECT_GT(diag.negativeCooldownHits, 0u);
+    EXPECT_TRUE(diag.hasLockedCamera);
+    EXPECT_TRUE(diag.lockedHasCrossSliceProj);
+    EXPECT_EQ(scanner.GetLockedBufferKey(), 0x30003000ULL);
+    EXPECT_FALSE(diag.descriptorTableHooksActive);
+    EXPECT_FALSE(diag.copyBufferRegionHooksActive);
+}

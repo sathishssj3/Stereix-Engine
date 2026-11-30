@@ -77,6 +77,7 @@ PageScanner::ModuleInfo PageScanner::GetModuleInfo(const std::string& moduleName
 void PageScanner::StartDynamicScan(float targetFov) {
     if (m_scanRunning) return;
     m_targetFov = targetFov;
+    m_scanCursor = nullptr;
     m_scanRunning = true;
     m_scanThread = std::thread(&PageScanner::ScanDynamicHeaps, this);
     LOG_INFO("PageScanner: Async dynamic scan thread started (Target FOV: %.1f).", targetFov);
@@ -107,6 +108,16 @@ std::vector<MemoryMatrixCandidate> PageScanner::GetDynamicCandidates() {
     return result;
 }
 
+bool PageScanner::GetDynamicCandidatesWithGeneration(uint64_t& outGeneration, std::vector<MemoryMatrixCandidate>& outCandidates) {
+    if (!m_candidatesMutex.try_lock()) {
+        return false;
+    }
+    outCandidates = m_dynamicCandidates;
+    outGeneration = m_sweepGeneration.load(std::memory_order_acquire);
+    m_candidatesMutex.unlock();
+    return true;
+}
+
 std::vector<uint8_t*> PageScanner::GetCandidateStaticPointers() {
     std::vector<uint8_t*> result;
     if (m_candidatesMutex.try_lock()) {
@@ -116,28 +127,55 @@ std::vector<uint8_t*> PageScanner::GetCandidateStaticPointers() {
     return result;
 }
 
+bool PageScanner::IsEligibleScanRegion(DWORD state, DWORD protect, DWORD type, size_t regionSize) {
+    if (state != MEM_COMMIT) return false;
+    if (regionSize <= sizeof(double) * 16) return false;
+
+    // Exclude guarded, no-access, write-combined, read-only, and executable code pages
+    // so read-only assets and JIT/text pages cannot exhaust candidate slots before high heaps.
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_WRITECOMBINE)) != 0u) return false;
+    const DWORD baseProtect = protect & 0xFFu;
+    const bool writableData = (baseProtect == PAGE_READWRITE || baseProtect == PAGE_WRITECOPY);
+    if (!writableData) return false;
+
+    // Prioritize MEM_PRIVATE C++ object heaps; accept bounded MEM_MAPPED <= 64 MB only.
+    if (type == MEM_PRIVATE) return true;
+    if (type == MEM_MAPPED && regionSize <= 64ULL * 1024ULL * 1024ULL) return true;
+    return false;
+}
+
 bool PageScanner::IsValidProjectionMatrixFloat(const float* mat, float targetFov) {
     if (!mat) return false;
-    bool rowMajor = (std::abs(std::abs(mat[11]) - 1.0f) <= 0.05f && std::abs(mat[15]) <= 0.01f);
-    bool colMajor = (std::abs(std::abs(mat[14]) - 1.0f) <= 0.05f && std::abs(mat[15]) <= 0.01f);
-    if (!rowMajor && !colMajor) return false;
-    if (mat[0] <= 0.05f || mat[0] > 20.0f) return false;
-    if (mat[5] <= 0.05f || mat[5] > 20.0f) return false;
     for (int i = 0; i < 16; ++i) {
         if (!std::isfinite(mat[i])) return false;
+    }
+    const bool rowMajor = (std::abs(std::abs(mat[11]) - 1.0f) <= 0.05f && std::abs(mat[15]) <= 0.01f);
+    const bool colMajor = (std::abs(std::abs(mat[14]) - 1.0f) <= 0.05f && std::abs(mat[15]) <= 0.01f);
+    if (!rowMajor && !colMajor) return false;
+    if (mat[0] <= 0.05f || mat[0] > 20.0f) return false;
+    if (std::abs(mat[5]) <= 0.05f || std::abs(mat[5]) > 20.0f) return false;
+    if (std::abs(mat[1]) > 0.05f || std::abs(mat[2]) > 0.05f ||
+        std::abs(mat[4]) > 0.05f || std::abs(mat[6]) > 0.05f ||
+        std::abs(mat[3]) > 0.05f || std::abs(mat[7]) > 0.05f) {
+        return false;
     }
     return true;
 }
 
 bool PageScanner::IsValidProjectionMatrixDouble(const double* mat, float targetFov) {
     if (!mat) return false;
-    bool rowMajor = (std::abs(std::abs(mat[11]) - 1.0) <= 0.05 && std::abs(mat[15]) <= 0.01);
-    bool colMajor = (std::abs(std::abs(mat[14]) - 1.0) <= 0.05 && std::abs(mat[15]) <= 0.01);
-    if (!rowMajor && !colMajor) return false;
-    if (mat[0] <= 0.05 || mat[0] > 20.0) return false;
-    if (mat[5] <= 0.05 || mat[5] > 20.0) return false;
     for (int i = 0; i < 16; ++i) {
         if (!std::isfinite(mat[i])) return false;
+    }
+    const bool rowMajor = (std::abs(std::abs(mat[11]) - 1.0) <= 0.05 && std::abs(mat[15]) <= 0.01);
+    const bool colMajor = (std::abs(std::abs(mat[14]) - 1.0) <= 0.05 && std::abs(mat[15]) <= 0.01);
+    if (!rowMajor && !colMajor) return false;
+    if (mat[0] <= 0.05 || mat[0] > 20.0) return false;
+    if (std::abs(mat[5]) <= 0.05 || std::abs(mat[5]) > 20.0) return false;
+    if (std::abs(mat[1]) > 0.05 || std::abs(mat[2]) > 0.05 ||
+        std::abs(mat[4]) > 0.05 || std::abs(mat[6]) > 0.05 ||
+        std::abs(mat[3]) > 0.05 || std::abs(mat[7]) > 0.05) {
+        return false;
     }
     return true;
 }
@@ -346,16 +384,19 @@ void PageScanner::ScanDynamicHeaps() {
         bool abortedEarly = false;
 
         MEMORY_BASIC_INFORMATION mbi;
-        uint8_t* currentAddress = nullptr;
+        uint8_t* currentAddress = m_scanCursor;
+        uint8_t* nextResumeCursor = nullptr;
 
         std::vector<MemoryMatrixCandidate> newDynamicCandidates;
         std::vector<uint8_t*> newCandidatePointers;
         int movedViewCandidates = 0;
         int originViewCandidates = 0;
         int compact3x4Candidates = 0;
-        uint64_t lastCompactAllocBase = 0;
+        uint64_t lastAllocBase = 0;
+        int regionViewCount = 0;
         int regionCompact3x4Count = 0;
         constexpr int MAX_MOVED_VIEW_CANDIDATES = 512;
+        constexpr int MAX_VIEW_CANDIDATES_PER_REGION = 24;
         constexpr int MAX_COMPACT_3X4_CANDIDATES = 256;
         constexpr int MAX_COMPACT_3X4_PER_PAGE = 4;
         constexpr int MAX_COMPACT_3X4_PER_REGION = 4;
@@ -374,36 +415,33 @@ void PageScanner::ScanDynamicHeaps() {
         };
 
         while (m_scanRunning && movedViewCandidates < MAX_MOVED_VIEW_CANDIDATES) {
-            if (VirtualQuery(currentAddress, &mbi, sizeof(mbi)) == 0) break;
+            if (VirtualQuery(currentAddress, &mbi, sizeof(mbi)) == 0) {
+                nextResumeCursor = nullptr;
+                break;
+            }
 
             // ── Mid-Sweep Abort Checks ──────────────────────────────────────
-            // Allow at least 1 complete sweep to finish collecting all dynamic View matrices
-            // before mid-sweep camera-lock aborts engage.
             if (sweepCount >= 1 && IsCameraLocked()) {
                 LOG_INFO("PageScanner: Camera locked mid-sweep. Aborting sweep to stop memory bus contention.");
                 abortedEarly = true;
+                nextResumeCursor = currentAddress;
                 break;
             }
             auto now = std::chrono::high_resolution_clock::now();
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - sweepStart).count();
             if (elapsed > MAX_SWEEP_MS) {
-                LOG_INFO("PageScanner: Sweep time budget exceeded (%lld ms > %lld ms). Aborting to prevent lag.",
-                         elapsed, MAX_SWEEP_MS);
+                LOG_INFO("PageScanner: Sweep time budget exceeded (%lld ms > %lld ms). Advancing cursor to %p for next sweep.",
+                         elapsed, MAX_SWEEP_MS, currentAddress);
                 abortedEarly = true;
+                nextResumeCursor = currentAddress;
                 break;
             }
 
-            bool isGuarded = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_WRITECOMBINE)) != 0;
-            bool isReadable = (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-            // Prioritize MEM_PRIVATE C++ object heaps; ignore huge >64MB mapped archive/VRAM regions
-            // that otherwise consume the entire sweep budget before reaching high heap addresses.
-            bool eligibleType = (mbi.Type == MEM_PRIVATE) || (mbi.Type == MEM_MAPPED && mbi.RegionSize <= 64ULL * 1024ULL * 1024ULL);
-            if (mbi.State == MEM_COMMIT && !isGuarded && isReadable &&
-                eligibleType &&
-                mbi.RegionSize > sizeof(double) * 16) {
+            if (IsEligibleScanRegion(mbi.State, mbi.Protect, mbi.Type, mbi.RegionSize)) {
                 const uint64_t curAllocBase = reinterpret_cast<uint64_t>(mbi.AllocationBase);
-                if (curAllocBase != lastCompactAllocBase) {
-                    lastCompactAllocBase = curAllocBase;
+                if (curAllocBase != lastAllocBase) {
+                    lastAllocBase = curAllocBase;
+                    regionViewCount = 0;
                     regionCompact3x4Count = 0;
                 }
                 uint8_t* scanStart = static_cast<uint8_t*>(mbi.BaseAddress);
@@ -415,6 +453,7 @@ void PageScanner::ScanDynamicHeaps() {
                 for (uint8_t* p = scanStart; p < scanEnd && movedViewCandidates < MAX_MOVED_VIEW_CANDIDATES; p += CHUNK_SIZE) {
                     if (!m_scanRunning || (sweepCount >= 1 && IsCameraLocked())) {
                         abortedEarly = true;
+                        nextResumeCursor = p;
                         break;
                     }
                     size_t readSize = (std::min)(static_cast<size_t>(CHUNK_SIZE), static_cast<size_t>(scanEnd - p + sizeof(double)*16));
@@ -432,13 +471,14 @@ void PageScanner::ScanDynamicHeaps() {
                             uint8_t* actualAddr = p + i;
 
                             const bool hasFull16 = (i + sizeof(float)*16 <= readSize);
-                            bool isView = hasFull16 && IsValidViewMatrixFloat(fmat);
+                            bool isView = hasFull16 && (regionViewCount < MAX_VIEW_CANDIDATES_PER_REGION) && IsValidViewMatrixFloat(fmat);
                             bool isCompact3x4 = false;
                             if (isView) {
                                 const bool moved = hasWorldTranslation(fmat);
                                 if (!moved && originViewCandidates >= MAX_ORIGIN_VIEW_CANDIDATES) {
                                     isView = false;
                                 } else {
+                                    ++regionViewCount;
                                     if (moved) ++movedViewCandidates; else ++originViewCandidates;
                                 }
                             } else if (compact3x4Candidates < MAX_COMPACT_3X4_CANDIDATES &&
@@ -471,12 +511,13 @@ void PageScanner::ScanDynamicHeaps() {
                             // Check Double64 on 32-byte boundaries
                             if (i % 32 == 0 && i + sizeof(double)*16 <= readSize && movedViewCandidates < MAX_MOVED_VIEW_CANDIDATES) {
                                 double* dmat = reinterpret_cast<double*>(buffer + i);
-                                bool isViewD = IsValidViewMatrixDouble(dmat);
+                                bool isViewD = (regionViewCount < MAX_VIEW_CANDIDATES_PER_REGION) && IsValidViewMatrixDouble(dmat);
                                 if (isViewD) {
                                     const bool movedD = hasWorldTranslationD(dmat);
                                     if (!movedD && originViewCandidates >= MAX_ORIGIN_VIEW_CANDIDATES) {
                                         isViewD = false;
                                     } else {
+                                        ++regionViewCount;
                                         if (movedD) ++movedViewCandidates; else ++originViewCandidates;
                                     }
                                 }
@@ -508,13 +549,26 @@ void PageScanner::ScanDynamicHeaps() {
             const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
             const uintptr_t nextAddr = baseAddr + mbi.RegionSize;
             if (nextAddr <= reinterpret_cast<uintptr_t>(currentAddress) || nextAddr < baseAddr) {
+                nextResumeCursor = nullptr;
                 break; // Guard against address-space wraparound (MED-02)
             }
             currentAddress = reinterpret_cast<uint8_t*>(nextAddr);
+            nextResumeCursor = (movedViewCandidates >= MAX_MOVED_VIEW_CANDIDATES) ? currentAddress : nullptr;
             std::this_thread::yield();
         }
+        m_scanCursor = nextResumeCursor;
 
         if (m_scanRunning) {
+            std::sort(newDynamicCandidates.begin(), newDynamicCandidates.end(),
+                      [](const MemoryMatrixCandidate& a, const MemoryMatrixCandidate& b) {
+                          return a.address < b.address;
+                      });
+            newCandidatePointers.clear();
+            newCandidatePointers.reserve(newDynamicCandidates.size());
+            for (const auto& dc : newDynamicCandidates) {
+                newCandidatePointers.push_back(dc.address);
+            }
+
             std::lock_guard<std::mutex> lock(m_candidatesMutex);
             // L-5: Merge and preserve fast-path cached candidates across sweeps
             for (const auto& cached : m_cachedCandidates) {
@@ -548,13 +602,16 @@ void PageScanner::ScanDynamicHeaps() {
             }
             m_dynamicCandidates = newDynamicCandidates;
             m_candidatePointers = newCandidatePointers;
+            m_sweepGeneration.fetch_add(1, std::memory_order_release);
         }
 
         auto sweepEnd = std::chrono::high_resolution_clock::now();
         auto msTaken = std::chrono::duration_cast<std::chrono::milliseconds>(sweepEnd - sweepStart).count();
         
-        LOG_INFO("PageScanner: Sweep %s. Scanned %zu MB in %lld ms. Found %d View, %d Projection candidates.",
+        LOG_INFO("PageScanner: Sweep %s (gen=%llu nextCursor=%p). Scanned %zu MB in %lld ms. Found %d View, %d Projection candidates.",
                  abortedEarly ? "aborted (camera locked or time budget exceeded)" : "complete",
+                 static_cast<unsigned long long>(m_sweepGeneration.load(std::memory_order_acquire)),
+                 m_scanCursor,
                  bytesScanned / (1024 * 1024), msTaken, viewCandidates, projCandidates);
 
         if (!abortedEarly) {

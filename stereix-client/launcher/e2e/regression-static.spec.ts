@@ -720,6 +720,44 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
     expect(injMgr).toContain('usingOtaCli !== usingOtaDll');
     expect(mainTs).toContain('flushAndStopLogsOnShutdown');
   });
+
+  test('Phase B1 scanner recovery and DX12 hook safety invariants remain intact', () => {
+    const pageScannerH = readRepoFile('src', 'memory_scanner', 'page_scanner.h');
+    const pageScannerCpp = readRepoFile('src', 'memory_scanner', 'page_scanner.cpp');
+    const trackerH = readRepoFile('src', 'memory_scanner', 'camera_delta_tracker.h');
+    const trackerCpp = readRepoFile('src', 'memory_scanner', 'camera_delta_tracker.cpp');
+    const classifierCpp = readRepoFile('src', 'heuristics', 'camera_classifier.cpp');
+    const scannerH = readRepoFile('src', 'core', 'engine_scanners', 'universal_scanner.h');
+    const scannerCpp = readRepoFile('src', 'core', 'engine_scanners', 'universal_scanner.cpp');
+    const dx12HookCpp = readRepoFile('src', 'hooks', 'dx12_hook.cpp');
+
+    // 1. PageScanner writable-only filter, incremental sweep cursor, and projection sanity
+    expect(pageScannerH).toContain('GetDynamicCandidatesWithGeneration');
+    expect(pageScannerCpp).toContain('IsEligibleScanRegion');
+    expect(pageScannerCpp).toContain('MAX_VIEW_CANDIDATES_PER_REGION');
+    expect(pageScannerCpp).toContain('m_scanCursor');
+
+    // 2. CameraDeltaTracker generation-based sync instead of fixed-cap size==608 stall
+    expect(trackerH).toContain('IngestCandidates');
+    expect(trackerCpp).toContain('m_lastSyncedSweepGen');
+    expect(trackerCpp).not.toContain('m_lastSyncedScanSize');
+
+    // 3. CameraClassifier rejects m00=0 / m11=0 degenerate projection probes
+    expect(classifierCpp).toContain('m00 <= 0.05f');
+    expect(classifierCpp).toContain('std::abs(m11) < 0.05f');
+
+    // 4. UniversalScanner non-destructive eviction, negative cooldown, cross-slice proj, diagnostics
+    expect(scannerH).toContain('GetDiscoveryDiagnostics');
+    expect(scannerCpp).toContain('m_negativeCooldownUntilFrame');
+    expect(scannerCpp).toContain('m_hasObservedProj');
+    expect(scannerCpp).toContain('descriptorTableHooksActive = false');
+    expect(scannerCpp).toContain('copyBufferRegionHooksActive = false');
+
+    // 5. DX12Hook large upload-ring window, readback exclusion, and mapped pointer lifetime purge
+    expect(dx12HookCpp).toContain('D3D12_HEAP_TYPE_READBACK');
+    expect(dx12HookCpp).toContain('EraseMappedResourceEntry');
+    expect(dx12HookCpp).toContain('NotifyExternalTrackersOnResourceDestroyed');
+  });
 });
 
 

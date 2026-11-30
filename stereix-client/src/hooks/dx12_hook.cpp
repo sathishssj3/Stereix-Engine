@@ -114,10 +114,25 @@ static void* g_collectedReleaseTargetsDX12[kMaxResourceReleaseHooks] = {};
 static size_t g_collectedReleaseTargetCountDX12 = 0;
 static std::atomic<bool> g_dx12HooksActive{false};
 
+struct MappedUploadEntry {
+    void* cpuPtr = nullptr;
+    uint64_t gpuVA = 0;
+    size_t width = 0;
+};
+std::unordered_map<ID3D12Resource*, MappedUploadEntry> g_dx12MappedResources;
+std::recursive_mutex g_dx12MapMutex;
+
+static void EraseMappedResourceEntry(ID3D12Resource* res) {
+    if (!res) return;
+    std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+    g_dx12MappedResources.erase(res);
+}
+
 static void NotifyExternalTrackersOnResourceDestroyed(ID3D12Resource* res) {
     if (!res) {
         return;
     }
+    EraseMappedResourceEntry(res);
     Dx12DescriptorTracker::Get().OnResourceReleased(res);
     DX12UiSurfaceBridge::OnResourceReleased(res);
     auto& ctx = SubsystemContext::Get();
@@ -179,14 +194,6 @@ static void* g_targetUnmapDX12 = nullptr;
 static void* g_targetSetGraphicsRootCbv = nullptr;
 static std::atomic<SIZE_T> g_rtvDescriptorIncrement{ 0 };
 
-struct MappedUploadEntry {
-    void* cpuPtr = nullptr;
-    uint64_t gpuVA = 0;
-    size_t width = 0;
-};
-std::unordered_map<ID3D12Resource*, MappedUploadEntry> g_dx12MappedResources;
-std::recursive_mutex g_dx12MapMutex;
-
 // extern OpenXRManager g_openxrManager;
 extern bool g_openxrInitialized;
 void OnPresent(IDXGISwapChain* pSwapChain);
@@ -194,7 +201,17 @@ void OnPresent(IDXGISwapChain* pSwapChain);
 static bool TryExtractUploadBufferInfo(ID3D12Resource* pResource, uint64_t& outGpuVA, size_t& outWidth) {
     __try {
         D3D12_RESOURCE_DESC desc = pResource->GetDesc();
-        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.Width >= 256 && desc.Width <= 65536) {
+        // Support up to 64 MB persistently mapped upload ring heaps (RE Engine / UE5),
+        // while excluding READBACK staging buffers that never carry GPU CBV transforms.
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            desc.Width >= 64ULL &&
+            desc.Width <= 64ULL * 1024ULL * 1024ULL) {
+            D3D12_HEAP_PROPERTIES heapProps{};
+            if (SUCCEEDED(pResource->GetHeapProperties(&heapProps, nullptr))) {
+                if (heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
+                    return false;
+                }
+            }
             outGpuVA = pResource->GetGPUVirtualAddress();
             outWidth = static_cast<size_t>(desc.Width);
             return outGpuVA != 0;
@@ -210,7 +227,7 @@ HRESULT __stdcall hkMap(ID3D12Resource* pResource, UINT Subresource, const D3D12
         size_t width = 0;
         if (TryExtractUploadBufferInfo(pResource, gpuVA, width)) {
             std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
-            if (g_dx12MappedResources.size() >= 1024) {
+            if (g_dx12MappedResources.size() >= 2048) {
                 g_dx12MappedResources.erase(g_dx12MappedResources.begin());
             }
             g_dx12MappedResources[pResource] = { *ppData, gpuVA, width };
@@ -233,9 +250,18 @@ static bool PopMappedResourceEntry(ID3D12Resource* pResource, MappedUploadEntry&
 void __stdcall hkUnmap(ID3D12Resource* pResource, UINT Subresource, const D3D12_RANGE* pWrittenRange) {
     if (Subresource == 0 && vrinject::seh::IsValidMemoryPointer(pResource)) {
         MappedUploadEntry entry{};
-        if (PopMappedResourceEntry(pResource, entry) && entry.cpuPtr && entry.width >= 256 && entry.width <= 16384) {
+        if (PopMappedResourceEntry(pResource, entry) && entry.cpuPtr && entry.width >= 64) {
             if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
-                scanner->ProcessConstantBuffer(entry.cpuPtr, entry.width, entry.gpuVA);
+                if (entry.width <= 16384) {
+                    scanner->ProcessConstantBuffer(entry.cpuPtr, entry.width, entry.gpuVA);
+                } else if (pWrittenRange && pWrittenRange->End > pWrittenRange->Begin && pWrittenRange->Begin < entry.width) {
+                    const size_t beginOff = pWrittenRange->Begin;
+                    const size_t maxRem = entry.width - beginOff;
+                    const size_t span = (std::min)(maxRem, (std::min)(pWrittenRange->End - beginOff, static_cast<size_t>(16384)));
+                    if (span >= 48) {
+                        scanner->ProcessConstantBuffer(static_cast<uint8_t*>(entry.cpuPtr) + beginOff, span, entry.gpuVA + beginOff);
+                    }
+                }
             }
         }
     }
@@ -245,6 +271,8 @@ void __stdcall hkUnmap(ID3D12Resource* pResource, UINT Subresource, const D3D12_
 }
 
 void __stdcall hkSetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList* pCommandList, UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    // Phase B1 note: Descriptor-table, CopyBufferRegion, and ExecuteBundle hooks stay intentionally
+    // disabled until heap/worker contention analysis proves safe against BUG-14 device removals.
     if (BufferLocation != 0) {
         if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
             const bool hasLock = scanner->HasLockedCamera();
@@ -259,9 +287,10 @@ void __stdcall hkSetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList* pC
                         if (BufferLocation >= e.gpuVA && BufferLocation < (e.gpuVA + e.width)) {
                             const size_t offset = static_cast<size_t>(BufferLocation - e.gpuVA);
                             const size_t rem = e.width - offset;
-                            if (rem >= 256 && rem <= 16384) {
+                            // Suballocate slices cleanly from large upload ring heaps without rejecting rem > 16 KB
+                            if (rem >= 48) {
                                 matchedCpu = static_cast<uint8_t*>(e.cpuPtr) + offset;
-                                matchedSize = rem;
+                                matchedSize = (std::min)(rem, static_cast<size_t>(4096));
                                 matchedVA = BufferLocation;
                             }
                             break;

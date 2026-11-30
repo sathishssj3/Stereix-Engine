@@ -9,6 +9,7 @@
 #include "core/logger.h"
 #include <cmath>
 #include <algorithm>
+#include <unordered_set>
 
 namespace vrinject {
 
@@ -95,35 +96,33 @@ float CameraDeltaTracker::CalculateHmdAngularDelta(const XrPosef& p1, const XrPo
     return angleRad * (180.0f / 3.1415926535f); // degrees
 }
 
-void CameraDeltaTracker::PollAndTrackCandidates() {
-    ++m_trackerFrame;
+void CameraDeltaTracker::IngestCandidates(uint64_t sweepGeneration, const std::vector<MemoryMatrixCandidate>& dynamicCands) {
+    if (sweepGeneration == 0 || sweepGeneration == m_lastSyncedSweepGen) {
+        return;
+    }
 
-    // Determine engine type and explicit matrix precision from config
-    m_isEngineUE5 = (SubsystemContext::Get().GetEngineDetector()->GetEngineType() == EngineType::UnrealEngine5);
+    // Build sorted set of candidate addresses from the new sweep
+    std::unordered_set<uint8_t*> incomingAddrs;
+    incomingAddrs.reserve(dynamicCands.size());
+    for (const auto& dc : dynamicCands) {
+        if (dc.address) incomingAddrs.insert(dc.address);
+    }
 
-    bool isDoubleExpected = m_isEngineUE5;
-    const auto* configMgr = SubsystemContext::Get().GetConfig();
-    if (configMgr) {
-        const auto& config = configMgr->GetConfig();
-        if (config.matrixPrecision == "Double64") {
-            isDoubleExpected = true;
-        } else if (config.matrixPrecision == "Float32") {
-            isDoubleExpected = false;
+    // Remove unlocked dormant entries no longer reported in the new sweep, while preserving
+    // active/correlating or locked candidates' temporal scores and previous matrices.
+    for (auto it = m_candidates.begin(); it != m_candidates.end();) {
+        const bool keepLocked = (it->first == m_lockedPointer);
+        const bool stillPresent = (incomingAddrs.find(it->first) != incomingAddrs.end());
+        const bool activeMatch = (it->second.consecutiveMatches > 0 || it->second.temporalScore >= 0.50f);
+        if (!keepLocked && !stillPresent && !activeMatch) {
+            it = m_candidates.erase(it);
+        } else {
+            ++it;
         }
     }
 
-    // Pull candidates from PageScanner — ALWAYS prioritize View matrices over Projection noise
-    // so 400+ constant-buffer projections never crowd out the real gameplay View matrices.
-    // When unlocked and a fresh sweep completed, prune stale unreferenced candidates so newly spawned
-    // gameplay heap View matrices replace dead menu/splash addresses cleanly.
-    auto dynamicCands = SubsystemContext::Get().GetPageScanner()->GetDynamicCandidates();
-    if (!m_lockedPointer && dynamicCands.size() > 0 && dynamicCands.size() != m_lastSyncedScanSize) {
-        m_lastSyncedScanSize = dynamicCands.size();
-        m_candidates.clear();
-        m_pollOrder.clear();
-        m_pollCursor = 0;
-    }
     auto tryAddCandidate = [&](const MemoryMatrixCandidate& dc) {
+        if (!dc.address) return;
         if (m_rejectedUntilFrame.count(dc.address) && m_rejectedUntilFrame[dc.address] > m_trackerFrame) {
             return;
         }
@@ -141,6 +140,8 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
         c.nextPollFrame = 0;
         m_candidates[dc.address] = c;
     };
+
+    // Prioritize View candidates first so projection candidates cannot crowd them out
     for (const auto& dc : dynamicCands) {
         if (m_candidates.size() >= 512) break;
         if (dc.isViewMatrix) tryAddCandidate(dc);
@@ -148,6 +149,42 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
     for (const auto& dc : dynamicCands) {
         if (m_candidates.size() >= 640) break;
         if (!dc.isViewMatrix) tryAddCandidate(dc);
+    }
+
+    m_pollOrder.clear();
+    m_pollOrder.reserve(m_candidates.size());
+    for (const auto& kv : m_candidates) {
+        m_pollOrder.push_back(kv.first);
+    }
+    std::sort(m_pollOrder.begin(), m_pollOrder.end());
+    m_pollCursor = 0;
+    m_lastSyncedSweepGen = sweepGeneration;
+}
+
+void CameraDeltaTracker::PollAndTrackCandidates() {
+    ++m_trackerFrame;
+
+    // Determine engine type and explicit matrix precision from config
+    m_isEngineUE5 = (SubsystemContext::Get().GetEngineDetector()->GetEngineType() == EngineType::UnrealEngine5);
+
+    bool isDoubleExpected = m_isEngineUE5;
+    const auto* configMgr = SubsystemContext::Get().GetConfig();
+    if (configMgr) {
+        const auto& config = configMgr->GetConfig();
+        if (config.matrixPrecision == "Double64") {
+            isDoubleExpected = true;
+        } else if (config.matrixPrecision == "Float32") {
+            isDoubleExpected = false;
+        }
+    }
+
+    // Pull candidates by sweep generation counter (never skipped just because cap size remained 608)
+    uint64_t sweepGen = 0;
+    std::vector<MemoryMatrixCandidate> dynamicCands;
+    if (!m_lockedPointer && SubsystemContext::Get().GetPageScanner()->GetDynamicCandidatesWithGeneration(sweepGen, dynamicCands)) {
+        if (sweepGen != 0 && sweepGen != m_lastSyncedSweepGen && !dynamicCands.empty()) {
+            IngestCandidates(sweepGen, dynamicCands);
+        }
     }
 
     // Read real physical mouse and controller input
@@ -246,6 +283,7 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
         for (const auto& kv : m_candidates) {
             m_pollOrder.push_back(kv.first);
         }
+        std::sort(m_pollOrder.begin(), m_pollOrder.end());
         if (m_pollCursor >= m_pollOrder.size()) {
             m_pollCursor = 0;
         }

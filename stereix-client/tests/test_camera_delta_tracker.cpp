@@ -177,3 +177,95 @@ TEST(CameraDeltaTrackerTest, PointerChainCacheSerialization) {
     EXPECT_EQ(loadedChain.offsets, originalChain.offsets);
     EXPECT_EQ(loadedChain.isDoublePrecision, originalChain.isDoublePrecision);
 }
+
+TEST(CameraDeltaTrackerTest, PageScannerEligibilityFiltersReadOnlyAndExecPages) {
+    EXPECT_TRUE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE, 65536));
+    EXPECT_TRUE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_WRITECOPY, MEM_PRIVATE, 65536));
+    EXPECT_TRUE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_READWRITE, MEM_MAPPED, 4ULL * 1024ULL * 1024ULL));
+
+    EXPECT_FALSE(PageScanner::IsEligibleScanRegion(MEM_RESERVE, PAGE_READWRITE, MEM_PRIVATE, 65536));
+    EXPECT_FALSE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_READONLY, MEM_PRIVATE, 65536));
+    EXPECT_FALSE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_EXECUTE_READ, MEM_PRIVATE, 65536));
+    EXPECT_FALSE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_EXECUTE_READWRITE, MEM_PRIVATE, 65536));
+    EXPECT_FALSE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_READWRITE, MEM_IMAGE, 65536));
+    EXPECT_FALSE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD, MEM_PRIVATE, 65536));
+    EXPECT_FALSE(PageScanner::IsEligibleScanRegion(MEM_COMMIT, PAGE_READWRITE, MEM_MAPPED, 128ULL * 1024ULL * 1024ULL));
+}
+
+TEST(CameraDeltaTrackerTest, PageScannerProjectionValidationRejectsZeroScaleAndNaN) {
+    float degenerateZeroScale[16] = {};
+    degenerateZeroScale[10] = 1.0f;
+    degenerateZeroScale[11] = 1.0f;
+    degenerateZeroScale[14] = 0.1f;
+    EXPECT_FALSE(PageScanner::IsValidProjectionMatrixFloat(degenerateZeroScale, 90.0f));
+
+    float validDx12RevZ[16] = {
+        1.299f, 0.0f,   0.0f, 0.0f,
+        0.0f,   2.309f, 0.0f, 0.0f,
+        0.0f,   0.0f,   0.0f, 1.0f,
+        0.0f,   0.0f,   0.1f, 0.0f
+    };
+    EXPECT_TRUE(PageScanner::IsValidProjectionMatrixFloat(validDx12RevZ, 90.0f));
+
+    float validVkNegY[16] = {
+        1.299f,  0.0f,   0.0f, 0.0f,
+        0.0f,   -2.309f, 0.0f, 0.0f,
+        0.0f,    0.0f,   0.0f, 1.0f,
+        0.0f,    0.0f,   0.1f, 0.0f
+    };
+    EXPECT_TRUE(PageScanner::IsValidProjectionMatrixFloat(validVkNegY, 90.0f));
+
+    validDx12RevZ[14] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(PageScanner::IsValidProjectionMatrixFloat(validDx12RevZ, 90.0f));
+}
+
+TEST(CameraDeltaTrackerTest, IngestCandidatesSyncsWhenSweepSizeRemainsAtCap608) {
+    constexpr size_t kViewCap = 512;
+    constexpr size_t kProjCount = 96;
+    constexpr size_t kCap = kViewCap + kProjCount; // 608 total (matches PageScanner cap)
+    struct MatrixSlot {
+        float data[16];
+    };
+    std::vector<MatrixSlot> batch1Buffers(kCap);
+    std::vector<MatrixSlot> batch2Buffers(kCap);
+    std::vector<MemoryMatrixCandidate> batch1(kCap);
+    std::vector<MemoryMatrixCandidate> batch2(kCap);
+
+    for (size_t i = 0; i < kCap; ++i) {
+        const bool isView = (i < kViewCap);
+        batch1Buffers[i].data[0] = 1.0f;
+        batch1Buffers[i].data[5] = 1.0f;
+        batch1Buffers[i].data[10] = 1.0f;
+        batch1Buffers[i].data[15] = 1.0f;
+        batch1Buffers[i].data[12] = static_cast<float>(i) + 1.0f;
+        batch1[i].address = reinterpret_cast<uint8_t*>(batch1Buffers[i].data);
+        batch1[i].isViewMatrix = isView;
+        batch1[i].isProjectionMatrix = !isView;
+
+        batch2Buffers[i].data[0] = 1.0f;
+        batch2Buffers[i].data[5] = 1.0f;
+        batch2Buffers[i].data[10] = 1.0f;
+        batch2Buffers[i].data[15] = 1.0f;
+        batch2Buffers[i].data[12] = static_cast<float>(i) + 100.0f;
+        batch2[i].address = reinterpret_cast<uint8_t*>(batch2Buffers[i].data);
+        batch2[i].isViewMatrix = isView;
+        batch2[i].isProjectionMatrix = !isView;
+    }
+
+    CameraDeltaTracker tracker;
+    EXPECT_EQ(tracker.GetLastSyncedSweepGeneration(), 0u);
+
+    tracker.IngestCandidates(1, batch1);
+    EXPECT_EQ(tracker.GetLastSyncedSweepGeneration(), 1u);
+    EXPECT_EQ(tracker.GetCandidateCount(), kCap);
+
+    // Repeating same generation must be a no-op
+    tracker.IngestCandidates(1, batch1);
+    EXPECT_EQ(tracker.GetLastSyncedSweepGeneration(), 1u);
+    EXPECT_EQ(tracker.GetCandidateCount(), kCap);
+
+    // Equal-size batch (608 == 608) at generation 2 must STILL synchronize new candidates!
+    tracker.IngestCandidates(2, batch2);
+    EXPECT_EQ(tracker.GetLastSyncedSweepGeneration(), 2u);
+    EXPECT_EQ(tracker.GetCandidateCount(), kCap);
+}
