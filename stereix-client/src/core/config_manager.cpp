@@ -181,6 +181,7 @@ bool ConfigManager::Load(const std::string& moduleDir, const std::string& explic
         m_config.enableLayer2Adapter = j.value("enableLayer2Adapter", false);
         m_config.allowSyntheticFppViewmodel = j.value("allowSyntheticFppViewmodel", false);
         m_config.thirdPersonObstructionCleared = j.value("thirdPersonObstructionCleared", false);
+        m_config.readOnlyCameraDiscovery = j.value("readOnlyCameraDiscovery", false);
         
         LOG_INFO("Configuration loaded successfully from %s", m_configPath.c_str());
         return true;
@@ -263,6 +264,7 @@ bool ConfigManager::Save() {
         j["enableLayer2Adapter"] = m_config.enableLayer2Adapter;
         j["allowSyntheticFppViewmodel"] = m_config.allowSyntheticFppViewmodel;
         j["thirdPersonObstructionCleared"] = m_config.thirdPersonObstructionCleared;
+        j["readOnlyCameraDiscovery"] = m_config.readOnlyCameraDiscovery;
         
         // FIX (portable): Use wide path for saving as well.
         int wLen = MultiByteToWideChar(CP_UTF8, 0, m_configPath.c_str(), -1, nullptr, 0);

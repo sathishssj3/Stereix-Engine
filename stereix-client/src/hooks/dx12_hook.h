@@ -23,6 +23,21 @@ struct FrameDrawTelemetry {
     bool enhancedBarriersObserved = false;
 };
 
+struct CbvObservationStats {
+    uint64_t mapCalls = 0;
+    uint64_t mapTracked = 0;
+    uint64_t mapSkippedReadback = 0;
+    uint64_t mapSkippedSize = 0;
+    uint64_t unmapCalls = 0;
+    uint64_t unmapDirect = 0;
+    uint64_t unmapRange = 0;
+    uint64_t unmapMissed = 0;
+    uint64_t rootCbvCalls = 0;
+    uint64_t rootCbvMatched = 0;
+    uint64_t rootCbvUnmatched = 0;
+    uint64_t rootCbvSmallRem = 0;
+};
+
 bool Initialize();
 void Shutdown();
 FrameResourcesDX12 GetCurrentFrame();
@@ -33,6 +48,7 @@ void OnPresent(IDXGISwapChain* pSwapChain);
 // Returns false when state is unknown, mid-split-barrier, or touched by Enhanced Barriers.
 bool TryGetTrackedResourceState(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES& outState);
 FrameDrawTelemetry ConsumeFrameDrawTelemetry();
+CbvObservationStats GetCbvObservationStats();
 void ResetBarrierTracking();
 
 

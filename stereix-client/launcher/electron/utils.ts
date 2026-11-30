@@ -107,6 +107,7 @@ export function validateConfig(cfg: unknown): VRConfig {
   if (typeof c.enableLayer2Adapter === 'boolean') res.enableLayer2Adapter = c.enableLayer2Adapter;
   if (typeof c.allowSyntheticFppViewmodel === 'boolean') res.allowSyntheticFppViewmodel = c.allowSyntheticFppViewmodel;
   if (typeof c.thirdPersonObstructionCleared === 'boolean') res.thirdPersonObstructionCleared = c.thirdPersonObstructionCleared;
+  if (typeof c.readOnlyCameraDiscovery === 'boolean') res.readOnlyCameraDiscovery = c.readOnlyCameraDiscovery;
   if (typeof c.aiNotes === 'string') res.aiNotes = c.aiNotes.slice(0, 2000);
   return res;
 }

@@ -70,6 +70,7 @@ public:
         uint64_t totalSlicesObserved = 0;
         uint64_t slicesAnalyzed = 0;
         uint64_t projSlicesDetected = 0;
+        uint64_t bonePaletteRejections = 0;
         uint64_t negativeCooldownHits = 0;
         size_t candidateCount = 0;
         bool hasLockedCamera = false;
@@ -87,11 +88,24 @@ private:
     struct CandidateMotion {
         float prevView[16] = {};
         bool hasPrev = false;
+        uint64_t bufferKey = 0;
+        size_t bufferSize = 0;
+        uint32_t viewOffset = 0;
+        bool rowMajor = false;
+        bool compact3x4 = false;
+        bool isWorld = false;
         uint32_t seenCount = 0;
+        uint32_t changedCount = 0;
         uint32_t motionMatches = 0;
         float score = 0.0f;
+        float lastRotDelta = 0.0f;
+        float lastTransDelta = 0.0f;
         bool hasProj = false;
+        bool hasCrossProj = false;
         bool hasPair = false;
+        bool hasViewProj = false;
+        float projM00 = 0.0f;
+        float projM11 = 0.0f;
     };
 
     struct PendingBoundSlice {
@@ -142,6 +156,7 @@ private:
     uint64_t m_totalSlicesObserved = 0;
     uint64_t m_slicesAnalyzed = 0;
     uint64_t m_projSlicesDetected = 0;
+    uint64_t m_bonePaletteRejections = 0;
     uint64_t m_negativeCooldownHits = 0;
     bool m_lockedHasCrossSliceProj = false;
     float m_lockedScore = 0.0f;

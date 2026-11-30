@@ -62,6 +62,7 @@ export interface VRConfig {
   enableLayer2Adapter?:           boolean;
   allowSyntheticFppViewmodel?:    boolean;
   thirdPersonObstructionCleared?: boolean;
+  readOnlyCameraDiscovery?:       boolean;
   aiNotes?:                       string;
 }
 

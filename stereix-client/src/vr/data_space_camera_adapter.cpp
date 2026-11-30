@@ -476,6 +476,8 @@ void DataSpaceCameraAdapter::UpdateLockedAddresses(
     m_layout.rowMajorInMemory = isCompact3x4 ? false : rowMajorInMemory;
     m_lastWritePersisted = false;
     m_nonPersistingWrites = 0;
+    m_hasRoPrev = false;
+    m_roDiagCounter = 0;
     m_siblings.clear();
 
     if (!resolvedView) return;
@@ -844,6 +846,74 @@ int DataSpaceCameraAdapter::OnFrameUpdateImpl(const StereixAdapterFrameInput* in
     output->activeCapabilities |= STEREIX_CAP_CAMERA_READ;
 
     if (!m_writeAuthorized || m_preset == FirstPersonPreset::OffThirdPerson || input->requestFirstPerson == 0u) {
+        if ((m_roDiagCounter++ % 90ULL) == 0ULL) {
+            float roRaw[16]{};
+            float roPrimary[16]{};
+            if (ReadNormalizedRigidTransform(
+                    m_layout.viewAddress,
+                    m_layout.isDoublePrecision,
+                    m_layout.rowMajorInMemory,
+                    m_layout.isCompact3x4,
+                    m_layout.rowMajorInMemory,
+                    roPrimary,
+                    roRaw)) {
+                float roView[16]{};
+                float roWorld[16]{};
+                if (m_layout.viewSlotIsWorld) {
+                    std::memcpy(roWorld, roPrimary, sizeof(roWorld));
+                    InvertRigid4x4(roWorld, roView);
+                } else {
+                    std::memcpy(roView, roPrimary, sizeof(roView));
+                    InvertRigid4x4(roView, roWorld);
+                }
+                float roRotD = 0.0f;
+                float roPosD = 0.0f;
+                if (m_hasRoPrev) {
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            roRotD += std::fabs(roWorld[r * 4 + c] - m_roPrevPrimary[r * 4 + c]);
+                        }
+                    }
+                    roPosD = std::fabs(roWorld[12] - m_roPrevPrimary[12]) +
+                             std::fabs(roWorld[13] - m_roPrevPrimary[13]) +
+                             std::fabs(roWorld[14] - m_roPrevPrimary[14]);
+                }
+                std::memcpy(m_roPrevPrimary, roWorld, sizeof(roWorld));
+                m_hasRoPrev = true;
+
+                MEMORY_BASIC_INFORMATION mbi{};
+                DWORD memType = 0, memProt = 0;
+                size_t memSz = 0;
+                if (VirtualQuery(m_layout.viewAddress, &mbi, sizeof(mbi)) != 0) {
+                    memType = mbi.Type;
+                    memProt = mbi.Protect;
+                    memSz = mbi.RegionSize;
+                }
+                float projM00 = 0.0f, projM11 = 0.0f, projAsp = 0.0f;
+                if (m_layout.hasProj) {
+                    float pMat[16]{};
+                    if (ReadMatrixCanonical(m_layout.viewAddress + m_layout.projMatrixOffset,
+                                            m_layout.isDoublePrecision, m_layout.rowMajorInMemory, false, pMat)) {
+                        projM00 = pMat[0];
+                        projM11 = pMat[5];
+                        if (std::fabs(projM00) > 0.05f && std::fabs(projM11) > 0.05f) {
+                            projAsp = std::fabs(projM11) / std::fabs(projM00);
+                        }
+                    }
+                }
+                LOG_INFO("[L2-CAM-RO-DIAG] addr=%p mem=(t=0x%X,p=0x%X,sz=0x%zX) rm=%d c34=%d isW=%d auth=0 camPos=(%.2f,%.2f,%.2f) fwd=(%.3f,%.3f,%.3f) rotD=%.4f posD=%.4f world=%d(%+d) proj=%d(%+d,m00=%.3f,m11=%.3f,asp=%.3f) vp=%d(%+d) invVp=%d(%+d)",
+                         m_layout.viewAddress,
+                         static_cast<unsigned>(memType), static_cast<unsigned>(memProt), memSz,
+                         m_layout.rowMajorInMemory ? 1 : 0, m_layout.isCompact3x4 ? 1 : 0, m_layout.viewSlotIsWorld ? 1 : 0,
+                         roWorld[12], roWorld[13], roWorld[14],
+                         roWorld[8], roWorld[9], roWorld[10],
+                         roRotD, roPosD,
+                         m_layout.hasWorld ? 1 : 0, m_layout.worldMatrixOffset,
+                         m_layout.hasProj ? 1 : 0, m_layout.projMatrixOffset, projM00, projM11, projAsp,
+                         m_layout.hasViewProj ? 1 : 0, m_layout.viewProjOffset,
+                         m_layout.hasInvViewProj ? 1 : 0, m_layout.invViewProjOffset);
+            }
+        }
         if (m_preset != FirstPersonPreset::OffThirdPerson && (m_diagFrameCounter++ % 240ULL) == 0ULL) {
             const char* reason = !m_writeAuthorized ? "write_not_authorized" : "requestFirstPerson=0";
             LOG_INFO("[L2-CAM-FPP] SKIPPED requested=%s effective=%s reason=%s",

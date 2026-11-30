@@ -119,6 +119,11 @@
       "default": false,
       "description": "Profile flag confirming the third-person character mesh is culled/cleared so FPP view is unobstructed."
     },
+    "readOnlyCameraDiscovery": {
+      "type": "boolean",
+      "default": false,
+      "description": "Strict read-only camera discovery gate that blocks all speculative memory/CBV camera writes."
+    },
     "aiNotes": {
       "type": "string",
       "description": "Curated diagnostic notes for the profile."

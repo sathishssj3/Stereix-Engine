@@ -758,6 +758,42 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
     expect(dx12HookCpp).toContain('EraseMappedResourceEntry');
     expect(dx12HookCpp).toContain('NotifyExternalTrackersOnResourceDestroyed');
   });
+
+  test('Phase B2 readOnlyCameraDiscovery gate and observation-path diagnostics stay synced', () => {
+    const cfgH = readRepoFile('src', 'core', 'config_manager.h');
+    const cfgCpp = readRepoFile('src', 'core', 'config_manager.cpp');
+    const orchCpp = readRepoFile('src', 'vr', 'vr_session_orchestrator.cpp');
+    const dx12HookH = readRepoFile('src', 'hooks', 'dx12_hook.h');
+    const dx12HookCpp = readRepoFile('src', 'hooks', 'dx12_hook.cpp');
+    const scannerCpp = readRepoFile('src', 'core', 'engine_scanners', 'universal_scanner.cpp');
+    const trackerCpp = readRepoFile('src', 'memory_scanner', 'camera_delta_tracker.cpp');
+    const dsAdapterCpp = readRepoFile('src', 'vr', 'data_space_camera_adapter.cpp');
+    const cfgTs = readRepoFile('launcher', 'electron', 'configManager.ts');
+    const utilsTs = readRepoFile('launcher', 'electron', 'utils.ts');
+    const injMgrTs = readRepoFile('launcher', 'electron', 'injectionManager.ts');
+    const typesTs = readRepoFile('launcher', 'src', 'types', 'index.ts');
+    const schemaJson = readRepoFile('profiles', 'schema.json');
+    const onimushaProfile = readRepoFile('profiles', 'custom_1794136173946_onimushawots.json');
+
+    // Read-only camera discovery gate synced across C++, TS, schema, and Onimusha profile
+    expect(cfgH).toContain('readOnlyCameraDiscovery');
+    expect(cfgCpp).toContain('readOnlyCameraDiscovery');
+    expect(orchCpp).toContain('read_only_discovery_mode');
+    expect(cfgTs).toContain('readOnlyCameraDiscovery: false');
+    expect(utilsTs).toContain('readOnlyCameraDiscovery');
+    expect(injMgrTs).toContain('readOnlyCameraDiscovery');
+    expect(typesTs).toContain('readOnlyCameraDiscovery');
+    expect(schemaJson).toContain('"readOnlyCameraDiscovery"');
+    expect(JSON.parse(onimushaProfile).readOnlyCameraDiscovery).toBe(true);
+
+    // Zero-risk read-only DX12 / CBV / RAM candidate telemetry without enabling broad DX12 hooks
+    expect(dx12HookH).toContain('CbvObservationStats');
+    expect(dx12HookCpp).toContain('[DX12-CBV-PATH]');
+    expect(scannerCpp).toContain('[CBV-CAND-DIAG]');
+    expect(trackerCpp).toContain('IsLikely2dUiOrthoTransform');
+    expect(trackerCpp).toContain('[RAM-CAND-DIAG]');
+    expect(dsAdapterCpp).toContain('[L2-CAM-RO-DIAG]');
+  });
 });
 
 

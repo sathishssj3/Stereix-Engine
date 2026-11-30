@@ -30,6 +30,7 @@ const defaultVRConfig: VRConfig = {
   enableLayer2Adapter: false,
   allowSyntheticFppViewmodel: false,
   thirdPersonObstructionCleared: false,
+  readOnlyCameraDiscovery: false,
 };
 
 const curatedProfiles: Record<string, Partial<VRConfig>> = {

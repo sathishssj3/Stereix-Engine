@@ -122,6 +122,9 @@ private:
     uint64_t m_successfulWrites = 0;
     uint32_t m_nonPersistingWrites = 0;
     uint64_t m_diagFrameCounter = 0;
+    bool m_hasRoPrev = false;
+    uint64_t m_roDiagCounter = 0;
+    float m_roPrevPrimary[16]{};
     float m_lastOriginalView[16]{};
     float m_lastWrittenView[16]{};
     float m_lastOriginalWorld[16]{};

@@ -269,3 +269,39 @@ TEST(CameraDeltaTrackerTest, IngestCandidatesSyncsWhenSweepSizeRemainsAtCap608) 
     EXPECT_EQ(tracker.GetLastSyncedSweepGeneration(), 2u);
     EXPECT_EQ(tracker.GetCandidateCount(), kCap);
 }
+
+TEST(CameraDeltaTrackerTest, Rejects2dUiOrthoScreenTransformFrom6DofLock) {
+    // Reproduces 2D/UI pixel-space matrix (e.g. t=(1613.74, 1395.33, 0.00) with planar Z=(0,0,1))
+    float uiMatrix[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        1613.74f, 1395.33f, 0.0f, 1.0f
+    };
+    MemoryMatrixCandidate cand{};
+    cand.address = reinterpret_cast<uint8_t*>(uiMatrix);
+    cand.isViewMatrix = true;
+
+    CameraDeltaTracker tracker;
+    tracker.IngestCandidates(1, { cand });
+
+    for (int f = 0; f < 10; ++f) {
+        const float angle = 0.12f * static_cast<float>(f);
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        uiMatrix[0] = c;
+        uiMatrix[1] = s;
+        uiMatrix[4] = -s;
+        uiMatrix[5] = c;
+        uiMatrix[12] = 1613.74f + 15.0f * static_cast<float>(f);
+
+        XrPosef hmdPose{};
+        hmdPose.orientation.y = std::sin(angle * 0.5f);
+        hmdPose.orientation.w = std::cos(angle * 0.5f);
+        tracker.UpdateHeadsetPose(hmdPose);
+        tracker.PollAndTrackCandidates();
+    }
+
+    EXPECT_FALSE(tracker.IsLocked());
+    EXPECT_EQ(tracker.GetLockedViewAddress(), nullptr);
+}

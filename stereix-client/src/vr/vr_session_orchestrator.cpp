@@ -285,11 +285,14 @@ void VrSessionOrchestrator::UpdateFrame(
         (mergedScene.adapterSceneHint != STEREIX_SCENE_HINT_UNKNOWN &&
          mergedScene.adapterSceneHint != STEREIX_SCENE_HINT_GAMEPLAY);
 
+    const bool readOnlyDiscoveryActive = mergedScene.readOnlyCameraDiscovery;
     const bool allowExtOrCustomWrite =
+        !readOnlyDiscoveryActive &&
         extOrCustomAttached &&
         (currentFppPreset != FirstPersonPreset::OffThirdPerson) &&
         !gameplayBlockedByScene;
     const bool allowDataSpaceWrite =
+        !readOnlyDiscoveryActive &&
         dsAttached &&
         (currentFppPreset != FirstPersonPreset::OffThirdPerson) &&
         !gameplayBlockedByScene &&
@@ -364,6 +367,7 @@ void VrSessionOrchestrator::UpdateFrame(
     const FirstPersonPreset fppPreset = GetFirstPersonPreset();
     const bool cbvOverrideFailed = (scanner && scanner->WasOverrideAttemptFailed());
     const bool allowCbvWrite =
+        !readOnlyDiscoveryActive &&
         cbvAttached &&
         (fppPreset != FirstPersonPreset::OffThirdPerson) &&
         !theaterActive &&
@@ -413,6 +417,8 @@ void VrSessionOrchestrator::UpdateFrame(
         nextCamState = FppCameraState::CAMERA_ATTACHED;
         if (fppPreset == FirstPersonPreset::OffThirdPerson) {
             nextCamReason = "preset_off_third_person";
+        } else if (readOnlyDiscoveryActive) {
+            nextCamReason = "read_only_discovery_mode";
         } else if (theaterActive || mergedScene.manualOverride == TheaterOverrideMode::FORCE_THEATER) {
             nextCamReason = "theater_mode_active";
         } else if (gameplayBlockedByScene) {

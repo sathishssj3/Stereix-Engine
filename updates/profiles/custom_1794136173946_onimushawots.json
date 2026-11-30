@@ -16,6 +16,7 @@
   "enableLayer2Adapter": false,
   "allowSyntheticFppViewmodel": false,
   "thirdPersonObstructionCleared": false,
+  "readOnlyCameraDiscovery": true,
   "ipd": 0.064,
   "convergence": 3.2,
   "contrast": 1,

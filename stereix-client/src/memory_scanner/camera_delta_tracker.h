@@ -14,10 +14,15 @@ struct DynamicCandidate {
     bool isViewMatrix = false;
     bool isProjectionMatrix = false;
     bool isCompact3x4 = false;
+    bool isLikelyUiOrtho = false;
     float temporalScore = 0.0f;
     Matrix4x4 previousMatrix = {};
     bool hasPrevious = false;
     uint32_t consecutiveMatches = 0;
+    uint32_t observedPolls = 0;
+    uint32_t changedPolls = 0;
+    float lastRotDelta = 0.0f;
+    float lastTransDelta = 0.0f;
     uint32_t idlePollCount = 0;
     uint64_t nextPollFrame = 0;
     uint64_t lastPollFrame = 0;

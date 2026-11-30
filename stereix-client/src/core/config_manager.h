@@ -73,6 +73,7 @@ struct VRConfig {
     bool enableLayer2Adapter = false;          // Opt-in Layer 2 engine adapter deployment (verified titles only)
     bool allowSyntheticFppViewmodel = false;   // Opt-in capability gate allowing F4 synthetic FPP viewmodel when prerequisites hold
     bool thirdPersonObstructionCleared = false;// Profile/runtime assertion that 3rd-person character body is hidden/cleared in FPP
+    bool readOnlyCameraDiscovery = false;      // Phase B2+: strict read-only discovery mode blocking speculative camera/CBV writes
 };
 
 class ConfigManager {

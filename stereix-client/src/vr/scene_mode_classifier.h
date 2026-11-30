@@ -37,6 +37,7 @@ struct SceneClassifierInputs {
     // Stage A safety & camera backend capability inputs (fail-closed defaults):
     bool profileAllowSyntheticFppViewmodel = false;
     bool thirdPersonObstructionCleared = false;
+    bool readOnlyCameraDiscovery = false;
     bool hasValidProjectionMatrix = false;
     bool stereoSessionActive = false;
     bool pageScanActive = false;

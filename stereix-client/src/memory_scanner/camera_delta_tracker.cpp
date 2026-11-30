@@ -39,6 +39,18 @@ bool IsColumnMajorProjectionLayout(const Matrix4x4& m) {
     // Column-major perspective stores +-1 at m[3][2] (index 14) and 0 at m[2][3] (index 11)
     return (std::abs(std::abs(m.m[3][2]) - 1.0f) <= 0.05f && std::abs(m.m[2][3]) < 0.05f && std::abs(m.m[3][3]) <= 0.01f);
 }
+
+bool IsLikely2dUiOrthoTransform(const Matrix4x4& m) {
+    // Screen-pixel UI/HUD transforms keep exact planar Z=(0,0,1) while X/Y translate across hundreds/thousands of pixels
+    const float absX = std::abs(m.m[3][0]);
+    const float absY = std::abs(m.m[3][1]);
+    const float absZ = std::abs(m.m[3][2]);
+    return (absX > 150.0f || absY > 150.0f) &&
+           absZ < 0.02f &&
+           std::abs(m.m[2][2] - 1.0f) < 0.01f &&
+           std::abs(m.m[2][0]) < 0.01f &&
+           std::abs(m.m[2][1]) < 0.01f;
+}
 } // namespace
 
 bool CameraDeltaTracker::SafeReadMatrix(uint8_t* address, bool isDouble, bool isCompact3x4, Matrix4x4& outMatrix) {
@@ -165,7 +177,8 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
     ++m_trackerFrame;
 
     // Determine engine type and explicit matrix precision from config
-    m_isEngineUE5 = (SubsystemContext::Get().GetEngineDetector()->GetEngineType() == EngineType::UnrealEngine5);
+    const auto* engineDetector = SubsystemContext::Get().GetEngineDetector();
+    m_isEngineUE5 = (engineDetector && engineDetector->GetEngineType() == EngineType::UnrealEngine5);
 
     bool isDoubleExpected = m_isEngineUE5;
     const auto* configMgr = SubsystemContext::Get().GetConfig();
@@ -181,7 +194,8 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
     // Pull candidates by sweep generation counter (never skipped just because cap size remained 608)
     uint64_t sweepGen = 0;
     std::vector<MemoryMatrixCandidate> dynamicCands;
-    if (!m_lockedPointer && SubsystemContext::Get().GetPageScanner()->GetDynamicCandidatesWithGeneration(sweepGen, dynamicCands)) {
+    if (auto* pageScanner = SubsystemContext::Get().GetPageScanner();
+        !m_lockedPointer && pageScanner && pageScanner->GetDynamicCandidatesWithGeneration(sweepGen, dynamicCands)) {
         if (sweepGen != 0 && sweepGen != m_lastSyncedSweepGen && !dynamicCands.empty()) {
             IngestCandidates(sweepGen, dynamicCands);
         }
@@ -345,7 +359,7 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
             score -= 0.40f;
         }
 
-        if (score > bestScore && cand.isViewMatrix) {
+        if (score > bestScore && cand.isViewMatrix && !cand.isLikelyUiOrtho) {
             bestScore = score;
             bestPointer = ptr;
             bestMatches = cand.consecutiveMatches;
@@ -403,6 +417,65 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
                  bestPointer, bestScore, bestMatches, inputMotionEnergy);
     }
 
+    if (m_trackerFrame == 60ULL || (m_trackerFrame % 180ULL) == 0ULL) {
+        struct RankedView {
+            const DynamicCandidate* cand = nullptr;
+            float rankScore = -1.0f;
+        };
+        std::vector<RankedView> topViews;
+        topViews.reserve(m_candidates.size());
+        const DynamicCandidate* bestProj = nullptr;
+        float bestProjScore = -1.0f;
+        for (const auto& kv : m_candidates) {
+            const auto& dc = kv.second;
+            if (dc.isViewMatrix && dc.hasPrevious) {
+                float rs = dc.temporalScore + (dc.isLikelyUiOrtho ? -1.0f : 0.25f * static_cast<float>(dc.consecutiveMatches));
+                topViews.push_back({ &dc, rs });
+            } else if (dc.isProjectionMatrix && dc.temporalScore > bestProjScore) {
+                bestProjScore = dc.temporalScore;
+                bestProj = &dc;
+            }
+        }
+        std::sort(topViews.begin(), topViews.end(), [](const RankedView& a, const RankedView& b) {
+            return a.rankScore > b.rankScore;
+        });
+        const size_t nLog = (std::min)(topViews.size(), static_cast<size_t>(3));
+        for (size_t i = 0; i < nLog; ++i) {
+            const DynamicCandidate* dc = topViews[i].cand;
+            MEMORY_BASIC_INFORMATION mbi{};
+            DWORD memType = 0, memProt = 0;
+            size_t memSz = 0;
+            if (VirtualQuery(dc->staticPointer, &mbi, sizeof(mbi)) != 0) {
+                memType = mbi.Type;
+                memProt = mbi.Protect;
+                memSz = mbi.RegionSize;
+            }
+            const Matrix4x4& m = dc->previousMatrix;
+            const char* cls = dc->isLikelyUiOrtho ? "UI-Ortho-2D"
+                : (dc->consecutiveMatches >= 2 ? "World-3D-LockedCand" : "World-3D-Cand");
+            LOG_INFO("[RAM-CAND-DIAG] frame=%llu rank=%zu addr=%p mem=(t=0x%X,p=0x%X,sz=0x%zX) dbl=%d c34=%d obs=%u chg=%u match=%u score=%.2f rotD=%.4f posD=%.4f t=(%.2f,%.2f,%.2f) energy=%.2f class=%s",
+                     static_cast<unsigned long long>(m_trackerFrame), i + 1, dc->staticPointer,
+                     static_cast<unsigned>(memType), static_cast<unsigned>(memProt), memSz,
+                     dc->isDoublePrecision ? 1 : 0, dc->isCompact3x4 ? 1 : 0,
+                     dc->observedPolls, dc->changedPolls, dc->consecutiveMatches, dc->temporalScore,
+                     dc->lastRotDelta, dc->lastTransDelta,
+                     m.m[3][0], m.m[3][1], m.m[3][2], inputMotionEnergy, cls);
+        }
+        if (bestProj) {
+            Matrix4x4 pMat{};
+            if (SafeReadMatrix(bestProj->staticPointer, bestProj->isDoublePrecision, false, pMat)) {
+                const float am00 = std::abs(pMat.m[0][0]);
+                const float am11 = std::abs(pMat.m[1][1]);
+                const float asp = (am00 > 0.05f && am11 > 0.05f) ? (am11 / am00) : 0.0f;
+                const char* pCls = (asp >= 1.25f && asp <= 2.8f) ? "Widescreen-Proj" : "SquareOrOther-Proj";
+                LOG_INFO("[RAM-PROJ-DIAG] frame=%llu addr=%p m00=%.4f m11=%.4f m22=%.4f m23=%.4f m32=%.4f asp=%.3f score=%.2f class=%s",
+                         static_cast<unsigned long long>(m_trackerFrame), bestProj->staticPointer,
+                         pMat.m[0][0], pMat.m[1][1], pMat.m[2][2], pMat.m[2][3], pMat.m[3][2],
+                         asp, bestProj->temporalScore, pCls);
+            }
+        }
+    }
+
     if (bestPointer && bestMatches >= 2 && bestScore >= 2.75f) { // require >= 2 correlated matches (no static 0-match hijacks)
         if (m_lockedPointer != bestPointer) {
             // Only switch to a different pointer if we don't have a valid lock, or if the new candidate is exceptionally strong
@@ -440,8 +513,9 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
 
                         PointerChain chain;
                         chain.isDoublePrecision = m_candidates[m_lockedPointer].isDoublePrecision;
-                        if (SubsystemContext::Get().GetPointerChainResolver()->ResolveChain(m_lockedPointer, chain)) {
-                            SubsystemContext::Get().GetPointerChainResolver()->SaveCache(exeName, chain);
+                        if (auto* resolver = SubsystemContext::Get().GetPointerChainResolver();
+                            resolver && resolver->ResolveChain(m_lockedPointer, chain)) {
+                            resolver->SaveCache(exeName, chain);
                             m_cachedThisSession = true;
                         }
                     }
@@ -609,9 +683,11 @@ float CameraDeltaTracker::CalculateDelta(const Matrix4x4& m1, const Matrix4x4& m
 }
 
 void CameraDeltaTracker::UpdateCandidateMotion(DynamicCandidate& candidate, const Matrix4x4& currentMatrix, float inputMotionEnergy, uint64_t framesSinceLastPoll) {
+    ++candidate.observedPolls;
     if (!candidate.hasPrevious) {
         candidate.previousMatrix = currentMatrix;
         candidate.hasPrevious = true;
+        candidate.isLikelyUiOrtho = candidate.isViewMatrix && IsLikely2dUiOrthoTransform(currentMatrix);
         return;
     }
 
@@ -622,8 +698,25 @@ void CameraDeltaTracker::UpdateCandidateMotion(DynamicCandidate& candidate, cons
             rotDelta += std::abs(currentMatrix.m[r][c] - candidate.previousMatrix.m[r][c]);
         }
     }
+    const float transDelta =
+        std::abs(currentMatrix.m[3][0] - candidate.previousMatrix.m[3][0]) +
+        std::abs(currentMatrix.m[3][1] - candidate.previousMatrix.m[3][1]) +
+        std::abs(currentMatrix.m[3][2] - candidate.previousMatrix.m[3][2]);
     float fullDelta = CalculateDelta(candidate.previousMatrix, currentMatrix);
     candidate.previousMatrix = currentMatrix;
+    candidate.lastRotDelta = rotDelta;
+    candidate.lastTransDelta = transDelta;
+    if (rotDelta > 0.0002f || transDelta > 0.002f) {
+        ++candidate.changedPolls;
+    }
+
+    if (candidate.isViewMatrix && IsLikely2dUiOrthoTransform(currentMatrix)) {
+        candidate.isLikelyUiOrtho = true;
+        candidate.consecutiveMatches = 0;
+        candidate.temporalScore = (std::min)(candidate.temporalScore, 0.20f);
+        return;
+    }
+    candidate.isLikelyUiOrtho = false;
     
     bool hasPhysicalMotion = (inputMotionEnergy > 0.15f);
     const float pollScale = static_cast<float>((std::min<uint64_t>)(8ULL, (std::max<uint64_t>)(1ULL, framesSinceLastPoll)));

@@ -1081,6 +1081,9 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
             ...(baseProfile.thirdPersonObstructionCleared !== undefined
               ? { thirdPersonObstructionCleared: Boolean(baseProfile.thirdPersonObstructionCleared) }
               : (cur.thirdPersonObstructionCleared !== undefined ? { thirdPersonObstructionCleared: Boolean(cur.thirdPersonObstructionCleared) } : {})),
+            ...(baseProfile.readOnlyCameraDiscovery !== undefined
+              ? { readOnlyCameraDiscovery: Boolean(baseProfile.readOnlyCameraDiscovery) }
+              : (cur.readOnlyCameraDiscovery !== undefined ? { readOnlyCameraDiscovery: Boolean(cur.readOnlyCameraDiscovery) } : {})),
           };
         } catch {}
       }

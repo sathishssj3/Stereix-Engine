@@ -731,6 +731,7 @@ void FrameCoordinator::OnPresentBegin(const RenderFrameSnapshot &snapshot) {
           }
           sIn.profileAllowSyntheticFppViewmodel = activeCfg.allowSyntheticFppViewmodel;
           sIn.thirdPersonObstructionCleared = activeCfg.thirdPersonObstructionCleared;
+          sIn.readOnlyCameraDiscovery = activeCfg.readOnlyCameraDiscovery;
           sIn.hasValidProjectionMatrix = validProj;
           sIn.stereoSessionActive = xrReady && m_lastCompatibility.shouldAttemptStereo && bTel.depthVerifiedForStereo;
           sIn.pageScanActive = pageScanner ? pageScanner->IsScanActive() : false;

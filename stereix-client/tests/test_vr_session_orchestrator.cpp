@@ -272,5 +272,44 @@ TEST(VrSessionOrchestratorTest, F4NinePrerequisiteGateEnforcesEveryFailureCondit
     EXPECT_FALSE(orch.ShouldRenderCustomFppViewmodel());
 }
 
+TEST(VrSessionOrchestratorTest, ReadOnlyCameraDiscoveryBlocksAllWritesEvenWithAttachedBackendAndF5) {
+    auto viewHeap = std::make_unique<std::array<float, 16>>(MakeOrthonormalRowMajorView(12.0f));
+    const auto originalView = *viewHeap;
+
+    VrSessionOrchestrator orch;
+    PublishTestVrPose(orch);
+    orch.UpdateLockedCameraMemory(reinterpret_cast<uint8_t*>(viewHeap->data()), nullptr, false, true, true);
+    orch.CycleFirstPersonCamera(); // F5 -> CloseOverShoulder
+
+    SceneClassifierInputs in{};
+    in.draw3DCount = 64u;
+    in.depthClearCount = 1u;
+    in.hasValidCameraLock = true;
+    in.hasValidProjectionMatrix = true;
+    in.stereoSessionActive = true;
+    in.profileAllowSyntheticFppViewmodel = false;
+    in.thirdPersonObstructionCleared = false;
+    in.readOnlyCameraDiscovery = true;
+
+    HudLayerSettings hudIn{};
+    SceneClassifierOutput sceneOut{};
+    CinemaAnchorPose cinemaOut{};
+    HudLayerOutput hudOut{};
+    StereixStereoTier tierOut = STEREIX_STEREO_TIER_5_MONO_THEATER;
+
+    orch.UpdateFrame(0ULL, in, hudIn, "Auto", true, true, 16.0f / 9.0f, 2.5f, false,
+                     sceneOut, cinemaOut, hudOut, tierOut);
+
+    const auto snap = orch.GetTelemetrySnapshot();
+    EXPECT_EQ(snap.requestedFppPreset, FirstPersonPreset::CloseOverShoulder);
+    EXPECT_EQ(snap.effectiveFppPreset, FirstPersonPreset::OffThirdPerson);
+    EXPECT_EQ(snap.fppCameraState, FppCameraState::CAMERA_ATTACHED);
+    EXPECT_EQ(snap.fppCameraStateReason, "read_only_discovery_mode");
+    EXPECT_FALSE(snap.fppWriteAuthorized);
+    EXPECT_FALSE(snap.inGame6DofActive);
+    EXPECT_FALSE(snap.fppViewmodelActive);
+    EXPECT_EQ(*viewHeap, originalView);
+}
+
 } // namespace
 } // namespace vrinject

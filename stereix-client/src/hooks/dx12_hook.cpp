@@ -122,6 +122,19 @@ struct MappedUploadEntry {
 std::unordered_map<ID3D12Resource*, MappedUploadEntry> g_dx12MappedResources;
 std::recursive_mutex g_dx12MapMutex;
 
+static std::atomic<uint64_t> g_statMapCalls{0};
+static std::atomic<uint64_t> g_statMapTracked{0};
+static std::atomic<uint64_t> g_statMapSkippedReadback{0};
+static std::atomic<uint64_t> g_statMapSkippedSize{0};
+static std::atomic<uint64_t> g_statUnmapCalls{0};
+static std::atomic<uint64_t> g_statUnmapDirect{0};
+static std::atomic<uint64_t> g_statUnmapRange{0};
+static std::atomic<uint64_t> g_statUnmapMissed{0};
+static std::atomic<uint64_t> g_statRootCbvCalls{0};
+static std::atomic<uint64_t> g_statRootCbvMatched{0};
+static std::atomic<uint64_t> g_statRootCbvUnmatched{0};
+static std::atomic<uint64_t> g_statRootCbvSmallRem{0};
+
 static void EraseMappedResourceEntry(ID3D12Resource* res) {
     if (!res) return;
     std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
@@ -203,12 +216,15 @@ static bool TryExtractUploadBufferInfo(ID3D12Resource* pResource, uint64_t& outG
         D3D12_RESOURCE_DESC desc = pResource->GetDesc();
         // Support up to 64 MB persistently mapped upload ring heaps (RE Engine / UE5),
         // while excluding READBACK staging buffers that never carry GPU CBV transforms.
-        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            desc.Width >= 64ULL &&
-            desc.Width <= 64ULL * 1024ULL * 1024ULL) {
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            if (desc.Width < 64ULL || desc.Width > 64ULL * 1024ULL * 1024ULL) {
+                g_statMapSkippedSize.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
             D3D12_HEAP_PROPERTIES heapProps{};
             if (SUCCEEDED(pResource->GetHeapProperties(&heapProps, nullptr))) {
                 if (heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
+                    g_statMapSkippedReadback.fetch_add(1, std::memory_order_relaxed);
                     return false;
                 }
             }
@@ -223,9 +239,11 @@ static bool TryExtractUploadBufferInfo(ID3D12Resource* pResource, uint64_t& outG
 HRESULT __stdcall hkMap(ID3D12Resource* pResource, UINT Subresource, const D3D12_RANGE* pReadRange, void** ppData) {
     HRESULT hr = OriginalMap ? OriginalMap(pResource, Subresource, pReadRange, ppData) : E_FAIL;
     if (SUCCEEDED(hr) && Subresource == 0 && ppData && *ppData && vrinject::seh::IsValidMemoryPointer(pResource)) {
+        g_statMapCalls.fetch_add(1, std::memory_order_relaxed);
         uint64_t gpuVA = 0;
         size_t width = 0;
         if (TryExtractUploadBufferInfo(pResource, gpuVA, width)) {
+            g_statMapTracked.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
             if (g_dx12MappedResources.size() >= 2048) {
                 g_dx12MappedResources.erase(g_dx12MappedResources.begin());
@@ -249,20 +267,25 @@ static bool PopMappedResourceEntry(ID3D12Resource* pResource, MappedUploadEntry&
 
 void __stdcall hkUnmap(ID3D12Resource* pResource, UINT Subresource, const D3D12_RANGE* pWrittenRange) {
     if (Subresource == 0 && vrinject::seh::IsValidMemoryPointer(pResource)) {
+        g_statUnmapCalls.fetch_add(1, std::memory_order_relaxed);
         MappedUploadEntry entry{};
         if (PopMappedResourceEntry(pResource, entry) && entry.cpuPtr && entry.width >= 64) {
             if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
                 if (entry.width <= 16384) {
+                    g_statUnmapDirect.fetch_add(1, std::memory_order_relaxed);
                     scanner->ProcessConstantBuffer(entry.cpuPtr, entry.width, entry.gpuVA);
                 } else if (pWrittenRange && pWrittenRange->End > pWrittenRange->Begin && pWrittenRange->Begin < entry.width) {
                     const size_t beginOff = pWrittenRange->Begin;
                     const size_t maxRem = entry.width - beginOff;
                     const size_t span = (std::min)(maxRem, (std::min)(pWrittenRange->End - beginOff, static_cast<size_t>(16384)));
                     if (span >= 48) {
+                        g_statUnmapRange.fetch_add(1, std::memory_order_relaxed);
                         scanner->ProcessConstantBuffer(static_cast<uint8_t*>(entry.cpuPtr) + beginOff, span, entry.gpuVA + beginOff);
                     }
                 }
             }
+        } else {
+            g_statUnmapMissed.fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (OriginalUnmap) {
@@ -274,17 +297,20 @@ void __stdcall hkSetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList* pC
     // Phase B1 note: Descriptor-table, CopyBufferRegion, and ExecuteBundle hooks stay intentionally
     // disabled until heap/worker contention analysis proves safe against BUG-14 device removals.
     if (BufferLocation != 0) {
+        g_statRootCbvCalls.fetch_add(1, std::memory_order_relaxed);
         if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
             const bool hasLock = scanner->HasLockedCamera();
             if (!hasLock || scanner->IsLockedRange(BufferLocation, 48)) {
                 void* matchedCpu = nullptr;
                 size_t matchedSize = 0;
                 uint64_t matchedVA = 0;
+                bool matchedTrackedEntry = false;
                 {
                     std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
                     for (const auto& kv : g_dx12MappedResources) {
                         const auto& e = kv.second;
                         if (BufferLocation >= e.gpuVA && BufferLocation < (e.gpuVA + e.width)) {
+                            matchedTrackedEntry = true;
                             const size_t offset = static_cast<size_t>(BufferLocation - e.gpuVA);
                             const size_t rem = e.width - offset;
                             // Suballocate slices cleanly from large upload ring heaps without rejecting rem > 16 KB
@@ -292,13 +318,18 @@ void __stdcall hkSetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList* pC
                                 matchedCpu = static_cast<uint8_t*>(e.cpuPtr) + offset;
                                 matchedSize = (std::min)(rem, static_cast<size_t>(4096));
                                 matchedVA = BufferLocation;
+                            } else {
+                                g_statRootCbvSmallRem.fetch_add(1, std::memory_order_relaxed);
                             }
                             break;
                         }
                     }
                 }
                 if (matchedCpu) {
+                    g_statRootCbvMatched.fetch_add(1, std::memory_order_relaxed);
                     scanner->RecordBoundConstantBuffer(matchedCpu, matchedSize, matchedVA);
+                } else if (!matchedTrackedEntry) {
+                    g_statRootCbvUnmatched.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -421,7 +452,30 @@ HRESULT ProcessPresentDX12(SwapChainType* pSwapChain, OriginalFunc originalFunc,
         }
 
         static std::atomic<int> s_frameCount{0};
-        if (s_frameCount.fetch_add(1, std::memory_order_relaxed) % 600 == 599) {
+        const int fIdx = s_frameCount.fetch_add(1, std::memory_order_relaxed);
+        if (fIdx == 60 || (fIdx % 180) == 179) {
+            size_t mappedEntries = 0;
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+                mappedEntries = g_dx12MappedResources.size();
+            }
+            const auto cbvStats = GetCbvObservationStats();
+            LOG_INFO("[DX12-CBV-PATH] frame=%d mappedRes=%zu map(calls=%llu,tracked=%llu,rbSkip=%llu,szSkip=%llu) unmap(calls=%llu,dir=%llu,rng=%llu,miss=%llu) rootCbv(calls=%llu,match=%llu,unmatch=%llu,small=%llu)",
+                     fIdx, mappedEntries,
+                     static_cast<unsigned long long>(cbvStats.mapCalls),
+                     static_cast<unsigned long long>(cbvStats.mapTracked),
+                     static_cast<unsigned long long>(cbvStats.mapSkippedReadback),
+                     static_cast<unsigned long long>(cbvStats.mapSkippedSize),
+                     static_cast<unsigned long long>(cbvStats.unmapCalls),
+                     static_cast<unsigned long long>(cbvStats.unmapDirect),
+                     static_cast<unsigned long long>(cbvStats.unmapRange),
+                     static_cast<unsigned long long>(cbvStats.unmapMissed),
+                     static_cast<unsigned long long>(cbvStats.rootCbvCalls),
+                     static_cast<unsigned long long>(cbvStats.rootCbvMatched),
+                     static_cast<unsigned long long>(cbvStats.rootCbvUnmatched),
+                     static_cast<unsigned long long>(cbvStats.rootCbvSmallRem));
+        }
+        if (fIdx % 600 == 599) {
             VerifyHookIntegrityDX12();
         }
 
@@ -1491,6 +1545,23 @@ FrameDrawTelemetry ConsumeFrameDrawTelemetry() {
     t.depthClearCount = b.depthClearCount;
     t.enhancedBarriersObserved = b.enhancedBarriersObserved;
     return t;
+}
+
+CbvObservationStats GetCbvObservationStats() {
+    CbvObservationStats s{};
+    s.mapCalls = g_statMapCalls.load(std::memory_order_relaxed);
+    s.mapTracked = g_statMapTracked.load(std::memory_order_relaxed);
+    s.mapSkippedReadback = g_statMapSkippedReadback.load(std::memory_order_relaxed);
+    s.mapSkippedSize = g_statMapSkippedSize.load(std::memory_order_relaxed);
+    s.unmapCalls = g_statUnmapCalls.load(std::memory_order_relaxed);
+    s.unmapDirect = g_statUnmapDirect.load(std::memory_order_relaxed);
+    s.unmapRange = g_statUnmapRange.load(std::memory_order_relaxed);
+    s.unmapMissed = g_statUnmapMissed.load(std::memory_order_relaxed);
+    s.rootCbvCalls = g_statRootCbvCalls.load(std::memory_order_relaxed);
+    s.rootCbvMatched = g_statRootCbvMatched.load(std::memory_order_relaxed);
+    s.rootCbvUnmatched = g_statRootCbvUnmatched.load(std::memory_order_relaxed);
+    s.rootCbvSmallRem = g_statRootCbvSmallRem.load(std::memory_order_relaxed);
+    return s;
 }
 
 void ResetBarrierTracking() {

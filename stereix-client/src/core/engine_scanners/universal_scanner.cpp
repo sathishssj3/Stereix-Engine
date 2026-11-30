@@ -172,6 +172,7 @@ bool UniversalScanner::Initialize() {
     m_totalSlicesObserved = 0;
     m_slicesAnalyzed = 0;
     m_projSlicesDetected = 0;
+    m_bonePaletteRejections = 0;
     m_negativeCooldownHits = 0;
     m_lockedHasCrossSliceProj = false;
     m_lockedScore = 0.0f;
@@ -210,6 +211,7 @@ void UniversalScanner::Reset() {
     m_loggedOverrideEnabled = false;
     m_hasBaseline = false;
     m_hasObservedProj = false;
+    m_bonePaletteRejections = 0;
     m_lockedHasCrossSliceProj = false;
     m_lockedScore = 0.0f;
     m_lockedMotionMatches = 0;
@@ -261,15 +263,57 @@ void UniversalScanner::BeginFrame() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_unknownScansThisFrame = 0;
     ++m_frameCounter;
-    if ((m_frameCounter == 120ULL || (m_frameCounter % 600ULL) == 0ULL) && m_totalSlicesObserved > 0ULL && !m_hasLock) {
-        LOG_INFO("[CBV-DIAG] frame=%llu slicesObs=%llu analyzed=%llu projDetected=%llu negCooldown=%llu cands=%zu descTbl=%d copyBuf=%d",
+    if (m_initialized && (m_frameCounter == 60ULL || (m_frameCounter % 180ULL) == 0ULL)) {
+        LOG_INFO("[CBV-DIAG] frame=%llu slicesObs=%llu analyzed=%llu projDetected=%llu boneRej=%llu negCooldown=%llu cands=%zu hasLock=%d lockKey=0x%llX descTbl=%d copyBuf=%d",
                  static_cast<unsigned long long>(m_frameCounter),
                  static_cast<unsigned long long>(m_totalSlicesObserved),
                  static_cast<unsigned long long>(m_slicesAnalyzed),
                  static_cast<unsigned long long>(m_projSlicesDetected),
+                 static_cast<unsigned long long>(m_bonePaletteRejections),
                  static_cast<unsigned long long>(m_negativeCooldownHits),
                  m_candidateStats.size(),
+                 m_hasLock ? 1 : 0,
+                 static_cast<unsigned long long>(m_hasLock ? m_lockedLayout.bufferKey : 0ULL),
                  0, 0);
+
+        if (!m_candidateStats.empty()) {
+            std::vector<const CandidateMotion*> ranked;
+            ranked.reserve(m_candidateStats.size());
+            for (const auto& kv : m_candidateStats) {
+                ranked.push_back(&kv.second);
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const CandidateMotion* a, const CandidateMotion* b) {
+                return a->score > b->score;
+            });
+            const size_t limit = (std::min)(ranked.size(), static_cast<size_t>(3));
+            for (size_t r = 0; r < limit; ++r) {
+                const CandidateMotion* c = ranked[r];
+                const float aspect = (c->projM00 > 0.05f && std::fabs(c->projM11) > 0.05f)
+                    ? (std::fabs(c->projM11) / c->projM00)
+                    : 0.0f;
+                LOG_INFO("[CBV-CAND-DIAG] rank=%zu key=0x%llX off=+%u sz=%zu rm=%d c34=%d world=%d proj=%d cross=%d vp=%d m00=%.3f m11=%.3f asp=%.3f seen=%u chg=%u match=%u rotD=%.4f posD=%.4f t=(%.2f,%.2f,%.2f) score=%.2f",
+                         r + 1,
+                         static_cast<unsigned long long>(c->bufferKey),
+                         c->viewOffset,
+                         c->bufferSize,
+                         c->rowMajor ? 1 : 0,
+                         c->compact3x4 ? 1 : 0,
+                         c->isWorld ? 1 : 0,
+                         c->hasProj ? 1 : 0,
+                         c->hasCrossProj ? 1 : 0,
+                         c->hasViewProj ? 1 : 0,
+                         c->projM00,
+                         c->projM11,
+                         aspect,
+                         c->seenCount,
+                         c->changedCount,
+                         c->motionMatches,
+                         c->lastRotDelta,
+                         c->lastTransDelta,
+                         c->prevView[12], c->prevView[13], c->prevView[14],
+                         c->score);
+            }
+        }
     }
 }
 
@@ -406,6 +450,7 @@ bool UniversalScanner::AnalyzeBufferForCamera(
 
     // Reject bone skinning palettes / instance arrays (>= 6 rigid transforms without widescreen camera proj)
     if (rigidCount >= 6 && bestProjOff < 0) {
+        ++m_bonePaletteRejections;
         return false;
     }
     if (rigids.empty()) return false;
@@ -700,8 +745,28 @@ bool UniversalScanner::ProcessConstantBufferInternal(void* data, size_t size, ui
     }
     auto& st = m_candidateStats[candKey];
     ++st.seenCount;
+    st.bufferKey = effectiveKey;
+    st.bufferSize = windowSize;
+    st.viewOffset = layout.viewOffset;
+    st.rowMajor = layout.rowMajorInMemory;
+    st.compact3x4 = layout.isCompact3x4;
+    st.isWorld = layout.viewSlotIsWorld;
     st.hasProj = layout.hasProj;
+    st.hasCrossProj = (!layout.hasProj && layout.hasViewProj && m_hasObservedProj);
+    st.hasViewProj = layout.hasViewProj;
     st.hasPair = layout.hasWorld || layout.hasViewProj;
+    if (layout.hasProj) {
+        const int64_t pAbs = static_cast<int64_t>(layout.viewOffset) + layout.projOffset;
+        float pMat[16]{};
+        if (pAbs >= 0 && static_cast<size_t>(pAbs) + 64 <= windowSize &&
+            ReadCanonicalCBMatrix(static_cast<uint8_t*>(data) + pAbs, layout.rowMajorInMemory, false, pMat)) {
+            st.projM00 = pMat[0];
+            st.projM11 = pMat[5];
+        }
+    } else if (m_hasObservedProj) {
+        st.projM00 = m_lastObservedProj[0];
+        st.projM11 = m_lastObservedProj[5];
+    }
 
     if (!st.hasPrev) {
         std::memcpy(st.prevView, curMat, sizeof(curMat));
@@ -711,7 +776,15 @@ bool UniversalScanner::ProcessConstantBufferInternal(void* data, size_t size, ui
     }
 
     const float rDelta = RotDiff16(curMat, st.prevView);
+    const float tDelta = std::fabs(curMat[12] - st.prevView[12]) +
+                         std::fabs(curMat[13] - st.prevView[13]) +
+                         std::fabs(curMat[14] - st.prevView[14]);
     const float fDelta = MaxDiff16(curMat, st.prevView);
+    st.lastRotDelta = rDelta;
+    st.lastTransDelta = tDelta;
+    if (rDelta > 0.00015f || tDelta > 0.002f) {
+        ++st.changedCount;
+    }
     std::memcpy(st.prevView, curMat, sizeof(curMat));
 
     if (rDelta > 0.00015f && rDelta < 3.5f && fDelta < 25.0f) {
@@ -802,6 +875,7 @@ UniversalScanner::DiscoveryDiagnostics UniversalScanner::GetDiscoveryDiagnostics
     d.totalSlicesObserved = m_totalSlicesObserved;
     d.slicesAnalyzed = m_slicesAnalyzed;
     d.projSlicesDetected = m_projSlicesDetected;
+    d.bonePaletteRejections = m_bonePaletteRejections;
     d.negativeCooldownHits = m_negativeCooldownHits;
     d.candidateCount = m_candidateStats.size();
     d.hasLockedCamera = m_hasLock;
