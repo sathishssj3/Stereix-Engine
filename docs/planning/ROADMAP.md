@@ -1,4 +1,7 @@
 # NexVR Engine — Comprehensive Roadmap & Architecture Guide
+
+> **Superseded for active production architecture & phase order:** See [docs/production_framework.md](../production_framework.md) for the authoritative STEREIX Engine framework, safety/security gates, and validation-gated Phase 0–3 roadmap. (For validation pass/fail criteria, see [docs/guides/VALIDATION_CRITERIA.md](../guides/VALIDATION_CRITERIA.md).)
+
 **Universal Stereoscopic VR & 6DOF Motion Controller Injection Runtime**
 
 This document tracks all completed technical achievements and details the future engineering roadmap for transforming flat-screen PC games into native, first-person VR experiences with 6DOF motion controller weapon handling.

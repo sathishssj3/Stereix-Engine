@@ -62,9 +62,23 @@ yarn-error.log*
 # ── Environment & Secrets ────────────────────────────────────
 .env
 .env.*
+**/.env
+**/.env.*
+.dev.vars
+**/.dev.vars
 *.pem
 *.pfx
 *.cert
+*.key
+*.p12
+waitlist-subscribers.*
+**/waitlist-subscribers.*
+*.jks
+*.kdbx
+id_rsa*
+id_ed25519*
+*.secret*
+*.credentials*
 
 # ── macOS ────────────────────────────────────────────────────
 .DS_Store
@@ -167,3 +181,16 @@ data/
 slavingia-skills/
 open_presentation.bat
 agent/
+
+# ── Local Archive & Workspace Hygiene ───────────────────────────
+.local_archive/
+.agents/skills_archive/
+test-results-Debug-inspect/
+stereix_vulkan_pipeline_cache.bin
+dml_dispatch_trace.csv
+test_render.html
+create_*_banners.py
+job_*.log
+scratch_app_vid/
+unslop/
+marketing/

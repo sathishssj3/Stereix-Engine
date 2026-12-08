@@ -23,7 +23,7 @@ $binPath = (Resolve-Path ".\build\bin").Path
 Write-Host "`n[2/4] Target Process PID: $($proc.Id)"
 Write-Host "Injecting vrinject.dll via vr-inject-cli..."
 
-& ".\build\bin\vr-inject-cli.exe" --pid $proc.Id --dll "$dllPath" --copy-src "$binPath" --copy-dst "$binPath" --allow-unverified-hotfix
+& ".\build\bin\vr-inject-cli.exe" --pid $proc.Id --ack-untested
 $cliExitCode = $LASTEXITCODE
 Write-Host "CLI Injection Exit Code: $cliExitCode"
 

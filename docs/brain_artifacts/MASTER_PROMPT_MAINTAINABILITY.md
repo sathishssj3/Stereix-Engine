@@ -1,5 +1,7 @@
 # NexVR Engine — Master Execution Prompt: Scalability & Maintainability
 
+> **Superseded for active production architecture & phase order:** See [docs/production_framework.md](../production_framework.md) for the authoritative STEREIX Engine framework, safety/security gates, and validation-gated Phase 0–3 roadmap. (For validation pass/fail criteria, see [docs/guides/VALIDATION_CRITERIA.md](../guides/VALIDATION_CRITERIA.md).)
+
 **Purpose:** A self-contained brief. Paste into a fresh Claude Code session, or hand to a subagent, and it has everything needed to execute without re-deriving context.
 **Baseline measured:** 2026-08-16 23:15 IST, after the `src/rendering/{dx11,dx12,vulkan}/` + `src/heuristics/` reorganization.
 **Companion:** [`MASTER_PROMPT_TO_100.md`](./MASTER_PROMPT_TO_100.md) — scored against a rubric. This document is governed by a different question. See §7.

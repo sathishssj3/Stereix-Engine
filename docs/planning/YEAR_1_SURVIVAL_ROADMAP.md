@@ -1,4 +1,7 @@
 # NexVR Engine: The 1-Year Survival & Traction Roadmap
+
+> **Superseded for active production architecture & phase order:** See [docs/production_framework.md](../production_framework.md) for the authoritative STEREIX Engine framework, safety/security gates, and validation-gated Phase 0–3 roadmap. (For validation pass/fail criteria, see [docs/guides/VALIDATION_CRITERIA.md](../guides/VALIDATION_CRITERIA.md).)
+
 *Target: From Functional Beta (v0.1.96) to Cash-Flow Viability & Pre-Seed Valuation in 12 Months*
 
 ---

@@ -217,6 +217,11 @@ jobs:
       run: |
         ./scripts/check_coupling.ps1
 
+    - name: Run License Firewall & Profile Check
+      shell: pwsh
+      run: |
+        ./scripts/check_license_firewall.ps1
+
     - name: Run Tests
       shell: pwsh
       working-directory: build

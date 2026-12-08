@@ -1,5 +1,7 @@
 # NexVR Engine — Master Execution Prompt: 76 → 100
 
+> **Superseded for active production architecture & phase order:** See [docs/production_framework.md](../production_framework.md) for the authoritative STEREIX Engine framework, safety/security gates, and validation-gated Phase 0–3 roadmap. (For validation pass/fail criteria, see [docs/guides/VALIDATION_CRITERIA.md](../guides/VALIDATION_CRITERIA.md).)
+
 **Version 3.** Supersedes the 68- and 72-baseline editions.
 **Purpose:** A self-contained brief. Paste into a fresh Claude Code session, or hand to a subagent, and it has everything needed to execute without re-deriving context.
 **Baseline:** 76/100, measured 2026-08-17 00:30 IST.
