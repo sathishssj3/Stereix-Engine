@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Stereix Engine Developer Portal — API Keys, Quickstart &amp; Sandbox</title>
+<meta name="description" content="Stereix Engine Developer Portal: API keys and access tiers, quickstart guides in cURL, JavaScript, and Python, OpenAPI spec, and live interactive API sandbox.">
+<meta name="theme-color" content="#050506">
+<link rel="canonical" href="https://stereix-engine.pages.dev/developers">
+<link rel="service-desc" type="application/openapi+json" href="https://stereix-engine.pages.dev/openapi.json">
+<link rel="api-catalog" type="application/linkset+json" href="https://stereix-engine.pages.dev/.well-known/api-catalog">
+<link rel="alternate" type="text/plain" href="https://stereix-engine.pages.dev/llms.txt" title="LLMs.txt">
+
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png">
+<link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+
+<meta property="og:site_name" content="Stereix Engine">
+<meta property="og:title" content="Stereix Engine Developer Portal — API Keys, Quickstart &amp; Sandbox">
+<meta property="og:description" content="API keys, cURL/JS/Python quickstarts, OpenAPI 3.0.3 spec, and live interactive API sandbox for Stereix Engine.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://stereix-engine.pages.dev/developers">
+<meta property="og:image" content="https://stereix-engine.pages.dev/og-preview.jpg">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://stereix-engine.pages.dev/developers#page",
+      "url": "https://stereix-engine.pages.dev/developers",
+      "name": "Stereix Engine Developer Portal",
+      "description": "Developer portal featuring authentication & API keys, quickstart snippets, OpenAPI specification links, and an interactive REST sandbox.",
+      "isPartOf": { "@id": "https://stereix-engine.pages.dev/#website" },
+      "publisher": { "@id": "https://stereix-engine.pages.dev/#organization" }
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://stereix-engine.pages.dev/#organization",
+      "name": "Stereix Labs",
+      "alternateName": ["Mesmeran Lab", "Stereix Engine"],
+      "url": "https://stereix-engine.pages.dev/",
+      "logo": "https://stereix-engine.pages.dev/logo.png",
+      "email": "contact@mesmeran.com",
+      "address": {
+        "@type": "PostalAddress",
+        "addressLocality": "Bengaluru",
+        "addressRegion": "KA",
+        "addressCountry": "IN"
+      },
+      "contactPoint": [
+        {
+          "@type": "ContactPoint",
+          "contactType": "customer support",
+          "email": "contact@mesmeran.com",
+          "url": "https://stereix-engine.pages.dev/contact",
+          "availableLanguage": ["English"]
+        }
+      ]
+    }
+  ]
+}
+</script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+
+<style>
+:root {
+  --void: #050506;
+  --panel: #0C0C0F;
+  --panel-2: #111116;
+  --edge: rgba(255, 255, 255, 0.08);
+  --red: #DC143C;
+  --white: #F2F2F3;
+  --muted: #8E8E96;
+  --display: 'Chakra Petch', system-ui, sans-serif;
+  --body: 'Inter', system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --gutter: clamp(1.25rem, 5vw, 5rem);
+  --maxw: 1120px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; overflow-x: hidden; }
+body {
+  margin: 0; background: var(--void); color: var(--white); font-family: var(--body);
+  font-size: 1.025rem; line-height: 1.7; -webkit-font-smoothing: antialiased;
+  min-height: 100vh; display: flex; flex-direction: column;
+}
+a { color: inherit; text-decoration: none; }
+code { font-family: var(--mono); font-size: 0.88em; color: var(--white); background: rgba(255, 255, 255, 0.06); padding: 0.14rem 0.4rem; border-radius: 3px; }
+pre {
+  margin: 0.85rem 0 0; padding: 1rem 1.15rem; background: #070709; border: 1px solid var(--edge);
+  border-radius: 4px; overflow-x: auto; font-family: var(--mono); font-size: 0.82rem; line-height: 1.55; color: #D4D4DC;
+}
+pre code { background: none; padding: 0; font-size: inherit; }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; border-radius: 2px; }
+
+.nav { position: sticky; top: 0; z-index: 60; padding: 0.75rem 1rem 0; }
+.nav-in {
+  display: flex; align-items: center; justify-content: space-between; gap: 1.5rem;
+  height: 3.85rem; max-width: 1200px; margin-inline: auto; padding-inline: 1.5rem;
+  border-radius: 10px; background: rgba(8, 8, 12, 0.82);
+  backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.brand { font-family: var(--display); font-weight: 800; letter-spacing: 0.08em; font-size: 1rem; text-transform: uppercase; display: inline-flex; align-items: center; gap: 0.55rem; }
+.nav-links { display: flex; gap: 1.35rem; list-style: none; margin: 0; padding: 0; }
+.nav-links a { font-family: var(--display); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); transition: color 0.2s; }
+.nav-links a:hover, .nav-links a[aria-current="page"] { color: var(--white); }
+.nav-links a[aria-current="page"] { border-bottom: 1px solid var(--red); padding-bottom: 0.2rem; }
+.btn {
+  font-family: var(--display); font-weight: 600; font-size: 0.75rem; letter-spacing: 0.1em;
+  text-transform: uppercase; padding: 0.58rem 1.15rem; border-radius: 3px;
+  border: 1px solid var(--red); background: var(--red); color: #fff; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+}
+.btn-outline { background: transparent; border-color: var(--edge); color: var(--white); }
+.btn-outline:hover { border-color: var(--red); }
+
+main { flex: 1; }
+.wrap { width: 100%; max-width: var(--maxw); margin-inline: auto; padding: clamp(2.75rem, 6vw, 4.75rem) var(--gutter); }
+.eyebrow {
+  font-family: var(--display); font-size: 0.7rem; font-weight: 600; letter-spacing: 0.22em;
+  text-transform: uppercase; color: var(--muted); display: flex; align-items: center; gap: 0.7rem; margin: 0 0 1.2rem;
+}
+.eyebrow::before { content: ""; width: 1.75rem; height: 1px; background: var(--red); }
+h1 { font-family: var(--display); font-weight: 700; font-size: clamp(2.1rem, 5vw, 3.5rem); line-height: 1.04; letter-spacing: -0.025em; margin: 0 0 1.25rem; }
+.lede { color: var(--muted); font-size: clamp(1rem, 1.3vw, 1.15rem); max-width: 68ch; margin: 0 0 2rem; }
+h2 { font-family: var(--display); font-weight: 700; font-size: clamp(1.35rem, 2.5vw, 1.85rem); margin: 2.75rem 0 0.9rem; letter-spacing: -0.015em; }
+h3 { font-family: var(--display); font-weight: 600; font-size: 1.05rem; margin: 0 0 0.5rem; color: var(--white); }
+p { color: var(--muted); max-width: 72ch; margin: 0 0 1rem; }
+.action-row { display: flex; flex-wrap: wrap; gap: 0.8rem; margin-bottom: 2.5rem; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--edge); border: 1px solid var(--edge); margin: 1.4rem 0 2rem; }
+.card { background: var(--panel); padding: clamp(1.35rem, 3vw, 1.85rem); }
+.card p:last-child { margin-bottom: 0; }
+.inline-link { color: var(--white); text-decoration: underline; text-underline-offset: 3px; }
+.inline-link:hover { color: var(--red); }
+
+.sandbox {
+  background: var(--panel); border: 1px solid var(--edge); border-radius: 4px; padding: clamp(1.35rem, 3vw, 2rem); margin: 1.25rem 0 2rem;
+}
+.sandbox-controls { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+.sandbox-select, .sandbox-input {
+  background: #070709; color: var(--white); border: 1px solid var(--edge); border-radius: 3px;
+  padding: 0.6rem 0.85rem; font-family: var(--mono); font-size: 0.84rem;
+}
+.sandbox-input { flex: 1; min-width: 240px; }
+.sandbox-meta {
+  display: flex; justify-content: space-between; align-items: center; margin-top: 1rem;
+  font-family: var(--mono); font-size: 0.78rem; color: var(--muted);
+}
+
+.foot { border-top: 1px solid var(--edge); padding: 2rem var(--gutter); background: rgba(8, 8, 11, 0.85); }
+.foot-in { max-width: var(--maxw); margin-inline: auto; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; font-size: 0.82rem; color: var(--muted); }
+.foot-links { display: flex; flex-wrap: wrap; gap: 1.25rem; }
+.foot-links a:hover { color: var(--white); }
+@media (max-width: 760px) {
+  .grid { grid-template-columns: 1fr; }
+  .nav-links { display: none; }
+}
+</style>
+</head>
+<body>
+
+<nav class="nav" aria-label="Primary Navigation">
+  <div class="nav-in">
+    <a class="brand" href="/">
+      <img src="/stereix_blades_crimson.png" alt="" width="20" height="20">
+      <span>STEREIX&nbsp;ENGINE</span>
+    </a>
+    <ul class="nav-links">
+      <li><a href="/">Engine</a></li>
+      <li><a href="/docs">Docs</a></li>
+      <li><a href="/developers" aria-current="page">Developers</a></li>
+      <li><a href="/cli">CLI</a></li>
+      <li><a href="/about">About</a></li>
+      <li><a href="/contact">Contact</a></li>
+    </ul>
+    <a class="btn" href="/#waitForm">Notify me</a>
+  </div>
+</nav>
+
+<main>
+  <div class="wrap">
+    <p class="eyebrow">REST API · OpenAPI 3.0.3 · Live Sandbox</p>
+    <h1>Stereix Engine Developer Portal</h1>
+    <p class="lede">
+      Integrate with Stereix Engine programmatically: query curated DirectX 11, DirectX 12, and Vulkan VR profiles, check anti-cheat compatibility tiers, fetch signed binary SHA-256 hashes, or connect AI agents via OpenAPI 3.0.3.
+    </p>
+
+    <div class="action-row">
+      <a class="btn" href="/docs">Read API Documentation</a>
+      <a class="btn btn-outline" href="/openapi.json">OpenAPI 3.0.3 Spec (JSON)</a>
+      <a class="btn btn-outline" href="/.well-known/api-catalog">RFC 9727 API Catalog</a>
+      <a class="btn btn-outline" href="/cli">CLI &amp; Automation Guide</a>
+    </div>
+
+    <h2>Authentication &amp; API Keys</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Public Read API (Zero API Key Required)</h3>
+        <p>
+          All discovery, profile, compatibility, and release endpoints under <code>/api</code> and <code>/api/v1/*</code> are open, CORS-enabled (<code>Access-Control-Allow-Origin: *</code>), require no API key, and return standard <code>RateLimit</code>, <code>RateLimit-Policy</code>, <code>X-RateLimit-*</code>, and <code>API-Version</code> headers. See our <a class="inline-link" href="/docs#deprecation">Versioning &amp; Deprecation Policy</a>.
+        </p>
+      </div>
+      <div class="card">
+        <h3>Partner API Keys &amp; Telemetry Access</h3>
+        <p>
+          Diagnostic reporting reads (<code>GET /api/report</code>) and studio/OEM integrations authenticate with an API key passed via <code>Authorization: Bearer &lt;key&gt;</code> or <code>X-Admin-Key: &lt;key&gt;</code>. Request a scoped partner API key by emailing <a class="inline-link" href="mailto:contact@mesmeran.com">contact@mesmeran.com</a>.
+        </p>
+      </div>
+    </div>
+
+    <h2>Quickstart Guides</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>cURL</h3>
+        <p>Query DX12 VR game profiles or verify single-player compatibility directly from the terminal.</p>
+        <pre><code>curl -sS "https://stereix-engine.pages.dev/api/v1/profiles?api=DX12"
+curl -sS "https://stereix-engine.pages.dev/api/v1/compatibility?game=Cyberpunk%202077&amp;api=DX12"</code></pre>
+      </div>
+      <div class="card">
+        <h3>JavaScript / TypeScript</h3>
+        <p>Fetch live status and a Steam App ID profile using native Fetch in Node.js 20+ or browsers.</p>
+        <pre><code>const res = await fetch("https://stereix-engine.pages.dev/api/v1/profiles/1091500");
+const { profile } = await res.json();
+console.log(profile.name, profile.api, profile.reverseZ);</code></pre>
+      </div>
+      <div class="card">
+        <h3>Python</h3>
+        <p>Inspect compatibility and release SHA-256 verification digests with <code>requests</code> or <code>urllib</code>.</p>
+        <pre><code>import requests
+r = requests.get("https://stereix-engine.pages.dev/api/v1/releases/latest", timeout=10)
+print(r.json()["engineVersion"], r.json()["hashes"]["vrinject.dll"])</code></pre>
+      </div>
+      <div class="card">
+        <h3>AI Agents &amp; Tool Calling</h3>
+        <p>Load <a class="inline-link" href="/openapi.json">/openapi.json</a> into OpenAI, Anthropic, or Gemini tool schemas. Every operation defines a unique <code>operationId</code> (e.g. <code>listGameProfiles</code>, <code>checkGameCompatibility</code>) and structured JSON errors.</p>
+        <pre><code>curl -sS https://stereix-engine.pages.dev/.well-known/api-catalog</code></pre>
+      </div>
+    </div>
+
+    <h2>Interactive API Sandbox</h2>
+    <p>
+      Test live production endpoints directly from your browser without creating an account or configuring an API key.
+    </p>
+    <div class="sandbox" id="apiSandbox">
+      <div class="sandbox-controls">
+        <label for="sandboxPreset" class="sr-only" style="position:absolute;left:-9999px">Select preset endpoint</label>
+        <select id="sandboxPreset" class="sandbox-select">
+          <option value="/api/v1/status">GET /api/v1/status</option>
+          <option value="/api/v1/profiles?api=DX12">GET /api/v1/profiles?api=DX12</option>
+          <option value="/api/v1/profiles/1091500">GET /api/v1/profiles/1091500</option>
+          <option value="/api/v1/compatibility?game=Cyberpunk%202077&amp;api=DX12">GET /api/v1/compatibility (Tier 1)</option>
+          <option value="/api/v1/compatibility?game=Valorant&amp;antiCheat=vanguard">GET /api/v1/compatibility (Tier 3 Refused)</option>
+          <option value="/api/v1/releases/latest">GET /api/v1/releases/latest</option>
+          <option value="/api/v1/profiles/nonexistent">GET /api/v1/profiles/nonexistent (404 JSON Error)</option>
+        </select>
+        <label for="sandboxPath" class="sr-only" style="position:absolute;left:-9999px">Request path</label>
+        <input id="sandboxPath" class="sandbox-input" type="text" value="/api/v1/status">
+        <button id="sandboxRun" type="button" class="btn">Send Live Request</button>
+      </div>
+      <div class="sandbox-meta">
+        <span>Status: <strong id="sandboxStatus" style="color:var(--white)">Sample Response (200 OK)</strong></span>
+        <span>Docs: <a class="inline-link" href="/docs#endpoints">/docs#endpoints</a></span>
+      </div>
+      <pre id="sandboxOutput"><code>{
+  "ok": true,
+  "service": "stereix-engine-api",
+  "apiVersion": "v1",
+  "engineVersion": "0.1.154",
+  "supportedApis": ["DX11", "DX12", "Vulkan"],
+  "profileCount": 12
+}</code></pre>
+    </div>
+
+    <h2>Machine-Readable Resources</h2>
+    <p>
+      Explore the full <a class="inline-link" href="/docs">Stereix Engine API Documentation</a>, inspect the <a class="inline-link" href="/openapi.json">OpenAPI 3.0.3 specification</a>, check the <a class="inline-link" href="/cli">CLI reference</a>, or browse source code and release artifacts on <a class="inline-link" href="https://github.com/sathishssj3/Stereix-Engine">GitHub</a>.
+    </p>
+  </div>
+</main>
+
+<footer class="foot">
+  <div class="foot-in">
+    <span>© 2026 Stereix Labs (Mesmeran Lab) · Bengaluru, India</span>
+    <div class="foot-links">
+      <a href="/">Home</a>
+      <a href="/docs">API Docs</a>
+      <a href="/developers">Developer Portal</a>
+      <a href="/cli">CLI</a>
+      <a href="/openapi.json">OpenAPI</a>
+      <a href="/about">About</a>
+      <a href="/contact">Contact</a>
+      <a href="/privacy">Privacy</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  const preset = document.getElementById('sandboxPreset');
+  const pathInput = document.getElementById('sandboxPath');
+  const runBtn = document.getElementById('sandboxRun');
+  const statusEl = document.getElementById('sandboxStatus');
+  const outputEl = document.getElementById('sandboxOutput');
+
+  if (!preset || !pathInput || !runBtn || !statusEl || !outputEl) return;
+
+  const run = async () => {
+    const raw = pathInput.value.trim();
+    if (!raw.startsWith('/api')) {
+      statusEl.textContent = 'Client Validation Error';
+      outputEl.textContent = JSON.stringify(
+        { error: 'Path must start with /api', hint: 'Try /api/v1/status or /api/v1/profiles' },
+        null,
+        2
+      );
+      return;
+    }
+    statusEl.textContent = 'Requesting...';
+    try {
+      const res = await fetch(raw, { headers: { Accept: 'application/json' } });
+      const text = await res.text();
+      statusEl.textContent = `${res.status} ${res.statusText}`;
+      try {
+        outputEl.textContent = JSON.stringify(JSON.parse(text), null, 2);
+      } catch {
+        outputEl.textContent = text;
+      }
+    } catch (err) {
+      statusEl.textContent = 'Network Error';
+      outputEl.textContent = String(err);
+    }
+  };
+
+  preset.addEventListener('change', () => {
+    pathInput.value = preset.value;
+    run();
+  });
+  runBtn.addEventListener('click', run);
+})();
+</script>
+
+</body>
+</html>

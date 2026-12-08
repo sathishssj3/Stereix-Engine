@@ -22,3 +22,42 @@
 
 /*.ico
   Cache-Control: public, max-age=31536000, immutable
+
+/
+  Vary: Accept
+
+/about
+  Vary: Accept
+
+/contact
+  Vary: Accept
+
+/privacy
+  Vary: Accept
+
+/docs
+  Vary: Accept
+
+/developers
+  Vary: Accept
+
+/cli
+  Vary: Accept
+
+/openapi.json
+  Content-Type: application/openapi+json; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600
+
+/.well-known/api-catalog
+  Content-Type: application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600
+
+/llms.txt
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=3600
+
+/agents.md
+  Content-Type: text/markdown; charset=utf-8
+  Cache-Control: public, max-age=3600

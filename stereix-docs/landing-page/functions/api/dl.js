@@ -14,6 +14,14 @@
  */
 
 import { record } from '../_lib/analytics.js';
+import {
+  API_VERSION,
+  PUBLIC_RATE_LIMIT,
+  apiError,
+  apiOptions,
+  buildRateLimitHeaders,
+  methodNotAllowed,
+} from '../_lib/api-response.js';
 
 const REPO = 'https://github.com/sathishssj3/Stereix-Engine-Releases';
 
@@ -25,13 +33,22 @@ const TARGETS = {
 };
 
 export async function onRequest({ request, env, waitUntil }) {
+  if (request.method === 'OPTIONS') return apiOptions('GET, HEAD, OPTIONS');
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return methodNotAllowed(['GET', 'HEAD', 'OPTIONS'], request.method);
+  }
+
   const to = new URL(request.url).searchParams.get('to') || 'installer';
   const dest = TARGETS[to];
 
   if (!dest) {
-    return new Response('Unknown download target.', {
+    return apiError({
       status: 400,
-      headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' },
+      code: 'INVALID_DOWNLOAD_TARGET',
+      message: 'Unknown download target.',
+      hint: 'Pass ?to=installer, ?to=portable, ?to=releases, or ?to=repo.',
+      details: { parameter: 'to', allowed: Object.keys(TARGETS) },
+      method: request.method,
     });
   }
 
@@ -49,6 +66,8 @@ export async function onRequest({ request, env, waitUntil }) {
       'cache-control': 'no-store, no-cache, must-revalidate',
       // Don't leak the landing page URL onward to GitHub.
       'referrer-policy': 'no-referrer',
+      'API-Version': API_VERSION,
+      ...buildRateLimitHeaders(PUBLIC_RATE_LIMIT),
     },
   });
 }

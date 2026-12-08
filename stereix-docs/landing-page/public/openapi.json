@@ -1,0 +1,750 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Stereix Engine API",
+    "version": "1.0.0",
+    "description": "Public REST API for Stereix Engine — universal 1-click OpenXR VR injector for Windows PC games. Provides live engine status, curated DirectX 11/12 and Vulkan game profiles, compatibility & anti-cheat tier checks, release artifact hashes, installer redirects, and early-access waitlist enrollment. Rate Limiting: Every response includes IETF RateLimit, RateLimit-Policy, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, and API-Version headers (and Retry-After on 429). Versioning & Deprecation Policy: Versioned routes use /api/v1/. Breaking changes ship only under a new major prefix (/api/v2/) with at least 180 days notice via RFC 9745 Deprecation, RFC 8594 Sunset, Link rel=successor-version headers, and OpenAPI deprecated=true (https://stereix-engine.pages.dev/docs#deprecation).",
+    "contact": {
+      "name": "Stereix Labs (Mesmeran Lab)",
+      "url": "https://stereix-engine.pages.dev/contact",
+      "email": "contact@mesmeran.com"
+    },
+    "license": {
+      "name": "Stereix Engine Repository",
+      "url": "https://github.com/sathishssj3/Stereix-Engine"
+    }
+  },
+  "externalDocs": {
+    "description": "Stereix Engine API Documentation & Developer Portal",
+    "url": "https://stereix-engine.pages.dev/docs"
+  },
+  "servers": [
+    {
+      "url": "https://stereix-engine.pages.dev",
+      "description": "Production Cloudflare Pages deployment"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Discovery",
+      "description": "API root index and health/capability status endpoints."
+    },
+    {
+      "name": "Profiles",
+      "description": "Curated VR game injection profiles and rendering flags."
+    },
+    {
+      "name": "Compatibility",
+      "description": "Graphics API support and single-player anti-cheat tier checks."
+    },
+    {
+      "name": "Releases",
+      "description": "Engine versions, SHA-256 verification hashes, and downloads."
+    },
+    {
+      "name": "Waitlist",
+      "description": "Early-access waitlist enrollment."
+    }
+  ],
+  "paths": {
+    "/api": {
+      "get": {
+        "operationId": "getApiIndex",
+        "tags": ["Discovery"],
+        "summary": "Get API discovery index",
+        "description": "Returns top-level service metadata and links to the OpenAPI specification, RFC 9727 API catalog, documentation, developer portal, CLI guide, and available REST endpoints. No authentication required; public Cloudflare edge caching (5 minutes).",
+        "responses": {
+          "200": {
+            "description": "API discovery metadata and endpoint list.",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiIndexResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "operationId": "getApiStatus",
+        "tags": ["Discovery"],
+        "summary": "Get live API and engine capability status",
+        "description": "Returns live service health, active engine version, supported graphics backends (DX11, DX12, Vulkan), supported OpenXR runtimes, and curated profile count. No authentication required; responses are uncached (Cache-Control: no-store).",
+        "responses": {
+          "200": {
+            "description": "Live status and capability metadata.",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiStatusResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/profiles": {
+      "get": {
+        "operationId": "listGameProfiles",
+        "tags": ["Profiles"],
+        "summary": "List and filter curated VR game profiles",
+        "description": "Returns curated Stereix Engine VR profiles with rendering flags (reverseZ, rowMajorMatrices, srgbCorrection, depthSubmission). Supports filtering by graphics API, engine family, search query, and result limit. No authentication required; cached 5 minutes.",
+        "parameters": [
+          {
+            "name": "api",
+            "in": "query",
+            "required": false,
+            "description": "Filter profiles by graphics API.",
+            "schema": {
+              "type": "string",
+              "enum": ["DX11", "DX12", "Vulkan"]
+            },
+            "example": "DX12"
+          },
+          {
+            "name": "engine",
+            "in": "query",
+            "required": false,
+            "description": "Filter profiles by game engine family.",
+            "schema": {
+              "type": "string",
+              "enum": ["UnrealEngine4", "UnrealEngine5", "Unity", "Generic"]
+            },
+            "example": "UnrealEngine5"
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Case-insensitive substring match against game title, slug, or Steam App ID.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "example": "elden"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of profiles to return (integer between 1 and 50).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "example": 6
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered list of curated game profiles.",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ProfileListResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter (such as unsupported api, engine, or out-of-range limit).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/profiles/{id}": {
+      "get": {
+        "operationId": "getGameProfile",
+        "tags": ["Profiles"],
+        "summary": "Get a single curated game profile",
+        "description": "Looks up a curated Stereix Engine VR profile by Steam App ID (e.g. 1091500), URL slug (e.g. cyberpunk-2077), filename slug, or exact game name. No authentication required; cached 5 minutes.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Steam App ID, profile slug, or exact game title.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "example": "1091500"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching curated game profile and download URL.",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ProfileDetailResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "No curated profile matched the provided identifier.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/compatibility": {
+      "get": {
+        "operationId": "checkGameCompatibility",
+        "tags": ["Compatibility"],
+        "summary": "Check VR injection compatibility and anti-cheat tier",
+        "description": "Evaluates whether a PC game and graphics API configuration is compatible with Stereix Engine under its single-player safety policy (Tier 1 supported, Tier 2 offline only, Tier 3 active anti-cheat refused, or unsupported graphics API). No authentication required.",
+        "parameters": [
+          {
+            "name": "game",
+            "in": "query",
+            "required": false,
+            "description": "Game title, Steam App ID, or profile slug to evaluate.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "example": "Cyberpunk 2077"
+          },
+          {
+            "name": "api",
+            "in": "query",
+            "required": false,
+            "description": "Graphics API used by the title.",
+            "schema": {
+              "type": "string",
+              "enum": ["DX11", "DX12", "Vulkan", "OpenGL", "Metal"]
+            },
+            "example": "DX12"
+          },
+          {
+            "name": "antiCheat",
+            "in": "query",
+            "required": false,
+            "description": "Anti-cheat posture of the game session.",
+            "schema": {
+              "type": "string",
+              "enum": ["none", "offline", "vanguard", "battleye", "ricochet", "eac", "kernel"],
+              "default": "none"
+            },
+            "example": "none"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Compatibility verdict, safety tier, matched profile (if any), and runtime requirements.",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CompatibilityResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid api or antiCheat parameter value.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/releases/latest": {
+      "get": {
+        "operationId": "getLatestRelease",
+        "tags": ["Releases"],
+        "summary": "Get latest engine release metadata and SHA-256 hashes",
+        "description": "Returns the latest Stereix Engine release version, build date, SHA-256 hashes for vrinject.dll and vr-inject-cli.exe, profile/shader counts, and download endpoints. No authentication required; cached 5 minutes.",
+        "responses": {
+          "200": {
+            "description": "Latest release metadata, binary SHA-256 digests, and download URLs.",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReleaseResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/waitlist": {
+      "post": {
+        "operationId": "joinWaitlist",
+        "tags": ["Waitlist"],
+        "summary": "Enroll an email address on the early-access waitlist",
+        "description": "Submits an email address for early-access launch notifications stored in Cloudflare KV. No API key required. Payload must be a JSON object <= 1024 bytes. Rate-limited to 5 submissions per IP address per hour.",
+        "requestBody": {
+          "required": true,
+          "description": "Email signup payload.",
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WaitlistRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Waitlist enrollment accepted.",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WaitlistResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON or invalid email address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed (use POST).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 1024-byte limit.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-IP rate limit exceeded (5 signups per hour).",
+            "headers": {
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" },
+              "Retry-After": { "$ref": "#/components/headers/Retry-After" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "503": {
+            "description": "Waitlist KV storage binding unavailable.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl": {
+      "get": {
+        "operationId": "getDownloadRedirect",
+        "tags": ["Releases"],
+        "summary": "Redirect to Stereix Engine installer or release artifacts",
+        "description": "Counts download intent anonymously and responds with a 302 redirect to the selected GitHub release destination. Only allowlisted target names are accepted to prevent open redirects. No authentication required.",
+        "parameters": [
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Allowlisted download target key.",
+            "schema": {
+              "type": "string",
+              "enum": ["installer", "portable", "releases", "repo"],
+              "default": "installer"
+            },
+            "example": "installer"
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to the resolved GitHub Releases URL in the Location header.",
+            "headers": {
+              "Location": {
+                "description": "Target GitHub release URL.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              },
+              "API-Version": { "$ref": "#/components/headers/API-Version" },
+              "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+              "RateLimit-Policy": { "$ref": "#/components/headers/RateLimit-Policy" },
+              "X-RateLimit-Limit": { "$ref": "#/components/headers/X-RateLimit-Limit" },
+              "X-RateLimit-Remaining": { "$ref": "#/components/headers/X-RateLimit-Remaining" },
+              "X-RateLimit-Reset": { "$ref": "#/components/headers/X-RateLimit-Reset" }
+            }
+          },
+          "400": {
+            "description": "Unknown download target parameter.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "HTTP method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "headers": {
+      "API-Version": {
+        "description": "Semantic version of the Stereix Engine REST API implementation.",
+        "schema": { "type": "string", "example": "1.0.0" }
+      },
+      "RateLimit": {
+        "description": "IETF draft-ietf-httpapi-ratelimit-headers remaining quota and reset window.",
+        "schema": { "type": "string", "example": "\"public-read\";r=119;t=60" }
+      },
+      "RateLimit-Policy": {
+        "description": "IETF draft-ietf-httpapi-ratelimit-headers quota policy and time window.",
+        "schema": { "type": "string", "example": "\"public-read\";q=120;w=60" }
+      },
+      "X-RateLimit-Limit": {
+        "description": "Maximum requests permitted in the current rate-limit window.",
+        "schema": { "type": "integer", "example": 120 }
+      },
+      "X-RateLimit-Remaining": {
+        "description": "Remaining requests available in the current rate-limit window.",
+        "schema": { "type": "integer", "example": 119 }
+      },
+      "X-RateLimit-Reset": {
+        "description": "Seconds until the current rate-limit window resets.",
+        "schema": { "type": "integer", "example": 60 }
+      },
+      "Retry-After": {
+        "description": "Seconds an agent must wait before retrying after a 429 rate-limit response.",
+        "schema": { "type": "integer", "example": 3600 }
+      }
+    },
+    "schemas": {
+      "EndpointLink": {
+        "type": "object",
+        "required": ["method", "path", "operationId", "summary"],
+        "properties": {
+          "method": { "type": "string", "example": "GET" },
+          "path": { "type": "string", "example": "/api/v1/status" },
+          "operationId": { "type": "string", "example": "getApiStatus" },
+          "summary": { "type": "string" }
+        }
+      },
+      "ApiIndexResponse": {
+        "type": "object",
+        "required": ["service", "version", "engineVersion", "openapi", "apiCatalog", "docs", "developers", "cli", "endpoints"],
+        "properties": {
+          "service": { "type": "string", "example": "Stereix Engine Public API" },
+          "version": { "type": "string", "example": "1.0.0" },
+          "engineVersion": { "type": "string", "example": "0.1.154" },
+          "authentication": { "type": "string" },
+          "openapi": { "type": "string", "format": "uri" },
+          "apiCatalog": { "type": "string", "format": "uri" },
+          "docs": { "type": "string", "format": "uri" },
+          "developers": { "type": "string", "format": "uri" },
+          "cli": { "type": "string", "format": "uri" },
+          "endpoints": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/EndpointLink" }
+          }
+        }
+      },
+      "ApiStatusResponse": {
+        "type": "object",
+        "required": ["ok", "service", "apiVersion", "engineVersion", "buildDate", "supportedApis", "supportedEngines", "supportedRuntimes", "profileCount", "shaderCount", "openapi", "docs", "timestamp"],
+        "properties": {
+          "ok": { "type": "boolean", "example": true },
+          "service": { "type": "string", "example": "stereix-engine-api" },
+          "apiVersion": { "type": "string", "example": "v1" },
+          "engineVersion": { "type": "string", "example": "0.1.154" },
+          "buildDate": { "type": "string", "format": "date", "example": "2026-12-02" },
+          "supportedApis": { "type": "array", "items": { "type": "string" } },
+          "supportedEngines": { "type": "array", "items": { "type": "string" } },
+          "supportedRuntimes": { "type": "array", "items": { "type": "string" } },
+          "profileCount": { "type": "integer", "example": 12 },
+          "shaderCount": { "type": "integer", "example": 11 },
+          "openapi": { "type": "string", "format": "uri" },
+          "docs": { "type": "string", "format": "uri" },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "GameProfile": {
+        "type": "object",
+        "required": ["id", "slug", "file", "name", "engine", "api", "reverseZ", "rowMajorMatrices", "matrixPrecision", "srgbCorrection", "depthSubmission", "downloadUrl"],
+        "properties": {
+          "id": { "type": "string", "example": "1091500" },
+          "slug": { "type": "string", "example": "cyberpunk-2077" },
+          "file": { "type": "string", "example": "1091500_cyberpunk_2077.json" },
+          "name": { "type": "string", "example": "Cyberpunk 2077" },
+          "engine": { "type": "string", "enum": ["UnrealEngine4", "UnrealEngine5", "Unity", "Generic"] },
+          "api": { "type": "string", "enum": ["DX11", "DX12", "Vulkan"] },
+          "reverseZ": { "type": "boolean" },
+          "rowMajorMatrices": { "type": "boolean" },
+          "matrixPrecision": { "type": "string", "enum": ["Float32", "Double64", "Auto"] },
+          "motionAimSensitivity": { "type": "number" },
+          "useRecommendedResolution": { "type": "boolean" },
+          "srgbCorrection": { "type": "boolean" },
+          "depthSubmission": { "type": "boolean" },
+          "rawInputMode": { "type": "boolean" },
+          "autoInjectOnLaunch": { "type": "boolean" },
+          "comfortVignette": { "type": "boolean" },
+          "contrast": { "type": "number" },
+          "saturation": { "type": "number" },
+          "brightness": { "type": "number" },
+          "downloadUrl": { "type": "string", "format": "uri" }
+        }
+      },
+      "ProfileListResponse": {
+        "type": "object",
+        "required": ["count", "total", "filters", "schemaUrl", "profiles"],
+        "properties": {
+          "count": { "type": "integer", "example": 5 },
+          "total": { "type": "integer", "example": 5 },
+          "filters": {
+            "type": "object",
+            "properties": {
+              "api": { "type": "string", "nullable": true },
+              "engine": { "type": "string", "nullable": true },
+              "q": { "type": "string", "nullable": true },
+              "limit": { "type": "integer" }
+            }
+          },
+          "schemaUrl": { "type": "string", "format": "uri" },
+          "profiles": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/GameProfile" }
+          }
+        }
+      },
+      "ProfileDetailResponse": {
+        "type": "object",
+        "required": ["profile", "schemaUrl", "downloadUrl"],
+        "properties": {
+          "profile": { "$ref": "#/components/schemas/GameProfile" },
+          "schemaUrl": { "type": "string", "format": "uri" },
+          "downloadUrl": { "type": "string", "format": "uri" }
+        }
+      },
+      "CompatibilityResponse": {
+        "type": "object",
+        "required": ["compatible", "tier", "verdict", "reason", "requirements", "docs"],
+        "properties": {
+          "compatible": { "type": "boolean", "example": true },
+          "tier": { "type": "string", "enum": ["Tier 1", "Tier 2", "Tier 3", "Unsupported"] },
+          "verdict": { "type": "string", "enum": ["supported", "supported_offline", "refused", "unsupported_api"] },
+          "game": { "type": "string", "nullable": true },
+          "api": { "type": "string", "nullable": true },
+          "antiCheat": { "type": "string" },
+          "reason": { "type": "string" },
+          "matchedProfile": {
+            "allOf": [{ "$ref": "#/components/schemas/GameProfile" }],
+            "nullable": true
+          },
+          "requirements": {
+            "type": "object",
+            "properties": {
+              "os": { "type": "string" },
+              "supportedApis": { "type": "array", "items": { "type": "string" } },
+              "supportedRuntimes": { "type": "array", "items": { "type": "string" } },
+              "gpuHeadroom": { "type": "string" }
+            }
+          },
+          "docs": { "type": "string", "format": "uri" }
+        }
+      },
+      "ReleaseResponse": {
+        "type": "object",
+        "required": ["engineVersion", "buildDate", "manifestUrl", "profileSchemaUrl", "downloads", "profileCount", "shaderCount", "hashes", "highlights"],
+        "properties": {
+          "engineVersion": { "type": "string", "example": "0.1.154" },
+          "buildDate": { "type": "string", "format": "date", "example": "2026-12-02" },
+          "manifestUrl": { "type": "string", "format": "uri" },
+          "profileSchemaUrl": { "type": "string", "format": "uri" },
+          "downloads": {
+            "type": "object",
+            "properties": {
+              "installer": { "type": "string", "format": "uri" },
+              "portable": { "type": "string", "format": "uri" },
+              "releases": { "type": "string", "format": "uri" },
+              "repo": { "type": "string", "format": "uri" }
+            }
+          },
+          "profileCount": { "type": "integer" },
+          "shaderCount": { "type": "integer" },
+          "hashes": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "highlights": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "WaitlistRequest": {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 254,
+            "example": "player@example.com"
+          }
+        }
+      },
+      "WaitlistResponse": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+          "ok": { "type": "boolean", "example": true }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error", "code", "message", "hint", "status", "docs"],
+        "properties": {
+          "error": { "type": "string", "example": "Unknown download target." },
+          "code": { "type": "string", "example": "INVALID_DOWNLOAD_TARGET" },
+          "message": { "type": "string", "example": "Unknown download target." },
+          "hint": { "type": "string", "example": "Pass ?to=installer, ?to=portable, ?to=releases, or ?to=repo." },
+          "status": { "type": "integer", "example": 400 },
+          "docs": { "type": "string", "format": "uri", "example": "https://stereix-engine.pages.dev/docs#errors" },
+          "details": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    }
+  }
+}

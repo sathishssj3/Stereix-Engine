@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Stereix Engine CLI — Command-Line VR Injection &amp; API Automation</title>
+<meta name="description" content="Command-line reference for Stereix Engine CLI (vr-inject-cli.exe): SHA-256 payload verification, anti-cheat pre-flight checks, and scripting the REST API with cURL and PowerShell.">
+<meta name="theme-color" content="#050506">
+<link rel="canonical" href="https://stereix-engine.pages.dev/cli">
+<link rel="service-desc" type="application/openapi+json" href="https://stereix-engine.pages.dev/openapi.json">
+<link rel="alternate" type="text/plain" href="https://stereix-engine.pages.dev/llms.txt" title="LLMs.txt">
+
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png">
+<link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+
+<meta property="og:site_name" content="Stereix Engine">
+<meta property="og:title" content="Stereix Engine CLI — Command-Line VR Injection &amp; API Automation">
+<meta property="og:description" content="Command-line documentation for vr-inject-cli.exe security checks and scripting Stereix Engine REST endpoints.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://stereix-engine.pages.dev/cli">
+<meta property="og:image" content="https://stereix-engine.pages.dev/og-preview.jpg">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "@id": "https://stereix-engine.pages.dev/cli#page",
+      "url": "https://stereix-engine.pages.dev/cli",
+      "headline": "Stereix Engine CLI Documentation",
+      "description": "Documentation for the native Windows injector CLI (vr-inject-cli.exe) and command-line REST API scripting.",
+      "isPartOf": { "@id": "https://stereix-engine.pages.dev/#website" },
+      "author": { "@id": "https://stereix-engine.pages.dev/#organization" }
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://stereix-engine.pages.dev/#organization",
+      "name": "Stereix Labs",
+      "alternateName": ["Mesmeran Lab", "Stereix Engine"],
+      "url": "https://stereix-engine.pages.dev/",
+      "logo": "https://stereix-engine.pages.dev/logo.png",
+      "email": "contact@mesmeran.com",
+      "address": {
+        "@type": "PostalAddress",
+        "addressLocality": "Bengaluru",
+        "addressRegion": "KA",
+        "addressCountry": "IN"
+      },
+      "contactPoint": [
+        {
+          "@type": "ContactPoint",
+          "contactType": "customer support",
+          "email": "contact@mesmeran.com",
+          "url": "https://stereix-engine.pages.dev/contact",
+          "availableLanguage": ["English"]
+        }
+      ]
+    }
+  ]
+}
+</script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+
+<style>
+:root {
+  --void: #050506;
+  --panel: #0C0C0F;
+  --edge: rgba(255, 255, 255, 0.08);
+  --red: #DC143C;
+  --white: #F2F2F3;
+  --muted: #8E8E96;
+  --display: 'Chakra Petch', system-ui, sans-serif;
+  --body: 'Inter', system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --gutter: clamp(1.25rem, 5vw, 5rem);
+  --maxw: 1120px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; overflow-x: hidden; }
+body {
+  margin: 0; background: var(--void); color: var(--white); font-family: var(--body);
+  font-size: 1.025rem; line-height: 1.7; -webkit-font-smoothing: antialiased;
+  min-height: 100vh; display: flex; flex-direction: column;
+}
+a { color: inherit; text-decoration: none; }
+code { font-family: var(--mono); font-size: 0.88em; color: var(--white); background: rgba(255, 255, 255, 0.06); padding: 0.14rem 0.4rem; border-radius: 3px; }
+pre {
+  margin: 0.75rem 0 0; padding: 1rem 1.15rem; background: #070709; border: 1px solid var(--edge);
+  border-radius: 4px; overflow-x: auto; font-family: var(--mono); font-size: 0.82rem; line-height: 1.55; color: #D4D4DC;
+}
+pre code { background: none; padding: 0; font-size: inherit; }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; border-radius: 2px; }
+
+.nav { position: sticky; top: 0; z-index: 60; padding: 0.75rem 1rem 0; }
+.nav-in {
+  display: flex; align-items: center; justify-content: space-between; gap: 1.5rem;
+  height: 3.85rem; max-width: 1200px; margin-inline: auto; padding-inline: 1.5rem;
+  border-radius: 10px; background: rgba(8, 8, 12, 0.82);
+  backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.brand { font-family: var(--display); font-weight: 800; letter-spacing: 0.08em; font-size: 1rem; text-transform: uppercase; display: inline-flex; align-items: center; gap: 0.55rem; }
+.nav-links { display: flex; gap: 1.35rem; list-style: none; margin: 0; padding: 0; }
+.nav-links a { font-family: var(--display); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); transition: color 0.2s; }
+.nav-links a:hover, .nav-links a[aria-current="page"] { color: var(--white); }
+.nav-links a[aria-current="page"] { border-bottom: 1px solid var(--red); padding-bottom: 0.2rem; }
+.btn {
+  font-family: var(--display); font-weight: 600; font-size: 0.75rem; letter-spacing: 0.1em;
+  text-transform: uppercase; padding: 0.58rem 1.15rem; border-radius: 3px;
+  border: 1px solid var(--red); background: var(--red); color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+}
+.btn-outline { background: transparent; border-color: var(--edge); color: var(--white); }
+.btn-outline:hover { border-color: var(--red); }
+
+main { flex: 1; }
+.wrap { width: 100%; max-width: var(--maxw); margin-inline: auto; padding: clamp(2.75rem, 6vw, 4.75rem) var(--gutter); }
+.eyebrow {
+  font-family: var(--display); font-size: 0.7rem; font-weight: 600; letter-spacing: 0.22em;
+  text-transform: uppercase; color: var(--muted); display: flex; align-items: center; gap: 0.7rem; margin: 0 0 1.2rem;
+}
+.eyebrow::before { content: ""; width: 1.75rem; height: 1px; background: var(--red); }
+h1 { font-family: var(--display); font-weight: 700; font-size: clamp(2.1rem, 5vw, 3.5rem); line-height: 1.04; letter-spacing: -0.025em; margin: 0 0 1.25rem; }
+.lede { color: var(--muted); font-size: clamp(1rem, 1.3vw, 1.15rem); max-width: 68ch; margin: 0 0 2rem; }
+h2 { font-family: var(--display); font-weight: 700; font-size: clamp(1.35rem, 2.5vw, 1.85rem); margin: 2.75rem 0 0.9rem; letter-spacing: -0.015em; }
+h3 { font-family: var(--display); font-weight: 600; font-size: 1.05rem; margin: 0 0 0.45rem; color: var(--white); }
+p { color: var(--muted); max-width: 72ch; margin: 0 0 1rem; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--edge); border: 1px solid var(--edge); margin: 1.4rem 0 2rem; }
+.card { background: var(--panel); padding: clamp(1.35rem, 3vw, 1.85rem); }
+.card p:last-child { margin-bottom: 0; }
+.inline-link { color: var(--white); text-decoration: underline; text-underline-offset: 3px; }
+.inline-link:hover { color: var(--red); }
+
+.foot { border-top: 1px solid var(--edge); padding: 2rem var(--gutter); background: rgba(8, 8, 11, 0.85); }
+.foot-in { max-width: var(--maxw); margin-inline: auto; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; font-size: 0.82rem; color: var(--muted); }
+.foot-links { display: flex; flex-wrap: wrap; gap: 1.25rem; }
+.foot-links a:hover { color: var(--white); }
+@media (max-width: 760px) {
+  .grid { grid-template-columns: 1fr; }
+  .nav-links { display: none; }
+}
+</style>
+</head>
+<body>
+
+<nav class="nav" aria-label="Primary Navigation">
+  <div class="nav-in">
+    <a class="brand" href="/">
+      <img src="/stereix_blades_crimson.png" alt="" width="20" height="20">
+      <span>STEREIX&nbsp;ENGINE</span>
+    </a>
+    <ul class="nav-links">
+      <li><a href="/">Engine</a></li>
+      <li><a href="/docs">Docs</a></li>
+      <li><a href="/developers">Developers</a></li>
+      <li><a href="/cli" aria-current="page">CLI</a></li>
+      <li><a href="/about">About</a></li>
+      <li><a href="/contact">Contact</a></li>
+    </ul>
+    <a class="btn" href="/#waitForm">Notify me</a>
+  </div>
+</nav>
+
+<main>
+  <div class="wrap">
+    <p class="eyebrow">vr-inject-cli.exe · Terminal Automation</p>
+    <h1>Stereix Engine CLI</h1>
+    <p class="lede">
+      Stereix Engine includes <code>vr-inject-cli.exe</code> for verified Windows process attachment and an unauthenticated REST API for scripting profile lookup, release verification, and compatibility checks from PowerShell, Bash, or CI pipelines.
+    </p>
+
+    <h2>Windows Injector CLI (<code>vr-inject-cli.exe</code>)</h2>
+    <p>
+      The unified Windows injector is packaged inside the official Stereix Engine Windows installer alongside <code>vrinject.dll</code> and launched with UAC elevation by the Electron launcher. Before injecting into a target process, <code>vr-inject-cli.exe</code> enforces six security gates:
+    </p>
+    <div class="grid">
+      <div class="card">
+        <h3>SHA-256 Binary Integrity</h3>
+        <p>Verifies <code>vrinject.dll</code> against its compile-time SHA-256 digest and valid PE (MZ) headers before loading anything into target memory.</p>
+      </div>
+      <div class="card">
+        <h3>Anti-Cheat Refusal &amp; Origin Token</h3>
+        <p>Requires a trusted launcher session token, validates target PID memory footprint, blocks <code>..</code> traversal, and aborts immediately if Vanguard, BattlEye, Ricochet, or live EAC is detected.</p>
+      </div>
+    </div>
+
+    <h2>Scriptable REST API Commands</h2>
+    <p>
+      Agents and developers can query game profiles, verify release SHA-256 digests, and validate compatibility from any terminal using standard HTTP tools against <a class="inline-link" href="/docs">the REST API</a>:
+    </p>
+    <pre><code># 1. Inspect latest binary version and expected SHA-256 hashes
+curl -sS https://stereix-engine.pages.dev/api/v1/releases/latest
+
+# 2. Fetch a curated profile (Steam App ID or slug)
+curl -sS https://stereix-engine.pages.dev/api/v1/profiles/cyberpunk-2077
+
+# 3. Verify compatibility before launching a game
+curl -sS "https://stereix-engine.pages.dev/api/v1/compatibility?game=Palworld&amp;api=DX12"</code></pre>
+
+    <h3>PowerShell Release Hash Verification</h3>
+    <pre><code>$release = Invoke-RestMethod "https://stereix-engine.pages.dev/api/v1/releases/latest"
+$localHash = (Get-FileHash ".\vrinject.dll" -Algorithm SHA256).Hash.ToLower()
+$localHash -eq $release.hashes."vrinject.dll"</code></pre>
+
+    <h2>Related Developer Pages</h2>
+    <p>
+      Download the Windows installer via <a class="inline-link" href="/api/dl?to=installer">/api/dl?to=installer</a>, browse full endpoint schemas in <a class="inline-link" href="/docs">API Documentation</a>, or test requests live in the <a class="inline-link" href="/developers">Developer Portal</a>.
+    </p>
+  </div>
+</main>
+
+<footer class="foot">
+  <div class="foot-in">
+    <span>© 2026 Stereix Labs (Mesmeran Lab) · Bengaluru, India</span>
+    <div class="foot-links">
+      <a href="/">Home</a>
+      <a href="/docs">API Docs</a>
+      <a href="/developers">Developer Portal</a>
+      <a href="/cli">CLI</a>
+      <a href="/openapi.json">OpenAPI</a>
+      <a href="/about">About</a>
+      <a href="/contact">Contact</a>
+      <a href="/privacy">Privacy</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

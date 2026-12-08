@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>About Stereix Engine — OpenXR VR Injector by Stereix Labs</title>
+<meta name="description" content="Learn about Stereix Engine and Stereix Labs (Mesmeran Lab): a universal 1-click OpenXR VR injector hooking DirectX 11, DirectX 12, and Vulkan for single-player PC games.">
+<meta name="theme-color" content="#050506">
+<link rel="canonical" href="https://stereix-engine.pages.dev/about">
+<link rel="alternate" type="text/plain" href="https://stereix-engine.pages.dev/llms.txt" title="LLMs.txt">
+
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png">
+<link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+
+<meta property="og:site_name" content="Stereix Engine">
+<meta property="og:title" content="About Stereix Engine — OpenXR VR Injector by Stereix Labs">
+<meta property="og:description" content="Learn about Stereix Engine and Stereix Labs (Mesmeran Lab): a universal 1-click OpenXR VR injector hooking DirectX 11, DirectX 12, and Vulkan for single-player PC games.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://stereix-engine.pages.dev/about">
+<meta property="og:image" content="https://stereix-engine.pages.dev/og-preview.jpg">
+
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="About Stereix Engine — OpenXR VR Injector by Stereix Labs">
+<meta name="twitter:description" content="Learn about Stereix Engine and Stereix Labs (Mesmeran Lab): a universal 1-click OpenXR VR injector hooking DirectX 11, DirectX 12, and Vulkan for single-player PC games.">
+<meta name="twitter:image" content="https://stereix-engine.pages.dev/og-preview.jpg">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "AboutPage",
+      "@id": "https://stereix-engine.pages.dev/about#page",
+      "url": "https://stereix-engine.pages.dev/about",
+      "name": "About Stereix Engine",
+      "description": "Engineering architecture, performance targets, and single-player safety posture of Stereix Engine by Stereix Labs (Mesmeran Lab).",
+      "isPartOf": {
+        "@id": "https://stereix-engine.pages.dev/#website"
+      },
+      "about": {
+        "@id": "https://stereix-engine.pages.dev/#organization"
+      }
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://stereix-engine.pages.dev/#organization",
+      "name": "Stereix Labs",
+      "alternateName": ["Mesmeran Lab", "Stereix Engine"],
+      "url": "https://stereix-engine.pages.dev/",
+      "logo": "https://stereix-engine.pages.dev/logo.png",
+      "email": "contact@mesmeran.com",
+      "description": "Independent graphics and XR engineering team in Bengaluru, India building Stereix Engine, a universal OpenXR VR injector for Windows PC games.",
+      "knowsAbout": [
+        "VR Injector",
+        "OpenXR",
+        "DirectX 11",
+        "DirectX 12",
+        "Vulkan",
+        "Stereoscopic 3D Rendering"
+      ],
+      "sameAs": [
+        "https://github.com/sathishssj3/Stereix-Engine"
+      ],
+      "address": {
+        "@type": "PostalAddress",
+        "addressLocality": "Bengaluru",
+        "addressRegion": "KA",
+        "addressCountry": "IN"
+      },
+      "contactPoint": [
+        {
+          "@type": "ContactPoint",
+          "contactType": "customer support",
+          "email": "contact@mesmeran.com",
+          "url": "https://stereix-engine.pages.dev/contact",
+          "availableLanguage": ["English"]
+        }
+      ]
+    }
+  ]
+}
+</script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+
+<style>
+:root {
+  --void: #050506;
+  --panel: #0C0C0F;
+  --panel-2: #101014;
+  --edge: rgba(255, 255, 255, 0.08);
+  --edge-hot: rgba(220, 20, 60, 0.34);
+  --red: #DC143C;
+  --white: #F2F2F3;
+  --muted: #8E8E96;
+  --dim: #5C5C64;
+  --display: 'Chakra Petch', system-ui, sans-serif;
+  --body: 'Inter', system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --gutter: clamp(1.25rem, 5vw, 5rem);
+  --maxw: 1120px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; overflow-x: hidden; }
+body {
+  margin: 0;
+  background: var(--void);
+  color: var(--white);
+  font-family: var(--body);
+  font-size: 1.025rem;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+a { color: inherit; text-decoration: none; }
+code { font-family: var(--mono); font-size: 0.9em; color: var(--white); background: rgba(255, 255, 255, 0.05); padding: 0.15rem 0.4rem; border-radius: 3px; }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; border-radius: 2px; }
+
+.nav {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  padding: 0.75rem 1rem 0;
+}
+.nav-in {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  height: 3.85rem;
+  max-width: 1200px;
+  margin-inline: auto;
+  padding-inline: 1.5rem;
+  border-radius: 10px;
+  background: rgba(8, 8, 12, 0.82);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.brand {
+  font-family: var(--display);
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  font-size: 1rem;
+  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+.nav-links {
+  display: flex;
+  gap: 1.4rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.nav-links a {
+  font-family: var(--display);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+  transition: color 0.2s;
+}
+.nav-links a:hover, .nav-links a[aria-current="page"] { color: var(--white); }
+.nav-links a[aria-current="page"] { border-bottom: 1px solid var(--red); padding-bottom: 0.2rem; }
+.btn {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: 0.75rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  padding: 0.55rem 1.15rem;
+  border-radius: 3px;
+  border: 1px solid var(--red);
+  background: var(--red);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+.btn-outline {
+  background: transparent;
+  border-color: var(--edge);
+  color: var(--white);
+}
+.btn-outline:hover { border-color: var(--red); }
+
+main { flex: 1; }
+.wrap {
+  width: 100%;
+  max-width: var(--maxw);
+  margin-inline: auto;
+  padding: clamp(2.75rem, 6vw, 4.75rem) var(--gutter);
+}
+.eyebrow {
+  font-family: var(--display);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin: 0 0 1.2rem;
+}
+.eyebrow::before { content: ""; width: 1.75rem; height: 1px; background: var(--red); }
+h1 {
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: clamp(2.1rem, 5vw, 3.6rem);
+  line-height: 1.04;
+  letter-spacing: -0.025em;
+  margin: 0 0 1.25rem;
+}
+.lede {
+  color: var(--muted);
+  font-size: clamp(1rem, 1.3vw, 1.15rem);
+  max-width: 64ch;
+  margin: 0 0 2.5rem;
+}
+h2 {
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: clamp(1.35rem, 2.5vw, 1.85rem);
+  margin: 2.75rem 0 0.85rem;
+  letter-spacing: -0.015em;
+}
+h3 {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: 1.05rem;
+  margin: 0 0 0.5rem;
+  color: var(--white);
+}
+p { color: var(--muted); max-width: 72ch; margin: 0 0 1rem; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--edge);
+  border: 1px solid var(--edge);
+  margin: 1.5rem 0 2rem;
+}
+.card {
+  background: var(--panel);
+  padding: clamp(1.4rem, 3vw, 2rem);
+}
+.card p:last-child { margin-bottom: 0; }
+.spec-list {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0 1.5rem;
+  display: grid;
+  gap: 0.65rem;
+  max-width: 72ch;
+}
+.spec-list li {
+  padding: 0.85rem 1rem;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  color: var(--muted);
+}
+.spec-list strong { color: var(--white); }
+.inline-link { color: var(--white); text-decoration: underline; text-underline-offset: 3px; }
+.inline-link:hover { color: var(--red); }
+
+.foot {
+  border-top: 1px solid var(--edge);
+  padding: 2rem var(--gutter);
+  background: rgba(8, 8, 11, 0.85);
+}
+.foot-in {
+  max-width: var(--maxw);
+  margin-inline: auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.foot-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+}
+.foot-links a:hover { color: var(--white); }
+@media (max-width: 760px) {
+  .grid { grid-template-columns: 1fr; }
+  .nav-links { display: none; }
+}
+</style>
+</head>
+<body>
+
+<nav class="nav" aria-label="Primary Navigation">
+  <div class="nav-in">
+    <a class="brand" href="/">
+      <img src="/stereix_blades_crimson.png" alt="" width="20" height="20">
+      <span>STEREIX&nbsp;ENGINE</span>
+    </a>
+    <ul class="nav-links">
+      <li><a href="/">Engine</a></li>
+      <li><a href="/about" aria-current="page">About</a></li>
+      <li><a href="/contact">Contact</a></li>
+      <li><a href="/privacy">Privacy</a></li>
+    </ul>
+    <a class="btn" href="/#waitForm">Notify me</a>
+  </div>
+</nav>
+
+<main>
+  <div class="wrap">
+    <p class="eyebrow">Stereix Labs · Mesmeran Lab</p>
+    <h1>About Stereix Engine</h1>
+    <p class="lede">
+      Stereix Engine is a universal 1-click OpenXR VR injector developed by Stereix Labs (Mesmeran Lab) in Bengaluru, India. It converts flat Windows 10 and Windows 11 PC games into real-time 6DOF stereoscopic VR without modifying game files.
+    </p>
+
+    <h2>Engineering Mission</h2>
+    <p>
+      Most PC games ship exclusively for flat 2D monitors, even when their underlying 3D renderers already compute full perspective view matrices and hardware depth buffers every frame. Stereix Engine bridges that gap at the graphics API boundary so players can step inside single-player libraries using any OpenXR-compatible headset without waiting for game-by-game engine mods.
+    </p>
+
+    <div class="grid">
+      <div class="card">
+        <h3>API-Level Graphics Injection</h3>
+        <p>Hooks DirectX 11 (<code>Present</code>, <code>ResizeBuffers</code>), DirectX 12 (<code>Present</code>, <code>Present1</code>), and Vulkan (<code>vkQueuePresentKHR</code>) via MinHook detours and driver dispatch tables. Supports Unreal Engine, Unity, REDengine, FromSoftware, and proprietary renderers through a single pipeline.</p>
+      </div>
+      <div class="card">
+        <h3>Sub-1.5ms Frame Overhead</h3>
+        <p>Designed around a strict 11.1ms 90 Hz VR frame deadline (and 8.3ms at 120 Hz). GPU compute shaders perform stereo reprojection, disocclusion filling, and depth-layer submission to OpenXR with asynchronous spacewarp support.</p>
+      </div>
+      <div class="card">
+        <h3>In-Memory Execution Only</h3>
+        <p>The unified injector (<code>vr-inject-cli.exe</code> and <code>vrinject.dll</code>) attaches in live RAM and validates payload SHA-256 hashes at launch. Game installation directories remain untouched, and closing the game cleanly restores system memory.</p>
+      </div>
+      <div class="card">
+        <h3>Curated &amp; Automatic Profiles</h3>
+        <p>Verified JSON profiles in <code>profiles/</code> store <code>reverseZ</code>, <code>rowMajor</code>, <code>srgb</code>, and <code>depth</code> parameters for titles such as Cyberpunk 2077, Elden Ring, Sekiro: Shadows Die Twice, Hogwarts Legacy, Atomic Heart, and Palworld, while automatic depth discovery handles unprofiled titles.</p>
+      </div>
+    </div>
+
+    <h2>Single-Player Safety &amp; Anti-Cheat Policy</h2>
+    <p>
+      Stereix Engine is built strictly for single-player and offline play. Before attaching to any target process, the injector inspects running anti-cheat drivers and services and enforces a three-tier compatibility policy:
+    </p>
+    <ul class="spec-list">
+      <li><strong>Tier 1 — Supported:</strong> Single-player games without anti-cheat protection. Safe to inject and configure with custom profiles.</li>
+      <li><strong>Tier 2 — Supported Offline:</strong> Mod-friendly titles where anti-cheat is disabled or offline mode is active.</li>
+      <li><strong>Tier 3 — Refused (Safe):</strong> Kernel-level or active multiplayer anti-cheat (Vanguard, BattlEye, Ricochet, live Easy Anti-Cheat). Stereix blocks injection immediately before touching process memory.</li>
+    </ul>
+
+    <h2>Organization &amp; Verification</h2>
+    <p>
+      Stereix Engine is developed and maintained by Stereix Labs (Mesmeran Lab), headquartered in Bengaluru, Karnataka, India. Source code, architecture documentation, issue tracking, and community profile discussions are published on <a class="inline-link" href="https://github.com/sathishssj3/Stereix-Engine">GitHub</a>.
+    </p>
+    <p>
+      For support, studio partnerships, OEM licensing, or press inquiries, visit our <a class="inline-link" href="/contact">Contact page</a> or email <a class="inline-link" href="mailto:contact@mesmeran.com">contact@mesmeran.com</a>. Read our <a class="inline-link" href="/privacy">Privacy Policy</a> or inspect <a class="inline-link" href="/llms.txt">llms.txt</a> for machine-readable agent documentation.
+    </p>
+  </div>
+</main>
+
+<footer class="foot">
+  <div class="foot-in">
+    <span>© 2026 Stereix Labs (Mesmeran Lab) · Bengaluru, India</span>
+    <div class="foot-links">
+      <a href="/">Home</a>
+      <a href="/about">About</a>
+      <a href="/contact">Contact</a>
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/llms.txt">llms.txt</a>
+      <a href="https://github.com/sathishssj3/Stereix-Engine">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

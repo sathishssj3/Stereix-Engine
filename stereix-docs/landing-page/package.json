@@ -16,7 +16,8 @@
     "broadcast:preview": "node scripts/send-release-broadcast.mjs --preview",
     "broadcast:dry-run": "node scripts/send-release-broadcast.mjs --dry-run",
     "broadcast:test": "node scripts/send-release-broadcast.mjs",
-    "broadcast:send": "node scripts/send-release-broadcast.mjs --send"
+    "broadcast:send": "node scripts/send-release-broadcast.mjs --send",
+    "test:agent": "node --test tests/agent-readiness.test.mjs tests/api-readiness.test.mjs"
   },
   "devDependencies": {
     "playwright": "^1.63.0",

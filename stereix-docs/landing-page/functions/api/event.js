@@ -11,7 +11,15 @@
  * so it should be as uninteresting as possible to poke at.
  */
 
-import { record, json } from '../_lib/analytics.js';
+import { record } from '../_lib/analytics.js';
+import {
+  API_VERSION,
+  PUBLIC_RATE_LIMIT,
+  apiJson,
+  apiOptions,
+  buildRateLimitHeaders,
+  methodNotAllowed,
+} from '../_lib/api-response.js';
 
 const MAX_BODY = 2048;
 const ALLOWED = new Set(['view', 'section', 'dwell']);
@@ -19,28 +27,23 @@ const NO_CONTENT = () => new Response(null, {
   status: 204,
   headers: {
     'cache-control': 'no-store',
+    'API-Version': API_VERSION,
+    ...buildRateLimitHeaders(PUBLIC_RATE_LIMIT),
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'POST, GET, OPTIONS',
-    'access-control-allow-headers': 'Content-Type, Accept'
-  }
+    'access-control-allow-headers': 'Content-Type, Accept',
+  },
 });
 
 export async function onRequest({ request, env }) {
   if (request.method === 'OPTIONS') {
-    return NO_CONTENT();
+    return apiOptions('POST, GET, HEAD, OPTIONS');
   }
   if (request.method === 'GET' || request.method === 'HEAD') {
-    return new Response(JSON.stringify({ ok: true, status: 'healthy' }), {
-      status: 200,
-      headers: {
-        'content-type': 'application/json',
-        'cache-control': 'no-store',
-        'access-control-allow-origin': '*'
-      }
-    });
+    return apiJson({ ok: true, status: 'healthy' }, 200, { 'Cache-Control': 'no-store' }, request.method);
   }
   if (request.method !== 'POST') {
-    return json({ error: 'Method not allowed.' }, 405, { allow: 'POST' });
+    return methodNotAllowed(['POST', 'GET', 'HEAD', 'OPTIONS'], request.method);
   }
   if (Number(request.headers.get('content-length') || 0) > MAX_BODY) return NO_CONTENT();
 
