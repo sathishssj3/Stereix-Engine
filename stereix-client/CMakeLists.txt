@@ -201,7 +201,18 @@ file(WRITE "${CMAKE_BINARY_DIR}/generate_hash.ps1"
 \$ErrorActionPreference = 'Stop'
 function Get-Sha256Upper([string]\$FilePath) {
     if (-not (Test-Path -LiteralPath \$FilePath)) { return '' }
-    return (Get-FileHash -LiteralPath \$FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
+    \$sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        \$stream = [System.IO.File]::OpenRead(\$FilePath)
+        try {
+            \$bytes = \$sha.ComputeHash(\$stream)
+            return ([System.BitConverter]::ToString(\$bytes) -replace '-', '').ToUpperInvariant()
+        } finally {
+            \$stream.Dispose()
+        }
+    } finally {
+        \$sha.Dispose()
+    }
 }
 \$binDir = Split-Path -Parent \$DllPath
 \$policyDir = Join-Path \$binDir 'policy'

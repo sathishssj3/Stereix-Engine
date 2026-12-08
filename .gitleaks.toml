@@ -1,0 +1,15 @@
+title = "Stereix Engine Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allowlist synthetic non-secret authToken UUID literal used strictly in C++ launch-gate and IPC unit tests"
+paths = [
+  '''^stereix-client/tests/test_ipc_and_caller_auth\.cpp$''',
+  '''^stereix-client/tests/test_injector_security_checks\.cpp$''',
+  '''^stereix-client/tests/test_launch_gate\.cpp$''',
+]
+regexes = [
+  '''7d9b4f1a-8c2e-4f3b-9a1d-5e6c7b8a9f0e''',
+]
