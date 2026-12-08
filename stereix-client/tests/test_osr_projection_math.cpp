@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <cmath>
 #include "rendering/dx12/dx12_osr_reconstructor.h"
+#include "openxr/openxr_swapchain_manager.h"
 
 namespace vrinject {
 namespace {
@@ -98,6 +99,64 @@ TEST(OsrProjectionMathTest, ShaderConstantsAlignmentAndOrthoscopicMenuConvergenc
     EXPECT_LT(edgeTanX, 0.80f);
     EXPECT_LT(edgeTanY, 0.50f);
     EXPECT_NEAR(edgeTanX / edgeTanY, 16.0f / 9.0f, 1e-4f);
+}
+
+TEST(OsrProjectionMathTest, Quest2AsymmetricVerticalFovZeroBottomBlackBar) {
+    // Real Meta Quest 2 OpenXR left-eye FOV tangents: tanDown (-1.1918) > tanUp (+1.1106)
+    const float quest2LeftFov[4] = { -1.1918f, 1.0355f, -1.1918f, 1.1106f };
+    const float aspect16x9 = 16.0f / 9.0f;
+    const float baseTanX = 1.0f;
+    const float baseTanY = 1.0f / aspect16x9;
+
+    float effTanX = 0.0f, effTanY = 0.0f;
+    OsrProjectionMath::ComputeEffectiveImmersiveTan(quest2LeftFov, baseTanX, baseTanY, aspect16x9, 0.0f, effTanX, effTanY);
+    EXPECT_NEAR(effTanY, 1.1918f, 1e-4f);
+    EXPECT_NEAR(effTanX / effTanY, aspect16x9, 1e-4f);
+
+    // Both top (+1.1106) and bottom (-1.1918) rays map cleanly inside [0, 1] -> zero bottom black bar!
+    const float topUvY = 0.5f - 0.5f * (quest2LeftFov[3] / effTanY);
+    const float horizonUvY = 0.5f - 0.5f * (0.0f / effTanY);
+    const float botUvY = 0.5f - 0.5f * (quest2LeftFov[2] / effTanY);
+    EXPECT_GE(topUvY, 0.0f);
+    EXPECT_LE(topUvY, 0.05f);
+    EXPECT_NEAR(horizonUvY, 0.5f, 1e-5f);
+    EXPECT_NEAR(botUvY, 1.0f, 1e-4f);
+}
+
+TEST(OsrProjectionMathTest, UniversalAdaptiveSwapchainPlanScalesByVramTierWithoutStretching) {
+    using openxr::GpuVramTier;
+    using openxr::OpenXRSwapchainManager;
+
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    EXPECT_EQ(OpenXRSwapchainManager::ClassifyGpuVramBudget(0ULL), GpuVramTier::Unknown);
+    EXPECT_EQ(OpenXRSwapchainManager::ClassifyGpuVramBudget(3ULL * kGiB), GpuVramTier::Tight);
+    EXPECT_EQ(OpenXRSwapchainManager::ClassifyGpuVramBudget(8ULL * kGiB), GpuVramTier::Mid);
+    EXPECT_EQ(OpenXRSwapchainManager::ClassifyGpuVramBudget(16ULL * kGiB), GpuVramTier::High);
+
+    // 1. Tight VRAM budget (e.g. 4-6 GB card under Quest Link): 8-bit sRGB + aspect-preserved auto scale
+    const auto tightPlan = OpenXRSwapchainManager::ComputeAdaptiveEyeSwapchainPlan(
+        1824u, 1872u, 1.0f, 3ULL * kGiB + 200ULL * 1024ULL * 1024ULL, true, false);
+    EXPECT_EQ(tightPlan.tier, GpuVramTier::Tight);
+    EXPECT_FALSE(tightPlan.preferFp16);
+    EXPECT_EQ(tightPlan.width % 8u, 0u);
+    EXPECT_EQ(tightPlan.height % 8u, 0u);
+    EXPECT_LT(tightPlan.width, 1824u);
+    EXPECT_NEAR(static_cast<float>(tightPlan.width) / static_cast<float>(tightPlan.height), 1824.0f / 1872.0f, 0.02f);
+
+    // 2. Mid VRAM tier (8 GB): 1.0x native + FP16 only if game source is HDR
+    const auto midSdr = OpenXRSwapchainManager::ComputeAdaptiveEyeSwapchainPlan(1824u, 1872u, 1.0f, 8ULL * kGiB, true, false);
+    const auto midHdr = OpenXRSwapchainManager::ComputeAdaptiveEyeSwapchainPlan(1824u, 1872u, 1.0f, 8ULL * kGiB, true, true);
+    EXPECT_EQ(midSdr.tier, GpuVramTier::Mid);
+    EXPECT_FALSE(midSdr.preferFp16);
+    EXPECT_TRUE(midHdr.preferFp16);
+    EXPECT_EQ(midSdr.width, 1824u);
+
+    // 3. High VRAM tier (12-24 GB+): full FP16 precision + 1.0x native resolution
+    const auto highPlan = OpenXRSwapchainManager::ComputeAdaptiveEyeSwapchainPlan(2064u, 2208u, 1.0f, 16ULL * kGiB, true, false);
+    EXPECT_EQ(highPlan.tier, GpuVramTier::High);
+    EXPECT_TRUE(highPlan.preferFp16);
+    EXPECT_EQ(highPlan.width, 2064u);
+    EXPECT_EQ(highPlan.height, 2208u);
 }
 
 } // namespace

@@ -1452,6 +1452,38 @@ void OverlayManager::Render() {
                 ImGui::EndTabItem();
             }
 
+            // TAB 3: Read-Only Live Diagnostics (M4.5)
+            if (ImGui::BeginTabItem(" Diagnostics ")) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.00f, 0.85f, 1.00f, 1.0f), "Read-Only Stereix Runtime Telemetry (M4.5)");
+                ImGui::Separator();
+
+                const double budgetMs = (cfg.targetRefreshHz > 0) ? (1000.0 / static_cast<double>(cfg.targetRefreshHz)) : 13.89;
+                const double vramUsedMb = static_cast<double>(tel.dedicatedVramUsageBytes) / (1024.0 * 1024.0);
+                const double vramBudMb = static_cast<double>(tel.dedicatedVramBudgetBytes) / (1024.0 * 1024.0);
+                const char* vramClassStr = (tel.dedicatedVramBudgetBytes > 0ULL && tel.dedicatedVramBudgetBytes <= (6ULL * 1024ULL * 1024ULL * 1024ULL))
+                    ? "Tight (<6 GiB)"
+                    : (tel.dedicatedVramBudgetBytes >= (10ULL * 1024ULL * 1024ULL * 1024ULL) ? "High (>=10 GiB)" : "Mid (6-10 GiB)");
+
+                ImGui::Text("OpenXR Runtime : %s | HMD: %s", tel.activeOpenXrRuntime.c_str(), tel.activeSystemName.c_str());
+                ImGui::Text("Refresh Target : %.1f Hz active (Target %d Hz | Budget %.2f ms)", tel.activeRefreshHz, cfg.targetRefreshHz, budgetMs);
+                ImGui::Text("Frame Timing   : CPU %.2f ms | GPU Stereo %.2f ms | p95 %.2f ms",
+                            tel.cpuFrameMs, tel.gpuStereoPassMs, tel.p95FrameMs);
+                ImGui::Text("VRAM Usage     : %.1f / %.1f MiB (Shared %.1f MiB | Class: %s)",
+                            vramUsedMb, vramBudMb, static_cast<double>(tel.sharedVramUsageBytes) / (1024.0 * 1024.0), vramClassStr);
+                ImGui::Text("Stereo Tier    : %s", VrSessionOrchestrator::StereoTierName(tel.activeStereoTier));
+                ImGui::Text("Camera Control : %s", VrSessionOrchestrator::CameraModeName(tel.activeCameraMode));
+                ImGui::Text("VRS FFR State  : %s | ASW/Warp: %s", tel.vrsMode.c_str(), tel.aswState.c_str());
+                ImGui::Text("OpenXR Layers  : Depth=%s | SpaceWarp=%s",
+                            tel.depthLayerActive ? "ON" : "OFF",
+                            tel.spaceWarpLayerActive ? "ON" : "OFF");
+                ImGui::Text("L2 Breaker     : %s (Faults: %u/3)",
+                            tel.adapterBreakerState.c_str(),
+                            tel.adapterFaultCount);
+                ImGui::Text("Build Key      : %s", tel.buildKey.c_str());
+                ImGui::EndTabItem();
+            }
+
             // TAB 4: Controls & Help
             if (ImGui::BeginTabItem(" Controls ")) {
                 ImGui::Spacing();

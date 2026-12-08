@@ -39,7 +39,7 @@ EngineTuningProfile TuningFor(EngineType type) {
             break;
         case EngineType::REEngine:
             profile.reverseZ = true;
-            profile.rowMajorMatrices = false;
+            profile.rowMajorMatrices = true;
             break;
         case EngineType::UnrealEngine4:
         case EngineType::UnrealEngine5:
@@ -85,6 +85,11 @@ void EngineDetector::Detect() {
             profileDetection.confidence = 1.0f;
             profileDetection.tuning = TuningFor(profileDetection.type);
             ApplyDetection(profileDetection);
+            if (profileDetection.type == EngineType::REEngine) {
+                if (auto* us = SubsystemContext::Get().GetUniversalScanner()) {
+                    us->Initialize();
+                }
+            }
             LOG_INFO("EngineDetector: Applied explicit profile override -> %s", profileDetection.versionString.c_str());
             return;
         }

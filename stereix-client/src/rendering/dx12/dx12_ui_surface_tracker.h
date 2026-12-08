@@ -114,6 +114,9 @@ bool IsOwnedUiSnapshotResource(ID3D12Resource* res);
 // Releases owned snapshot GPU resources & private RTV heap (call after GPU fence drain on resize/shutdown).
 void ReleaseOwnedGpuResources();
 
+// Resets per-frame UI hit/activity counters when an OpenXR frame is skipped without consuming UI state.
+void ResetPerFrameCounters();
+
 // Resolves the best verified transparent UI surface for the frame just finished, excluding backbuffers.
 // Returns true ONLY when a high-confidence transparent RGBA8/BGRA8 swapchain-aspect UI surface is verified.
 bool ConsumeFrameUiSurface(

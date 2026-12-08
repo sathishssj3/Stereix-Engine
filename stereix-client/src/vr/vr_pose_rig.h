@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include "stereix/engine_adapter_abi.h"
 
 namespace vrinject {
@@ -16,6 +17,9 @@ struct VrHandPoseState {
     StereixPose6DOF gripPose{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0u};
     StereixPose6DOF aimPose{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0u};
     bool isTracked = false;
+    float trigger = 0.0f; // 0..1 index trigger analog curl
+    float grip = 0.0f;    // 0..1 grip analog curl
+    float thumb = 0.0f;   // 0..1 thumb/face button curl
 };
 
 struct VrFramePosePacket {
@@ -62,6 +66,13 @@ public:
     // Lock-free coherent snapshot read (safe from any reader thread).
     VrFramePosePacket ReadLatest() const;
 
+    // Lookup an earlier OpenXR stereo eye pose pair by monotonic poseId (maxAgeFrames window)
+    bool LookupLedgerPose(
+        uint64_t poseId,
+        uint64_t maxAgeFrames,
+        StereixPose6DOF outEyePose[2],
+        uint64_t* outAgeFrames = nullptr) const;
+
     // Gravity-leveled recenter: zeroes horizontal yaw and XYZ origin at current head pose
     // without tilting pitch or roll.
     void RequestRecenter();
@@ -97,6 +108,19 @@ private:
     std::atomic<float> m_additionalYawRad{0.0f};
     std::atomic<bool> m_menuPointerActive{false};
     std::atomic<bool> m_menuPointerInBounds{false};
+
+    static constexpr size_t kPoseLedgerSize = 8;
+    struct PoseLedgerEntry {
+        uint64_t poseId = 0;
+        int64_t  displayTimeNs = 0;
+        StereixPose6DOF rawEyePose[2]{};
+        StereixFovTangents eyeFovTan[2]{};
+        bool valid = false;
+    };
+
+    mutable std::mutex m_ledgerMutex;
+    PoseLedgerEntry m_poseLedger[kPoseLedgerSize]{};
+    uint64_t m_latestLedgerPoseId = 0;
 
     bool  m_hasOrigin = false;
     float m_originX = 0.0f;

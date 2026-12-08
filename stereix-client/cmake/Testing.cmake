@@ -78,6 +78,25 @@ endif()
 target_link_libraries(stress_injector PRIVATE NexVRCore)
 
 
+# Launch gate & CLI lockdown unit + binary verification tests
+add_executable(test_launch_gate
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_launch_gate.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/injector/launch_gate.cpp
+)
+target_include_directories(test_launch_gate PRIVATE ${PROJECT_SOURCE_DIR}/src ${JSON_INCLUDE_DIR})
+target_link_libraries(test_launch_gate PRIVATE gtest_main bcrypt advapi32)
+add_dependencies(test_launch_gate vr-inject-cli)
+add_test(NAME test_launch_gate COMMAND test_launch_gate)
+
+# M1.6 & M1.7 Named Pipe IPC, Authenticode caller auth & elevation probe tests
+add_executable(test_ipc_and_caller_auth
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ipc_and_caller_auth.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/injector/ipc_channel.cpp
+)
+target_include_directories(test_ipc_and_caller_auth PRIVATE ${PROJECT_SOURCE_DIR}/src ${JSON_INCLUDE_DIR})
+target_link_libraries(test_ipc_and_caller_auth PRIVATE gtest_main bcrypt advapi32 wintrust crypt32)
+add_test(NAME test_ipc_and_caller_auth COMMAND test_ipc_and_caller_auth)
+
 # ---------------------------------------------------------------------------
 # Auto-register standard GoogleTest suites
 # ---------------------------------------------------------------------------

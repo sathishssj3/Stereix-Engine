@@ -56,10 +56,13 @@ bool OpenXRRuntimeManager::CreateInstance(const std::string& appName, GraphicsBa
         extensions.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
     }
 
-    // Enumerate runtime-advertised extensions and opt-in ONLY to supported optional layers/refresh-rate
+    // Enumerate runtime-advertised extensions and opt-in ONLY to supported optional layers/refresh-rate/hand-tracking
     depthLayerSupported_ = false;
+    spaceWarpExtSupported_ = false;
     cylinderLayerSupported_ = false;
     displayRefreshRateSupported_ = false;
+    handTrackingExtSupported_ = false;
+    handTrackingSystemSupported_ = false;
 
     uint32_t extCount = 0;
     if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr)) && extCount > 0) {
@@ -75,6 +78,10 @@ bool OpenXRRuntimeManager::CreateInstance(const std::string& appName, GraphicsBa
                 extensions.push_back(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
                 depthLayerSupported_ = true;
             }
+            if (hasExt(XR_FB_SPACE_WARP_EXTENSION_NAME)) {
+                extensions.push_back(XR_FB_SPACE_WARP_EXTENSION_NAME);
+                spaceWarpExtSupported_ = true;
+            }
             if (hasExt(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) {
                 extensions.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
                 cylinderLayerSupported_ = true;
@@ -82,6 +89,10 @@ bool OpenXRRuntimeManager::CreateInstance(const std::string& appName, GraphicsBa
             if (hasExt(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) {
                 extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
                 displayRefreshRateSupported_ = true;
+            }
+            if (hasExt(XR_EXT_HAND_TRACKING_EXTENSION_NAME)) {
+                extensions.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+                handTrackingExtSupported_ = true;
             }
         }
     }
@@ -105,14 +116,16 @@ bool OpenXRRuntimeManager::CreateInstance(const std::string& appName, GraphicsBa
     XrInstanceProperties instProps{XR_TYPE_INSTANCE_PROPERTIES};
     if (XR_SUCCEEDED(xrGetInstanceProperties(instance_, &instProps))) {
         runtimeName_ = instProps.runtimeName;
-        LOG_INFO("OpenXR: Active Runtime = '%s' (v%u.%u.%u) | OptionalExts: depth=%d cylinder=%d fbRefresh=%d",
+        LOG_INFO("OpenXR: Active Runtime = '%s' (v%u.%u.%u) | OptionalExts: depth=%d spaceWarp=%d cylinder=%d fbRefresh=%d handTrack=%d",
                  runtimeName_.c_str(),
                  XR_VERSION_MAJOR(instProps.runtimeVersion),
                  XR_VERSION_MINOR(instProps.runtimeVersion),
                  XR_VERSION_PATCH(instProps.runtimeVersion),
                  depthLayerSupported_ ? 1 : 0,
+                 spaceWarpExtSupported_ ? 1 : 0,
                  cylinderLayerSupported_ ? 1 : 0,
-                 displayRefreshRateSupported_ ? 1 : 0);
+                 displayRefreshRateSupported_ ? 1 : 0,
+                 handTrackingExtSupported_ ? 1 : 0);
     } else {
         LOG_INFO("OpenXR: xrCreateInstance succeeded (instance=%p)", (void*)instance_);
     }
@@ -138,8 +151,17 @@ void OpenXRRuntimeManager::QuerySystemCapabilities() {
     if (instance_ == XR_NULL_HANDLE || systemId_ == XR_NULL_SYSTEM_ID) return;
 
     XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+    XrSystemHandTrackingPropertiesEXT handProps{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+    if (handTrackingExtSupported_) {
+        sysProps.next = &handProps;
+    }
     if (XR_SUCCEEDED(xrGetSystemProperties(instance_, systemId_, &sysProps))) {
         systemName_ = sysProps.systemName;
+        handTrackingSystemSupported_ = handTrackingExtSupported_ && (handProps.supportsHandTracking == XR_TRUE);
+        if (handTrackingExtSupported_) {
+            LOG_INFO("OpenXR: System hand tracking capability supportsHandTracking=%d",
+                     handTrackingSystemSupported_ ? 1 : 0);
+        }
     }
 
     uint32_t viewCount = 0;
@@ -421,6 +443,21 @@ XrSpace OpenXRRuntimeManager::GetReferenceSpace(bool seatedMode) const {
         return stageSpace_;
     }
     return referenceSpace_;
+}
+
+bool OpenXRRuntimeManager::IsExternalAswRuntimeActive() const {
+    std::string lower = runtimeName_;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower.find("oculus") != std::string::npos ||
+        lower.find("virtualdesktop") != std::string::npos ||
+        lower.find("vdxr") != std::string::npos ||
+        lower.find("steamvr") != std::string::npos) {
+        return true;
+    }
+    return ::GetModuleHandleA("XR_APILAYER_OFXR_bridge.dll") != nullptr ||
+           ::GetModuleHandleA("OFXR-Bridge.dll") != nullptr;
 }
 
 bool OpenXRRuntimeManager::RequestDisplayRefreshRate(float targetHz) {

@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d12.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <atomic>
 #include "core/graphics_types.h"
@@ -22,6 +23,11 @@ struct DescriptorRecord {
     uint32_t mipLevels;
     uint64_t resourceGeneration; // Keep track of the resource epoch generation
     bool isShaderReadable;       // True if resource can be bound as SRV (no DENY_SHADER_RESOURCE and typeless/float)
+};
+
+struct BarrierDepthCacheEntry {
+    bool isReadableDepth = false;
+    GraphicsResourceIdentity identity{};
 };
 
 struct Dx12DescriptorTrackerStats {
@@ -63,8 +69,21 @@ public:
         int64_t* outResFormat = nullptr,
         uint32_t* outResFlags = nullptr);
 
+    // Fast-path DX12 barrier depth discovery for pre-existing DSV heaps or mid-session injection
+    bool ObserveDepthTransitionBarrier(
+        ID3D12Resource* resource,
+        D3D12_RESOURCE_STATES stateBefore,
+        D3D12_RESOURCE_STATES stateAfter,
+        GraphicsResourceIdentity& outIdentity,
+        bool& outIsSceneDepthToSrv);
+    bool HasObservedReadableBarrierDepth() const;
+
     // Handle Resource Release to prevent stale pointers and UAF
     void OnResourceReleased(ID3D12Resource* resource);
+
+    // Exclude internal STEREIX viewmodel/UI depth stencils from game depth discovery/drop stats
+    void MarkInternalDepthResource(ID3D12Resource* resource);
+    void UnmarkInternalDepthResource(ID3D12Resource* resource);
 
     // Invalidate descriptors mapped to a destroyed heap
     // Note: Heap destruction might be hard to hook cleanly if it's implicitly destroyed.
@@ -96,6 +115,11 @@ private:
     
     // Map of Resource -> list of descriptor handles (for fast invalidation)
     std::unordered_map<ID3D12Resource*, std::vector<SIZE_T>> m_resourceToDescriptors;
+    std::unordered_map<ID3D12Resource*, BarrierDepthCacheEntry> m_barrierDepthCache;
+    std::unordered_set<ID3D12Resource*> m_internalDepthResources;
+    std::unordered_set<SIZE_T> m_internalDsvHandles;
+    std::atomic<bool> m_hasBarrierDepth{false};
+    uint32_t m_loggedBarrierDepthDiagCount = 0;
 
     std::atomic<uint64_t> m_nextGeneration{1};
     std::atomic<uint64_t> m_registerCalls{0};

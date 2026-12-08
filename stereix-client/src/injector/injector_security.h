@@ -20,14 +20,20 @@ namespace injector {
 struct InjectorJobConfig {
     std::string authToken;
     DWORD pid = 0;
-    std::wstring dllPath;
-    std::wstring copySrc;
-    std::wstring copyDst;
     std::wstring logPath;
     std::wstring expectedExeName;
     std::wstring expectedInstallPath;
     std::wstring resultFile;
+    bool hasVerifiedProfile = false;
+    bool userAcknowledgedUntested = false;
+    bool offlineLaunchProofVerified = false;
+    bool isLateAttach = false;
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
+    std::wstring dllPath;
+    std::wstring copySrc;
+    std::wstring copyDst;
     bool allowUnverifiedHotfix = false;
+#endif
 };
 
 inline std::wstring Utf8ToWide(const std::string& s) {
@@ -150,20 +156,40 @@ inline std::wstring ExtractBasenameLower(const std::wstring& path) {
     return (pos == std::wstring::npos) ? norm : norm.substr(pos + 1);
 }
 
-inline bool IsAllowedCallerImagePath(const std::wstring& fullImagePath, const std::wstring& windowsDirOverride = L"") {
+inline bool IsAllowedCallerImagePathWithPolicy(
+    const std::wstring& fullImagePath,
+    bool allowDevRunners,
+    const std::wstring& selfDir = L"",
+    const std::wstring& windowsDirOverride = L"") {
     if (!IsAbsoluteDrivePath(fullImagePath) || HasPathTraversal(fullImagePath)) {
         return false;
     }
     const std::wstring norm = NormalizeWindowsPath(fullImagePath);
     const std::wstring base = ExtractBasenameLower(norm);
 
-    // Direct launcher / dev-runner executables (basename exact match)
-    if (base == L"stereix engine.exe" ||
-        base == L"nexvr engine.exe" ||
-        base == L"electron.exe" ||
-        base == L"node.exe" ||
-        base == L"antigravity.exe") {
-        return true;
+    // Launcher executables MUST sit under canonical install roots (%LOCALAPPDATA%\Programs\,
+    // %ProgramFiles%\, or an immediate ancestor of vr-inject-cli.exe's own directory).
+    if (base == L"stereix engine.exe" || base == L"nexvr engine.exe") {
+        if (norm.find(L"\\appdata\\local\\programs\\") != std::wstring::npos ||
+            norm.find(L"\\program files\\") != std::wstring::npos ||
+            norm.find(L"\\program files (x86)\\") != std::wstring::npos) {
+            return true;
+        }
+        if (!selfDir.empty()) {
+            const std::wstring parentDir = [&]() -> std::wstring {
+                const size_t pos = norm.find_last_of(L'\\');
+                return (pos == std::wstring::npos) ? L"" : norm.substr(0, pos);
+            }();
+            if (!parentDir.empty() && IsPathInsideDirectory(selfDir, parentDir)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Dev runners are ONLY permitted when explicitly enabled (Debug/dev policy); rejected in Release!
+    if (base == L"electron.exe" || base == L"node.exe" || base == L"antigravity.exe") {
+        return allowDevRunners;
     }
 
     // System elevation/shell helpers MUST reside in Windows System32/SysWOW64/WindowsPowerShell or Program Files\PowerShell
@@ -206,27 +232,58 @@ inline bool IsAllowedCallerImagePath(const std::wstring& fullImagePath, const st
     return false;
 }
 
-inline bool ParseJobConfigJson(const std::string& jsonText, InjectorJobConfig& out, std::string& errOut) {
+inline bool IsAllowedCallerImagePath(const std::wstring& fullImagePath, const std::wstring& windowsDirOverride = L"") {
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
+    return IsAllowedCallerImagePathWithPolicy(fullImagePath, true, L"", windowsDirOverride);
+#else
+    return IsAllowedCallerImagePathWithPolicy(fullImagePath, false, L"", windowsDirOverride);
+#endif
+}
+
+inline bool ParseJobConfigJsonWithPolicy(
+    const std::string& jsonText,
+    bool allowDevOverrides,
+    InjectorJobConfig& out,
+    std::string& errOut) {
     try {
         auto j = nlohmann::json::parse(jsonText);
         if (!j.is_object()) {
             errOut = "Job file root must be a JSON object";
             return false;
         }
+        static const std::set<std::string> kReleaseAllowedKeys = {
+            "authToken",
+            "pid",
+            "logPath",
+            "expectedExeName",
+            "expectedInstallPath",
+            "resultFile",
+            "hasVerifiedProfile",
+            "userAcknowledgedUntested",
+            "offlineLaunchProofVerified",
+            "isLateAttach"
+        };
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            const std::string& key = it.key();
+            if (kReleaseAllowedKeys.find(key) != kReleaseAllowedKeys.end()) {
+                continue;
+            }
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
+            if (allowDevOverrides &&
+                (key == "dllPath" || key == "copySrc" || key == "copyDst" || key == "allowUnverifiedHotfix")) {
+                continue;
+            }
+#endif
+            (void)allowDevOverrides;
+            errOut = "Disallowed or unrecognized job-file field rejected by security policy: " + key;
+            return false;
+        }
+
         if (j.contains("authToken") && j["authToken"].is_string()) {
             out.authToken = j["authToken"].get<std::string>();
         }
         if (j.contains("pid") && j["pid"].is_number_unsigned()) {
             out.pid = static_cast<DWORD>(j["pid"].get<uint64_t>());
-        }
-        if (j.contains("dllPath") && j["dllPath"].is_string()) {
-            out.dllPath = Utf8ToWide(j["dllPath"].get<std::string>());
-        }
-        if (j.contains("copySrc") && j["copySrc"].is_string()) {
-            out.copySrc = Utf8ToWide(j["copySrc"].get<std::string>());
-        }
-        if (j.contains("copyDst") && j["copyDst"].is_string()) {
-            out.copyDst = Utf8ToWide(j["copyDst"].get<std::string>());
         }
         if (j.contains("logPath") && j["logPath"].is_string()) {
             out.logPath = Utf8ToWide(j["logPath"].get<std::string>());
@@ -240,14 +297,47 @@ inline bool ParseJobConfigJson(const std::string& jsonText, InjectorJobConfig& o
         if (j.contains("resultFile") && j["resultFile"].is_string()) {
             out.resultFile = Utf8ToWide(j["resultFile"].get<std::string>());
         }
-        if (j.contains("allowUnverifiedHotfix") && j["allowUnverifiedHotfix"].is_boolean()) {
-            out.allowUnverifiedHotfix = j["allowUnverifiedHotfix"].get<bool>();
+        if (j.contains("hasVerifiedProfile") && j["hasVerifiedProfile"].is_boolean()) {
+            out.hasVerifiedProfile = j["hasVerifiedProfile"].get<bool>();
         }
+        if (j.contains("userAcknowledgedUntested") && j["userAcknowledgedUntested"].is_boolean()) {
+            out.userAcknowledgedUntested = j["userAcknowledgedUntested"].get<bool>();
+        }
+        if (j.contains("offlineLaunchProofVerified") && j["offlineLaunchProofVerified"].is_boolean()) {
+            out.offlineLaunchProofVerified = j["offlineLaunchProofVerified"].get<bool>();
+        }
+        if (j.contains("isLateAttach") && j["isLateAttach"].is_boolean()) {
+            out.isLateAttach = j["isLateAttach"].get<bool>();
+        }
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
+        if (allowDevOverrides) {
+            if (j.contains("dllPath") && j["dllPath"].is_string()) {
+                out.dllPath = Utf8ToWide(j["dllPath"].get<std::string>());
+            }
+            if (j.contains("copySrc") && j["copySrc"].is_string()) {
+                out.copySrc = Utf8ToWide(j["copySrc"].get<std::string>());
+            }
+            if (j.contains("copyDst") && j["copyDst"].is_string()) {
+                out.copyDst = Utf8ToWide(j["copyDst"].get<std::string>());
+            }
+            if (j.contains("allowUnverifiedHotfix") && j["allowUnverifiedHotfix"].is_boolean()) {
+                out.allowUnverifiedHotfix = j["allowUnverifiedHotfix"].get<bool>();
+            }
+        }
+#endif
         return true;
     } catch (const std::exception& ex) {
         errOut = ex.what();
         return false;
     }
+}
+
+inline bool ParseJobConfigJson(const std::string& jsonText, InjectorJobConfig& out, std::string& errOut) {
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
+    return ParseJobConfigJsonWithPolicy(jsonText, true, out, errOut);
+#else
+    return ParseJobConfigJsonWithPolicy(jsonText, false, out, errOut);
+#endif
 }
 
 } // namespace injector

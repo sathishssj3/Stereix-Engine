@@ -18,6 +18,9 @@ void DepthLockManager::OnDeviceLost() {
     m_state = DepthLockState::LOST;
     m_snapshot = DepthSnapshot();
     m_verificationFrames = 0;
+    m_missedFrames = 0;
+    m_lastReleasedWidth = 0;
+    m_lastReleasedHeight = 0;
     SubsystemContext::Get().GetDepthCandidateCollector()->Clear();
 }
 
@@ -25,8 +28,11 @@ void DepthLockManager::OnDepthSurfaceReleased(void* resourcePointer) {
     if (!resourcePointer) return;
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_snapshot.identity.nativeHandle == resourcePointer) {
+        m_lastReleasedWidth = m_snapshot.identity.width;
+        m_lastReleasedHeight = m_snapshot.identity.height;
         m_snapshot = DepthSnapshot();
         m_verificationFrames = 0;
+        m_missedFrames = 0;
         if (m_state == DepthLockState::LOCKED ||
             m_state == DepthLockState::VERIFYING ||
             m_state == DepthLockState::REVERIFYING) {
@@ -42,6 +48,9 @@ void DepthLockManager::OnFrameEnd(uint64_t frameNumber, uint32_t deviceGeneratio
         m_state = DepthLockState::RECOVERING;
         m_snapshot = DepthSnapshot();
         m_verificationFrames = 0;
+        m_missedFrames = 0;
+        m_lastReleasedWidth = 0;
+        m_lastReleasedHeight = 0;
     }
 
     auto candidates = SubsystemContext::Get().GetDepthCandidateCollector()->GetCandidatesSnapshot();
@@ -70,23 +79,45 @@ void DepthLockManager::OnFrameEnd(uint64_t frameNumber, uint32_t deviceGeneratio
         case DepthLockState::LOST:
         case DepthLockState::RECOVERING:
             if (bestCandidate && bestCandidate->confidence > 50.0f) {
-                m_state = DepthLockState::VERIFYING;
-                m_verificationFrames = 1;
-                
+                const bool instantSameResRecovery =
+                    (m_state == DepthLockState::LOST || m_state == DepthLockState::RECOVERING) &&
+                    m_lastReleasedWidth > 0 && m_lastReleasedHeight > 0 &&
+                    bestCandidate->identity.width == m_lastReleasedWidth &&
+                    bestCandidate->identity.height == m_lastReleasedHeight;
+
                 m_snapshot.identity = bestCandidate->identity;
                 m_snapshot.confidence = bestCandidate->confidence;
                 m_snapshot.convention = ReverseZDetector::Detect(*bestCandidate, bestCandidate->lastClearDepth);
                 m_snapshot.deviceGeneration = deviceGeneration;
                 m_snapshot.swapchainGeneration = swapchainGeneration;
                 m_snapshot.depthGeneration = m_currentDepthGeneration++;
+                m_missedFrames = 0;
+
+                if (instantSameResRecovery) {
+                    m_state = DepthLockState::LOCKED;
+                    m_verificationFrames = REQUIRED_VERIFICATION_FRAMES;
+                    m_lastReleasedWidth = 0;
+                    m_lastReleasedHeight = 0;
+                } else {
+                    m_state = DepthLockState::VERIFYING;
+                    m_verificationFrames = 1;
+                }
             } else {
                 m_state = DepthLockState::SEARCHING;
             }
             break;
             
         case DepthLockState::VERIFYING:
-        case DepthLockState::REVERIFYING:
+        case DepthLockState::REVERIFYING: {
+            const DepthCandidate* lockedCand = nullptr;
+            for (const auto& cand : candidates) {
+                if (cand.identity == m_snapshot.identity && cand.valid) {
+                    lockedCand = &cand;
+                    break;
+                }
+            }
             if (bestCandidate && bestCandidate->identity == m_snapshot.identity) {
+                m_missedFrames = 0;
                 m_verificationFrames++;
                 m_snapshot.confidence = bestCandidate->confidence;
                 m_snapshot.convention = ReverseZDetector::Detect(*bestCandidate, bestCandidate->lastClearDepth);
@@ -100,26 +131,78 @@ void DepthLockManager::OnFrameEnd(uint64_t frameNumber, uint32_t deviceGeneratio
                                  m_snapshot.identity.format, m_snapshot.confidence);
                     }
                 }
+            } else if (lockedCand && lockedCand->confidence >= 40.0f) {
+                // Still active in frame (e.g., transient secondary DSV tied in score)
+                m_missedFrames = 0;
+                m_verificationFrames++;
+                if (m_verificationFrames >= REQUIRED_VERIFICATION_FRAMES) {
+                    m_state = DepthLockState::LOCKED;
+                }
+            } else if (m_missedFrames < 1) {
+                // Tolerate 1 transient frame miss during verification
+                m_missedFrames++;
             } else {
                 // Lost tracking or best candidate changed
                 m_state = DepthLockState::SEARCHING;
                 m_snapshot = DepthSnapshot();
+                m_verificationFrames = 0;
+                m_missedFrames = 0;
             }
             break;
+        }
             
-        case DepthLockState::LOCKED:
+        case DepthLockState::LOCKED: {
             if (bestCandidate && bestCandidate->identity == m_snapshot.identity) {
+                m_missedFrames = 0;
                 m_snapshot.confidence = bestCandidate->confidence;
-                // Still locked â€” only re-verify if confidence drops below usable stereo threshold
+                // Still locked - only re-verify if confidence drops below usable stereo threshold
                 if (m_snapshot.confidence < 50.0f) {
                     m_state = DepthLockState::REVERIFYING;
                 }
-            } else {
-                // Primary depth buffer changed or got destroyed
+                break;
+            }
+
+            // Hold lock if our buffer is still valid this frame (even if transiently outranked by a sibling DSV)
+            const DepthCandidate* lockedCand = nullptr;
+            for (const auto& cand : candidates) {
+                if (cand.identity == m_snapshot.identity && cand.valid && cand.confidence >= 40.0f) {
+                    lockedCand = &cand;
+                    break;
+                }
+            }
+            if (lockedCand) {
+                m_missedFrames = 0;
+                m_snapshot.confidence = lockedCand->confidence;
+                break;
+            }
+
+            // Seamlessly hand off across ping-pong / swap same-resolution scene DSVs without wiping m_snapshot
+            if (bestCandidate && bestCandidate->valid && bestCandidate->confidence > 50.0f &&
+                bestCandidate->identity.width == m_snapshot.identity.width &&
+                bestCandidate->identity.height == m_snapshot.identity.height) {
+                m_missedFrames++;
+                if (m_missedFrames >= 2) {
+                    m_snapshot.identity = bestCandidate->identity;
+                    m_snapshot.confidence = bestCandidate->confidence;
+                    m_snapshot.convention = ReverseZDetector::Detect(*bestCandidate, bestCandidate->lastClearDepth);
+                    m_snapshot.deviceGeneration = deviceGeneration;
+                    m_snapshot.swapchainGeneration = swapchainGeneration;
+                    m_snapshot.depthGeneration = m_currentDepthGeneration++;
+                    m_missedFrames = 0;
+                }
+                break;
+            }
+
+            // Grace window for transient frame dips before falling back to mono
+            m_missedFrames++;
+            if (m_missedFrames > MAX_LOCKED_MISS_FRAMES) {
                 m_state = DepthLockState::LOST;
                 m_snapshot = DepthSnapshot();
+                m_verificationFrames = 0;
+                m_missedFrames = 0;
             }
             break;
+        }
     }
 
     if (m_state != DepthLockState::LOCKED) {

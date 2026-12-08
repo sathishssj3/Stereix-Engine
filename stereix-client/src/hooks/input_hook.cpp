@@ -13,6 +13,28 @@
 
 namespace vrinject {
 
+namespace {
+bool IsEmergencyHotkeyVk(UINT vk) {
+    switch (vk) {
+        case VK_F4:
+        case VK_F5:
+        case VK_F6:
+        case VK_F7:
+        case VK_F8:
+        case VK_F9:
+        case VK_F10:
+        case VK_F11:
+        case VK_F12:
+        case VK_HOME:
+        case VK_INSERT:
+        case VK_ESCAPE:
+            return true;
+        default:
+            return false;
+    }
+}
+} // namespace
+
 // Trampolines for focus spoofing
 typedef HWND (WINAPI *GetForegroundWindow_t)();
 typedef HWND (WINAPI *GetActiveWindow_t)();
@@ -33,6 +55,35 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return true; // ImGui captured the input
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+    InputHook& inputHook = InputHook::GetInstance();
+    if (inputHook.AreVRControllersActive() && !OverlayManager::GetInstance().IsOverlayVisible()) {
+        switch (msg) {
+            case WM_MOUSEMOVE:
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
+            case WM_MOUSEWHEEL:
+                if (!inputHook.IsVrMenuPointerActive()) {
+                    return 0;
+                }
+                break;
+            case WM_KEYDOWN:
+            case WM_KEYUP:
+            case WM_SYSKEYDOWN:
+            case WM_SYSKEYUP:
+            case WM_CHAR:
+                if (!IsEmergencyHotkeyVk(static_cast<UINT>(wParam))) {
+                    return 0;
+                }
+                break;
+            default:
+                break;
+        }
+    }
 
     // Focus preservation: Keep the game active and listening to input even when running with VR/null driver
     switch (msg) {
@@ -145,6 +196,8 @@ UINT WINAPI HookedGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pD
         UINT res = OriginalGetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
         if (res != (UINT)-1 && pData && uiCommand == RID_INPUT && pcbSize && *pcbSize >= sizeof(RAWINPUT)) {
             RAWINPUT* ri = reinterpret_cast<RAWINPUT*>(pData);
+            const bool vrSuppressPcInput = InputHook::GetInstance().AreVRControllersActive() &&
+                                           !OverlayManager::GetInstance().IsOverlayVisible();
             if (ri->header.dwType == RIM_TYPEMOUSE) {
                 if (OverlayManager::GetInstance().IsOverlayVisible()) {
                     // Prevent raw mouse movement/clicks from leaking into the game while clicking the VR Dashboard
@@ -152,8 +205,22 @@ UINT WINAPI HookedGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pD
                     ri->data.mouse.lLastY = 0;
                     ri->data.mouse.usButtonFlags = 0;
                     ri->data.mouse.usButtonData = 0;
+                } else if (vrSuppressPcInput &&
+                           ri->data.mouse.ulExtraInformation != 0x53545258 &&
+                           !InputHook::GetInstance().IsVrMenuPointerActive()) {
+                    ri->data.mouse.lLastX = 0;
+                    ri->data.mouse.lLastY = 0;
+                    ri->data.mouse.usButtonFlags = 0;
+                    ri->data.mouse.usButtonData = 0;
                 } else if ((ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
                     InputHook::GetInstance().RecordPhysicalMouseDelta(ri->data.mouse.lLastX, ri->data.mouse.lLastY);
+                }
+            } else if (ri->header.dwType == RIM_TYPEKEYBOARD && vrSuppressPcInput) {
+                if (!IsEmergencyHotkeyVk(ri->data.keyboard.VKey)) {
+                    ri->data.keyboard.VKey = 0;
+                    ri->data.keyboard.MakeCode = 0;
+                    ri->data.keyboard.Flags = 0;
+                    ri->data.keyboard.Message = WM_NULL;
                 }
             }
         }
@@ -185,19 +252,30 @@ bool InputHook::Initialize() {
         HMODULE hMod = LoadLibraryA(lib);
         if (hMod) {
             void* pGetState = (void*)GetProcAddress(hMod, "XInputGetState");
+            void* pGetStateEx = (void*)GetProcAddress(hMod, MAKEINTRESOURCEA(100));
+            void* pGetCapabilities = (void*)GetProcAddress(hMod, "XInputGetCapabilities");
+            if (!pGetCapabilities) {
+                pGetCapabilities = (void*)GetProcAddress(hMod, MAKEINTRESOURCEA(4));
+            }
             void* pSetState = (void*)GetProcAddress(hMod, "XInputSetState");
 
             if (pGetState && MH_CreateHook(pGetState, reinterpret_cast<LPVOID>(&HookedXInputGetState), reinterpret_cast<void**>(&GetInstance().OriginalXInputGetState)) == MH_OK) {
                 m_targetXInputGetState = pGetState;
-                MH_EnableHook(pGetState);
                 hooked = true;
+            }
+            if (pGetStateEx && MH_CreateHook(pGetStateEx, reinterpret_cast<LPVOID>(&HookedXInputGetStateEx), reinterpret_cast<void**>(&GetInstance().OriginalXInputGetStateEx)) == MH_OK) {
+                m_targetXInputGetStateEx = pGetStateEx;
+                hooked = true;
+            }
+            if (pGetCapabilities && MH_CreateHook(pGetCapabilities, reinterpret_cast<LPVOID>(&HookedXInputGetCapabilities), reinterpret_cast<void**>(&GetInstance().OriginalXInputGetCapabilities)) == MH_OK) {
+                m_targetXInputGetCapabilities = pGetCapabilities;
             }
             if (pSetState && MH_CreateHook(pSetState, reinterpret_cast<LPVOID>(&HookedXInputSetState), reinterpret_cast<void**>(&GetInstance().OriginalXInputSetState)) == MH_OK) {
                 m_targetXInputSetState = pSetState;
-                MH_EnableHook(pSetState);
             }
             if (hooked) {
-                LOG_INFO("InputHook: Successfully hooked %s", lib);
+                LOG_INFO("InputHook: Successfully hooked %s (GetState=%d, GetStateEx=%d, GetCaps=%d)",
+                         lib, m_targetXInputGetState ? 1 : 0, m_targetXInputGetStateEx ? 1 : 0, m_targetXInputGetCapabilities ? 1 : 0);
                 break;
             }
         }
@@ -219,27 +297,22 @@ bool InputHook::Initialize() {
 
         if (pGetForegroundWindow && MH_CreateHook(pGetForegroundWindow, reinterpret_cast<LPVOID>(&HookedGetForegroundWindow), reinterpret_cast<void**>(&OriginalGetForegroundWindow)) == MH_OK) {
             m_targetGetForegroundWindow = pGetForegroundWindow;
-            MH_EnableHook(pGetForegroundWindow);
             LOG_DEBUG("InputHook: Hooked GetForegroundWindow.");
         }
         if (pGetActiveWindow && MH_CreateHook(pGetActiveWindow, reinterpret_cast<LPVOID>(&HookedGetActiveWindow), reinterpret_cast<void**>(&OriginalGetActiveWindow)) == MH_OK) {
             m_targetGetActiveWindow = pGetActiveWindow;
-            MH_EnableHook(pGetActiveWindow);
             LOG_DEBUG("InputHook: Hooked GetActiveWindow.");
         }
         if (pGetCursorPos && MH_CreateHook(pGetCursorPos, reinterpret_cast<LPVOID>(&HookedGetCursorPos), reinterpret_cast<void**>(&OriginalGetCursorPos)) == MH_OK) {
             m_targetGetCursorPos = pGetCursorPos;
-            MH_EnableHook(pGetCursorPos);
             LOG_DEBUG("InputHook: Hooked GetCursorPos.");
         }
         if (pSetCursor && MH_CreateHook(pSetCursor, reinterpret_cast<LPVOID>(&HookedSetCursor), reinterpret_cast<void**>(&OriginalSetCursor)) == MH_OK) {
             m_targetSetCursor = pSetCursor;
-            MH_EnableHook(pSetCursor);
             LOG_DEBUG("InputHook: Hooked SetCursor.");
         }
         if (pGetRawInputData && MH_CreateHook(pGetRawInputData, reinterpret_cast<LPVOID>(&HookedGetRawInputData), reinterpret_cast<void**>(&OriginalGetRawInputData)) == MH_OK) {
             m_targetGetRawInputData = pGetRawInputData;
-            MH_EnableHook(pGetRawInputData);
             LOG_DEBUG("InputHook: Hooked GetRawInputData.");
         }
     }
@@ -286,6 +359,8 @@ void InputHook::Shutdown() {
     }
     removeHook(m_targetWndProc);
     removeHook(m_targetXInputGetState);
+    removeHook(m_targetXInputGetStateEx);
+    removeHook(m_targetXInputGetCapabilities);
     removeHook(m_targetXInputSetState);
     removeHook(m_targetGetForegroundWindow);
     removeHook(m_targetGetActiveWindow);
@@ -295,14 +370,27 @@ void InputHook::Shutdown() {
 
     g_OriginalWndProc = nullptr;
     OriginalXInputGetState = nullptr;
+    OriginalXInputGetStateEx = nullptr;
+    OriginalXInputGetCapabilities = nullptr;
     OriginalXInputSetState = nullptr;
     OriginalGetForegroundWindow = nullptr;
     OriginalGetActiveWindow = nullptr;
     OriginalGetCursorPos = nullptr;
     OriginalSetCursor = nullptr;
     OriginalGetRawInputData = nullptr;
+    m_notifiedVrGamepadConnect.store(false, std::memory_order_release);
     m_targetHwnd.store(nullptr, std::memory_order_release);
     m_initialized = false;
+}
+
+void InputHook::SetVRControllersActive(bool active) {
+    m_vrControllersActive.store(active, std::memory_order_release);
+    if (active && !m_notifiedVrGamepadConnect.exchange(true, std::memory_order_acq_rel)) {
+        if (HWND hwnd = m_targetHwnd.load(std::memory_order_acquire)) {
+            PostMessageW(hwnd, WM_DEVICECHANGE, 0x0007 /*DBT_DEVNODES_CHANGED*/, 0);
+            LOG_INFO("InputHook: Posted WM_DEVICECHANGE (DBT_DEVNODES_CHANGED) so host game enumerates virtual VR Touch gamepad.");
+        }
+    }
 }
 
 void InputHook::UpdateEmulatedState(const XINPUT_STATE& state) {
@@ -350,60 +438,105 @@ bool InputHook::PollFirstPhysicalXInput(XINPUT_GAMEPAD& outPad) {
     return false;
 }
 
-DWORD WINAPI InputHook::HookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
-    InputHook& self = GetInstance();
-    
-    if (self.OriginalXInputGetState) {
-        DWORD res = self.OriginalXInputGetState(dwUserIndex, pState);
-        
-        if (dwUserIndex == 0 && pState) {
-            if (res == ERROR_SUCCESS) {
-                // Option A: Record physical gamepad look input
+DWORD InputHook::ProcessHookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState, XInputGetState_t origFn, const char* apiLabel) {
+    if (!origFn) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+
+    DWORD res = origFn(dwUserIndex, pState);
+
+    if (dwUserIndex == 0 && pState) {
+        if (res == ERROR_SUCCESS) {
+            // Option A: Record physical gamepad look input
+            const SHORT DEADZONE = 3500;
+            SHORT rx = pState->Gamepad.sThumbRX;
+            SHORT ry = pState->Gamepad.sThumbRY;
+            if (std::abs(rx) > DEADZONE || std::abs(ry) > DEADZONE) {
+                RecordThumbstickDelta(static_cast<float>(rx) / 32768.0f, static_cast<float>(ry) / 32768.0f);
+            }
+
+            // Physical controller is connected. If VR controllers are actively used, merge them:
+            if (m_vrControllersActive.load(std::memory_order_acquire)) {
+                static std::atomic<bool> s_loggedVrPoll{false};
+                if (!s_loggedVrPoll.exchange(true, std::memory_order_relaxed)) {
+                    LOG_INFO("InputHook: Host game actively polling VR Touch controller via %s", apiLabel ? apiLabel : "XInputGetState");
+                }
+                XINPUT_STATE emulatedCopy{};
+                {
+                    std::lock_guard<std::mutex> lock(m_emulatedStateMutex);
+                    emulatedCopy = m_emulatedState;
+                }
+                pState->Gamepad.wButtons |= emulatedCopy.Gamepad.wButtons;
+
+                int newRX = (int)pState->Gamepad.sThumbRX + (int)emulatedCopy.Gamepad.sThumbRX;
+                int newRY = (int)pState->Gamepad.sThumbRY + (int)emulatedCopy.Gamepad.sThumbRY;
+                pState->Gamepad.sThumbRX = (SHORT)(newRX > 32767 ? 32767 : (newRX < -32768 ? -32768 : newRX));
+                pState->Gamepad.sThumbRY = (SHORT)(newRY > 32767 ? 32767 : (newRY < -32768 ? -32768 : newRY));
+                int newLX = (int)pState->Gamepad.sThumbLX + (int)emulatedCopy.Gamepad.sThumbLX;
+                int newLY = (int)pState->Gamepad.sThumbLY + (int)emulatedCopy.Gamepad.sThumbLY;
+                pState->Gamepad.sThumbLX = (SHORT)(newLX > 32767 ? 32767 : (newLX < -32768 ? -32768 : newLX));
+                pState->Gamepad.sThumbLY = (SHORT)(newLY > 32767 ? 32767 : (newLY < -32768 ? -32768 : newLY));
+
+                int newLT = (int)pState->Gamepad.bLeftTrigger + (int)emulatedCopy.Gamepad.bLeftTrigger;
+                int newRT = (int)pState->Gamepad.bRightTrigger + (int)emulatedCopy.Gamepad.bRightTrigger;
+                pState->Gamepad.bLeftTrigger = (BYTE)(newLT > 255 ? 255 : newLT);
+                pState->Gamepad.bRightTrigger = (BYTE)(newRT > 255 ? 255 : newRT);
+
+                pState->dwPacketNumber += emulatedCopy.dwPacketNumber;
+            }
+
+            // In-Headset VR Dashboard toggling via Gamepad (L3 + R3 OR Back + Start)
+            bool isL3R3 = ((pState->Gamepad.wButtons & (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB)) == (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB));
+            bool isBackStart = ((pState->Gamepad.wButtons & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START)) == (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START));
+            bool toggleCombo = isL3R3 || isBackStart;
+
+            static bool s_lastToggleCombo = false;
+            if (toggleCombo && !s_lastToggleCombo) {
+                OverlayManager::GetInstance().ToggleOverlayFromGamepadChord("Gamepad (XInput)");
+            }
+            s_lastToggleCombo = toggleCombo;
+
+            // When VR Dashboard is active: feed controller navigation to ImGui & mask game gameplay buttons
+            if (OverlayManager::GetInstance().IsOverlayVisible()) {
+                OverlayManager::GetInstance().FeedGamepadInput(pState->Gamepad);
+
+                pState->Gamepad.wButtons = 0;
+                pState->Gamepad.bLeftTrigger = 0;
+                pState->Gamepad.bRightTrigger = 0;
+                pState->Gamepad.sThumbLX = 0;
+                pState->Gamepad.sThumbLY = 0;
+                pState->Gamepad.sThumbRX = 0;
+                pState->Gamepad.sThumbRY = 0;
+            }
+            return ERROR_SUCCESS;
+        } else {
+            if (m_vrControllersActive.load(std::memory_order_acquire)) {
+                static std::atomic<bool> s_loggedVrPollEmulated{false};
+                if (!s_loggedVrPollEmulated.exchange(true, std::memory_order_relaxed)) {
+                    LOG_INFO("InputHook: Host game actively polling VR Touch controller via %s", apiLabel ? apiLabel : "XInputGetState");
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_emulatedStateMutex);
+                    *pState = m_emulatedState;
+                }
                 const SHORT DEADZONE = 3500;
                 SHORT rx = pState->Gamepad.sThumbRX;
                 SHORT ry = pState->Gamepad.sThumbRY;
                 if (std::abs(rx) > DEADZONE || std::abs(ry) > DEADZONE) {
-                    self.RecordThumbstickDelta(static_cast<float>(rx) / 32768.0f, static_cast<float>(ry) / 32768.0f);
+                    RecordThumbstickDelta(static_cast<float>(rx) / 32768.0f, static_cast<float>(ry) / 32768.0f);
                 }
 
-                // Physical controller is connected. If VR controllers are actively used, merge them:
-                if (self.m_vrControllersActive.load(std::memory_order_acquire)) {
-                    XINPUT_STATE emulatedCopy{};
-                    {
-                        std::lock_guard<std::mutex> lock(self.m_emulatedStateMutex);
-                        emulatedCopy = self.m_emulatedState;
-                    }
-                    pState->Gamepad.wButtons |= emulatedCopy.Gamepad.wButtons;
-                    
-                    int newRX = (int)pState->Gamepad.sThumbRX + (int)emulatedCopy.Gamepad.sThumbRX;
-                    int newRY = (int)pState->Gamepad.sThumbRY + (int)emulatedCopy.Gamepad.sThumbRY;
-                    pState->Gamepad.sThumbRX = (SHORT)(newRX > 32767 ? 32767 : (newRX < -32768 ? -32768 : newRX));
-                    pState->Gamepad.sThumbRY = (SHORT)(newRY > 32767 ? 32767 : (newRY < -32768 ? -32768 : newRY));
-                    int newLX = (int)pState->Gamepad.sThumbLX + (int)emulatedCopy.Gamepad.sThumbLX;
-                    int newLY = (int)pState->Gamepad.sThumbLY + (int)emulatedCopy.Gamepad.sThumbLY;
-                    pState->Gamepad.sThumbLX = (SHORT)(newLX > 32767 ? 32767 : (newLX < -32768 ? -32768 : newLX));
-                    pState->Gamepad.sThumbLY = (SHORT)(newLY > 32767 ? 32767 : (newLY < -32768 ? -32768 : newLY));
-                    
-                    int newLT = (int)pState->Gamepad.bLeftTrigger + (int)emulatedCopy.Gamepad.bLeftTrigger;
-                    int newRT = (int)pState->Gamepad.bRightTrigger + (int)emulatedCopy.Gamepad.bRightTrigger;
-                    pState->Gamepad.bLeftTrigger = (BYTE)(newLT > 255 ? 255 : newLT);
-                    pState->Gamepad.bRightTrigger = (BYTE)(newRT > 255 ? 255 : newRT);
-                    
-                    pState->dwPacketNumber += emulatedCopy.dwPacketNumber;
-                }
-
-                // In-Headset VR Dashboard toggling via Gamepad (L3 + R3 OR Back + Start)
+                // In-Headset VR Dashboard toggling for VR controllers emulating gamepad
                 bool isL3R3 = ((pState->Gamepad.wButtons & (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB)) == (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB));
                 bool isBackStart = ((pState->Gamepad.wButtons & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START)) == (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START));
                 bool toggleCombo = isL3R3 || isBackStart;
 
-                static bool s_lastToggleCombo = false;
-                if (toggleCombo && !s_lastToggleCombo) {
-                    OverlayManager::GetInstance().ToggleOverlayFromGamepadChord("Gamepad (XInput)");
+                static bool s_lastVrToggleCombo = false;
+                if (toggleCombo && !s_lastVrToggleCombo) {
+                    OverlayManager::GetInstance().ToggleOverlayFromGamepadChord("VR Emulated Gamepad");
                 }
-                s_lastToggleCombo = toggleCombo;
+                s_lastVrToggleCombo = toggleCombo;
 
-                // When VR Dashboard is active: feed controller navigation to ImGui & mask game gameplay buttons
                 if (OverlayManager::GetInstance().IsOverlayVisible()) {
                     OverlayManager::GetInstance().FeedGamepadInput(pState->Gamepad);
 
@@ -416,50 +549,53 @@ DWORD WINAPI InputHook::HookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pS
                     pState->Gamepad.sThumbRY = 0;
                 }
                 return ERROR_SUCCESS;
-            } else {
-                if (self.m_vrControllersActive.load(std::memory_order_acquire)) {
-                    {
-                        std::lock_guard<std::mutex> lock(self.m_emulatedStateMutex);
-                        *pState = self.m_emulatedState;
-                    }
-                    const SHORT DEADZONE = 3500;
-                    SHORT rx = pState->Gamepad.sThumbRX;
-                    SHORT ry = pState->Gamepad.sThumbRY;
-                    if (std::abs(rx) > DEADZONE || std::abs(ry) > DEADZONE) {
-                        self.RecordThumbstickDelta(static_cast<float>(rx) / 32768.0f, static_cast<float>(ry) / 32768.0f);
-                    }
-
-                    // In-Headset VR Dashboard toggling for VR controllers emulating gamepad
-                    bool isL3R3 = ((pState->Gamepad.wButtons & (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB)) == (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB));
-                    bool isBackStart = ((pState->Gamepad.wButtons & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START)) == (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START));
-                    bool toggleCombo = isL3R3 || isBackStart;
-
-                    static bool s_lastVrToggleCombo = false;
-                    if (toggleCombo && !s_lastVrToggleCombo) {
-                        OverlayManager::GetInstance().ToggleOverlayFromGamepadChord("VR Emulated Gamepad");
-                    }
-                    s_lastVrToggleCombo = toggleCombo;
-
-                    if (OverlayManager::GetInstance().IsOverlayVisible()) {
-                        OverlayManager::GetInstance().FeedGamepadInput(pState->Gamepad);
-
-                        pState->Gamepad.wButtons = 0;
-                        pState->Gamepad.bLeftTrigger = 0;
-                        pState->Gamepad.bRightTrigger = 0;
-                        pState->Gamepad.sThumbLX = 0;
-                        pState->Gamepad.sThumbLY = 0;
-                        pState->Gamepad.sThumbRX = 0;
-                        pState->Gamepad.sThumbRY = 0;
-                    }
-                    return ERROR_SUCCESS;
-                }
-                return res;
             }
+            return res;
         }
-        return res;
     }
-    
-    return ERROR_DEVICE_NOT_CONNECTED;
+    return res;
+}
+
+DWORD WINAPI InputHook::HookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
+    InputHook& self = GetInstance();
+    return self.ProcessHookedXInputGetState(dwUserIndex, pState, self.OriginalXInputGetState, "XInputGetState");
+}
+
+DWORD WINAPI InputHook::HookedXInputGetStateEx(DWORD dwUserIndex, XINPUT_STATE* pState) {
+    InputHook& self = GetInstance();
+    return self.ProcessHookedXInputGetState(dwUserIndex, pState, self.OriginalXInputGetStateEx, "XInputGetStateEx");
+}
+
+DWORD InputHook::ProcessHookedXInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, XINPUT_CAPABILITIES* pCapabilities, XInputGetCapabilities_t origFn) {
+    DWORD res = origFn ? origFn(dwUserIndex, dwFlags, pCapabilities) : ERROR_DEVICE_NOT_CONNECTED;
+    if (dwUserIndex == 0 && pCapabilities && res != ERROR_SUCCESS &&
+        m_vrControllersActive.load(std::memory_order_acquire)) {
+        ZeroMemory(pCapabilities, sizeof(*pCapabilities));
+        pCapabilities->Type = XINPUT_DEVTYPE_GAMEPAD;
+        pCapabilities->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
+        pCapabilities->Flags = 0;
+        pCapabilities->Gamepad.wButtons = 0xF3FF;
+        pCapabilities->Gamepad.bLeftTrigger = 0xFF;
+        pCapabilities->Gamepad.bRightTrigger = 0xFF;
+        pCapabilities->Gamepad.sThumbLX = static_cast<SHORT>(0xFFC0);
+        pCapabilities->Gamepad.sThumbLY = static_cast<SHORT>(0xFFC0);
+        pCapabilities->Gamepad.sThumbRX = static_cast<SHORT>(0xFFC0);
+        pCapabilities->Gamepad.sThumbRY = static_cast<SHORT>(0xFFC0);
+        pCapabilities->Vibration.wLeftMotorSpeed = 0xFF;
+        pCapabilities->Vibration.wRightMotorSpeed = 0xFF;
+
+        static std::atomic<bool> s_loggedCaps{false};
+        if (!s_loggedCaps.exchange(true, std::memory_order_relaxed)) {
+            LOG_INFO("InputHook: Host game discovered virtual VR Touch gamepad via XInputGetCapabilities (slot 0)");
+        }
+        return ERROR_SUCCESS;
+    }
+    return res;
+}
+
+DWORD WINAPI InputHook::HookedXInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, XINPUT_CAPABILITIES* pCapabilities) {
+    InputHook& self = GetInstance();
+    return self.ProcessHookedXInputGetCapabilities(dwUserIndex, dwFlags, pCapabilities, self.OriginalXInputGetCapabilities);
 }
 
 DWORD WINAPI InputHook::HookedXInputSetState(DWORD dwUserIndex, XINPUT_VIBRATION* pVibration) {
@@ -726,6 +862,9 @@ void InputHook::CaptureThreadLoop() {
 
 LRESULT CALLBACK InputHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     InputHook& self = GetInstance();
+    if (self.AreVRControllersActive()) {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
     HWND targetHwnd = self.m_targetHwnd.load(std::memory_order_acquire);
     if (nCode == HC_ACTION && targetHwnd) {
         KBDLLHOOKSTRUCT* kbd = (KBDLLHOOKSTRUCT*)lParam;
@@ -763,6 +902,9 @@ LRESULT CALLBACK InputHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
 
 LRESULT CALLBACK InputHook::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     InputHook& self = GetInstance();
+    if (self.AreVRControllersActive()) {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
     HWND targetHwnd = self.m_targetHwnd.load(std::memory_order_acquire);
     if (nCode == HC_ACTION && targetHwnd) {
         MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lParam;

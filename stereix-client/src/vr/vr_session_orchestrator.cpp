@@ -1,5 +1,6 @@
 #include "vr/vr_session_orchestrator.h"
 #include "core/logger.h"
+#include "core/config_manager.h"
 #include "core/subsystem_context.h"
 #include "core/engine_scanners/universal_scanner.h"
 #ifndef WIN32_LEAN_AND_MEAN
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 
 namespace vrinject {
 
@@ -22,49 +24,67 @@ std::string ToLowerCopy(std::string s) {
 } // namespace
 
 VrSessionOrchestrator::~VrSessionOrchestrator() {
+    UnregisterHandInteractionAdapter();
+    m_externalHandBridge.Shutdown();
     UnregisterAdapter();
 }
 
 bool VrSessionOrchestrator::RegisterAdapter(const IStereixEngineAdapter* adapter) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!adapter ||
-        adapter->structSize != sizeof(IStereixEngineAdapter) ||
-        adapter->abiVersion != STEREIX_ADAPTER_ABI_VERSION ||
-        !adapter->ProbeCapabilities || !adapter->OnFrameUpdate || !adapter->RestoreOriginalState) {
-        LOG_WARN("VrSessionOrchestrator: Rejected invalid or ABI-mismatched engine adapter.");
+    if (!m_adapterBreaker.AttachV1WithShim(adapter)) {
+        m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+        m_telemetry.adapterFaultCount = m_adapterBreaker.GetFaultCount();
         return false;
     }
 
-    StereixAdapterDescriptor desc{};
-    desc.structSize = sizeof(StereixAdapterDescriptor);
-    desc.abiVersion = STEREIX_ADAPTER_ABI_VERSION;
-    if (!adapter->ProbeCapabilities(adapter->userContext, &desc)) {
-        LOG_INFO("VrSessionOrchestrator: Adapter capability probe reported unavailable — staying on Layer 1 Universal Core.");
+    m_activeAdapterCaps = m_adapterBreaker.GetSupportedCapabilities();
+    m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+    m_telemetry.adapterFaultCount = m_adapterBreaker.GetFaultCount();
+    const auto& desc = m_adapterBreaker.GetDescriptor();
+    LOG_INFO("VrSessionOrchestrator: Registered Layer 2 adapter '%s' (engine=%s, caps=0x%08X, abi=v1->v2).",
+             desc.adapterName, desc.engineFamily, m_activeAdapterCaps);
+    return true;
+}
+
+bool VrSessionOrchestrator::RegisterAdapterV2(const IStereixEngineAdapterV2* adapter) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_adapterBreaker.AttachV2(adapter)) {
+        m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+        m_telemetry.adapterFaultCount = m_adapterBreaker.GetFaultCount();
         return false;
     }
 
-    m_adapter = *adapter;
-    m_adapterDesc = desc;
-    m_activeAdapterCaps = desc.supportedCapabilities;
-    m_hasAdapter = true;
-    LOG_INFO("VrSessionOrchestrator: Registered Layer 2 adapter '%s' (engine=%s, caps=0x%08X).",
-             m_adapterDesc.adapterName, m_adapterDesc.engineFamily, m_activeAdapterCaps);
+    m_activeAdapterCaps = m_adapterBreaker.GetSupportedCapabilities();
+    m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+    m_telemetry.adapterFaultCount = m_adapterBreaker.GetFaultCount();
+    const auto& desc = m_adapterBreaker.GetDescriptor();
+    LOG_INFO("VrSessionOrchestrator: Registered Layer 2 v2 adapter '%s' (engine=%s, caps=0x%08X).",
+             desc.adapterName, desc.engineFamily, m_activeAdapterCaps);
+    return true;
+}
+
+bool VrSessionOrchestrator::RegisterAdapterFromQuery(StereixGetInterfaceFn getInterfaceFn) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_adapterBreaker.AttachFromQuery(getInterfaceFn)) {
+        m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+        m_telemetry.adapterFaultCount = m_adapterBreaker.GetFaultCount();
+        return false;
+    }
+
+    m_activeAdapterCaps = m_adapterBreaker.GetSupportedCapabilities();
+    m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+    m_telemetry.adapterFaultCount = m_adapterBreaker.GetFaultCount();
     return true;
 }
 
 void VrSessionOrchestrator::UnregisterAdapter() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_hasAdapter) return;
-    if (m_adapter.RestoreOriginalState) {
-        m_adapter.RestoreOriginalState(m_adapter.userContext);
-    }
-    if (m_adapter.Shutdown) {
-        m_adapter.Shutdown(m_adapter.userContext);
-    }
-    m_adapter = {};
-    m_adapterDesc = {};
+    m_adapterBreaker.RestoreAndDetach();
     m_activeAdapterCaps = STEREIX_CAP_NONE;
-    m_hasAdapter = false;
+    m_lastAdapterSceneHint = STEREIX_SCENE_HINT_UNKNOWN;
+    m_cursorVisibleStreak = 0u;
+    m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+    m_telemetry.adapterFaultCount = 0u;
 }
 
 StereixStereoTier VrSessionOrchestrator::ResolveStereoTier(
@@ -259,13 +279,14 @@ void VrSessionOrchestrator::UpdateFrame(
         IStereixEngineAdapter extAbi = m_externalBridge.MakeCAbiAdapter();
         if (extAbi.ProbeCapabilities &&
             extAbi.ProbeCapabilities(extAbi.userContext, &extDesc) == 1 &&
-            (extDesc.supportedCapabilities & STEREIX_CAP_FIRST_PERSON_ATTACH) != 0u &&
-            m_dataSpaceCameraAdapter->GetFirstPersonPreset() == FirstPersonPreset::OffThirdPerson) {
-            m_dataSpaceCameraAdapter->SetFirstPersonPreset(FirstPersonPreset::EyeLevelFirstPerson);
-            LOG_INFO("[FPV] External Layer 2 skeletal adapter '%s' connected -> auto-activating FPP (EyeLevelFirstPerson preset).",
-                     extDesc.adapterName);
+            (extDesc.supportedCapabilities & STEREIX_CAP_FIRST_PERSON_ATTACH) != 0u) {
+            if (m_dataSpaceCameraAdapter->GetFirstPersonPreset() == FirstPersonPreset::OffThirdPerson) {
+                m_dataSpaceCameraAdapter->SetFirstPersonPreset(FirstPersonPreset::EyeLevelFirstPerson);
+                LOG_INFO("[FPV] External Layer 2 skeletal adapter '%s' connected -> auto-activating FPP (EyeLevelFirstPerson preset).",
+                         extDesc.adapterName);
+            }
+            m_externalFppAutoEnabled = true;
         }
-        m_externalFppAutoEnabled = true;
     }
     const FirstPersonPreset currentFppPreset = GetFirstPersonPreset();
     auto* scanner = SubsystemContext::Get().GetUniversalScanner();
@@ -274,16 +295,32 @@ void VrSessionOrchestrator::UpdateFrame(
     bool customAdapterAttached = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        customAdapterAttached = (m_hasAdapter && m_adapter.userContext != m_dataSpaceCameraAdapter.get());
+        customAdapterAttached =
+            m_adapterBreaker.IsAttached() &&
+            !m_adapterBreaker.IsTripped() &&
+            (m_adapterBreaker.GetActiveUserContext() != m_dataSpaceCameraAdapter.get());
     }
     const bool extOrCustomAttached = externalLayer2Connected || customAdapterAttached;
     const bool anyBackendAttached = extOrCustomAttached || dsAttached || cbvAttached;
+    if (mergedScene.cursorVisibleInGame) {
+        ++m_cursorVisibleStreak;
+    } else {
+        m_cursorVisibleStreak = 0u;
+    }
+    const StereixAdapterSceneHint effectivePreHint =
+        (mergedScene.adapterSceneHint != STEREIX_SCENE_HINT_UNKNOWN)
+            ? mergedScene.adapterSceneHint
+            : m_lastAdapterSceneHint;
+    // Layer 2 adapters report authoritative game scene/menu state directly; never let Win32
+    // cursor polling or transient edge-luminance letterbox heuristics drop FPP during active gameplay.
+    const bool sustainedCursorBlock = extOrCustomAttached ? false : mergedScene.cursorVisibleInGame;
+    const bool effectiveLetterboxBlock = extOrCustomAttached ? false : mergedScene.letterboxBarsDetected;
     const bool gameplayBlockedByScene =
         (mergedScene.manualOverride == TheaterOverrideMode::FORCE_THEATER) ||
-        mergedScene.cursorVisibleInGame ||
-        mergedScene.letterboxBarsDetected ||
-        (mergedScene.adapterSceneHint != STEREIX_SCENE_HINT_UNKNOWN &&
-         mergedScene.adapterSceneHint != STEREIX_SCENE_HINT_GAMEPLAY);
+        sustainedCursorBlock ||
+        effectiveLetterboxBlock ||
+        (effectivePreHint != STEREIX_SCENE_HINT_UNKNOWN &&
+         effectivePreHint != STEREIX_SCENE_HINT_GAMEPLAY);
 
     const bool readOnlyDiscoveryActive = mergedScene.readOnlyCameraDiscovery;
     const bool allowExtOrCustomWrite =
@@ -293,6 +330,7 @@ void VrSessionOrchestrator::UpdateFrame(
         !gameplayBlockedByScene;
     const bool allowDataSpaceWrite =
         !readOnlyDiscoveryActive &&
+        !extOrCustomAttached &&
         dsAttached &&
         (currentFppPreset != FirstPersonPreset::OffThirdPerson) &&
         !gameplayBlockedByScene &&
@@ -309,7 +347,7 @@ void VrSessionOrchestrator::UpdateFrame(
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         vramBudget = m_telemetry.dedicatedVramBudgetBytes;
-        if (m_hasAdapter && m_adapter.OnFrameUpdate) {
+        if (m_adapterBreaker.IsAttached() && !m_adapterBreaker.IsTripped()) {
             StereixAdapterFrameInput in{};
             in.structSize = sizeof(StereixAdapterFrameInput);
             in.abiVersion = STEREIX_ADAPTER_ABI_VERSION;
@@ -327,14 +365,16 @@ void VrSessionOrchestrator::UpdateFrame(
             in.targetEyeIndex = (m_aerEyeToggle++) & 1u;
             in.requestFirstPerson = adapterFirstPersonReq;
             in.requestHideOriginalHud = (hudSettings.hideOriginalHud && m_originalHudHideRequested) ? 1u : 0u;
+            in.framePoseId = pose.framePoseId;
 
             StereixAdapterFrameOutput out{};
             out.structSize = sizeof(StereixAdapterFrameOutput);
             out.abiVersion = STEREIX_ADAPTER_ABI_VERSION;
-            if (m_adapter.OnFrameUpdate(m_adapter.userContext, &in, &out)) {
+            if (m_adapterBreaker.InvokeFrameUpdate(&in, &out)) {
                 liveCaps = out.activeCapabilities;
                 if (out.sceneHint != STEREIX_SCENE_HINT_UNKNOWN) {
                     mergedScene.adapterSceneHint = static_cast<StereixAdapterSceneHint>(out.sceneHint);
+                    m_lastAdapterSceneHint = mergedScene.adapterSceneHint;
                 }
                 hudIsolationVerified = (liveCaps & STEREIX_CAP_HUD_SELECTIVE_ISOLATION) != 0;
                 originalHudHidden = (out.originalHudSafelyHidden != 0) && hudIsolationVerified;
@@ -343,10 +383,60 @@ void VrSessionOrchestrator::UpdateFrame(
                     liveCaps |= STEREIX_CAP_CAMERA_WRITE_6DOF;
                 }
                 camMode = static_cast<StereixCameraControlMode>(out.activeCameraMode);
+
+                bool authOk = (out.hasAuthoritativeCamera != 0u) &&
+                              std::isfinite(out.cameraFovDeg) &&
+                              out.cameraFovDeg > 5.0f && out.cameraFovDeg < 160.0f;
+                if (authOk) {
+                    for (int k = 0; k < 16; ++k) {
+                        if (!std::isfinite(out.viewMatrix[k])) {
+                            authOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (authOk) {
+                    m_authCamera.valid = true;
+                    m_authCamera.renderedPoseId = out.renderedPoseId;
+                    m_authCamera.reversedZ = (out.cameraReversedZ != 0u);
+                    m_authCamera.leftHanded = (out.cameraLeftHanded != 0u);
+                    m_authCamera.fovIsVertical = (out.cameraFovIsVertical != 0u);
+                    m_authCamera.fovDeg = out.cameraFovDeg;
+                    m_authCamera.nearPlane = (std::isfinite(out.cameraNearPlane) && out.cameraNearPlane > 0.001f && out.cameraNearPlane < 5.0f)
+                        ? out.cameraNearPlane : 0.08f;
+                    m_authCamera.farPlane = (std::isfinite(out.cameraFarPlane) && out.cameraFarPlane > m_authCamera.nearPlane)
+                        ? out.cameraFarPlane : 1000.0f;
+                    m_authCamera.aspectHint = (std::isfinite(out.cameraAspectHint) && out.cameraAspectHint > 0.2f && out.cameraAspectHint < 5.0f)
+                        ? out.cameraAspectHint : 0.0f;
+                    std::memcpy(m_authCamera.viewMatrix, out.viewMatrix, sizeof(m_authCamera.viewMatrix));
+                } else {
+                    m_authCamera.valid = false;
+                    m_authCamera.renderedPoseId = 0u;
+                }
+            } else {
+                m_authCamera.valid = false;
+                m_authCamera.renderedPoseId = 0u;
+                if (m_adapterBreaker.IsTripped()) {
+                    liveCaps = STEREIX_CAP_NONE;
+                    m_activeAdapterCaps = STEREIX_CAP_NONE;
+                    hudIsolationVerified = false;
+                    originalHudHidden = false;
+                    inGame6DofApplied = false;
+                    camMode = STEREIX_CAMERA_MODE_3DOF_INPUT_ONLY;
+                }
             }
+        } else {
+            m_authCamera.valid = false;
+            m_authCamera.renderedPoseId = 0u;
         }
+        m_telemetry.adapterBreakerState = AdapterCircuitBreaker::StateName(m_adapterBreaker.GetState());
+        m_telemetry.adapterFaultCount = m_adapterBreaker.GetFaultCount();
     }
 
+    if (extOrCustomAttached && mergedScene.adapterSceneHint == STEREIX_SCENE_HINT_GAMEPLAY) {
+        mergedScene.cursorVisibleInGame = false;
+        mergedScene.letterboxBarsDetected = false;
+    }
     outScene = m_sceneClassifier.Update(mergedScene);
     const bool theaterActive = (outScene.mode == SceneDisplayMode::THEATER_2D);
     outCinemaAnchor = m_sceneClassifier.UpdateCinemaAnchor(
@@ -576,6 +666,98 @@ void VrSessionOrchestrator::UpdateFrame(
         m_telemetry.fppViewmodelActive = prereqs.allPassed;
         m_telemetry.fppViewmodelDenialReason = prereqs.denialReason;
     }
+
+    // Opt-in modular hand-based object interaction pipeline (Tracking -> Gesture -> Adapter Control -> Rig Render)
+    if ((frameIndex % 30ULL) == 0ULL && !m_externalHandBridge.IsPluginConnected()) {
+        if (m_externalHandBridge.TryProbeExternalPlugin()) {
+            IStereixHandInteractionAdapter extHandAbi = m_externalHandBridge.MakeCAbiAdapter();
+            RegisterHandInteractionAdapter(&extHandAbi);
+        }
+    }
+
+    HandInteractionConfig handCfg{};
+    if (const auto* cfgMgrHand = SubsystemContext::Get().GetConfig()) {
+        const auto& c = cfgMgrHand->GetConfig();
+        handCfg.enabled = c.enableHandInteraction;
+        handCfg.allowControllerFallback = c.handInteractionControllerFallback;
+        handCfg.allowInputActivateFallback = c.handInteractionAllowInputActivateFallback;
+    }
+
+    StereixTrackedHandSnapshot handsSnap[2]{};
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        handsSnap[0] = m_latestTrackedHands[0];
+        handsSnap[1] = m_latestTrackedHands[1];
+    }
+
+    const float handDt = (std::isfinite(sceneInputs.dtSeconds) && sceneInputs.dtSeconds > 0.0f)
+        ? sceneInputs.dtSeconds : (1.0f / 72.0f);
+    RecognizedHandGesture gestures[2]{};
+    gestures[0] = m_handGestureRecognizer.Update(0u, handsSnap[0], handDt);
+    gestures[1] = m_handGestureRecognizer.Update(1u, handsSnap[1], handDt);
+
+    const bool sceneAllowsHandGameplay =
+        (outScene.mode == SceneDisplayMode::GAMEPLAY_STEREO) &&
+        !theaterActive &&
+        !gameplayBlockedByScene;
+
+    HandInteractionStatus interactStatus[2]{};
+    m_handInteractionController.Update(
+        frameIndex, handCfg, sceneAllowsHandGameplay,
+        handsSnap, gestures, interactStatus);
+
+    const bool confirmedGrabbed[2] = {
+        (interactStatus[0].state == HandInteractionState::GrabbedConfirmed && interactStatus[0].heldObjectId != 0u),
+        (interactStatus[1].state == HandInteractionState::GrabbedConfirmed && interactStatus[1].heldObjectId != 0u)
+    };
+    const bool confirmedHover[2] = {
+        (interactStatus[0].state == HandInteractionState::HoveringConfirmed && interactStatus[0].hoveredObjectId != 0u),
+        (interactStatus[1].state == HandInteractionState::HoveringConfirmed && interactStatus[1].hoveredObjectId != 0u)
+    };
+    const HandRigVisualFrame visualFrame = m_handRigRenderer.BuildVisualFrame(
+        handCfg.enabled, handsSnap, gestures, confirmedGrabbed, confirmedHover, handDt);
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_latestHandGestures[0] = gestures[0];
+        m_latestHandGestures[1] = gestures[1];
+        m_latestHandInteractStatus[0] = interactStatus[0];
+        m_latestHandInteractStatus[1] = interactStatus[1];
+        m_latestHandRigFrame = visualFrame;
+    }
+}
+
+void VrSessionOrchestrator::SetTrackedHandsSnapshot(const StereixTrackedHandSnapshot hands[2]) {
+    if (!hands) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_latestTrackedHands[0] = hands[0];
+    m_latestTrackedHands[1] = hands[1];
+}
+
+bool VrSessionOrchestrator::RegisterHandInteractionAdapter(const IStereixHandInteractionAdapter* adapter) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_handInteractionController.RegisterAdapter(adapter);
+}
+
+void VrSessionOrchestrator::UnregisterHandInteractionAdapter() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_handInteractionController.UnregisterAdapter();
+}
+
+HandRigVisualFrame VrSessionOrchestrator::GetHandRigVisualFrame() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_latestHandRigFrame;
+}
+
+HandInteractionStatus VrSessionOrchestrator::GetHandInteractionStatus(int handIdx) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int idx = (handIdx == 1) ? 1 : 0;
+    return m_latestHandInteractStatus[idx];
+}
+
+bool VrSessionOrchestrator::ConsumeVerifiedHandActivatePulse() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_handInteractionController.ConsumeVerifiedActivateInputPulse();
 }
 
 VrTelemetrySnapshot VrSessionOrchestrator::GetTelemetrySnapshot() const {
@@ -596,9 +778,9 @@ void VrSessionOrchestrator::ToggleOriginalHud() {
 
 void VrSessionOrchestrator::CycleTheaterOverride() {
     if (m_theaterOverride == TheaterOverrideMode::AUTO) {
-        m_theaterOverride = TheaterOverrideMode::FORCE_THEATER;
-    } else if (m_theaterOverride == TheaterOverrideMode::FORCE_THEATER) {
         m_theaterOverride = TheaterOverrideMode::FORCE_VR;
+    } else if (m_theaterOverride == TheaterOverrideMode::FORCE_VR) {
+        m_theaterOverride = TheaterOverrideMode::FORCE_THEATER;
     } else {
         m_theaterOverride = TheaterOverrideMode::AUTO;
     }
@@ -609,12 +791,18 @@ void VrSessionOrchestrator::CycleTheaterOverride() {
 void VrSessionOrchestrator::CycleFirstPersonCamera() {
     if (!m_dataSpaceCameraAdapter) {
         m_dataSpaceCameraAdapter = std::make_unique<DataSpaceCameraAdapter>();
-        if (!m_hasAdapter) {
+        if (!m_adapterBreaker.IsAttached()) {
             IStereixEngineAdapter cAbi = m_dataSpaceCameraAdapter->MakeCAbiAdapter();
             RegisterAdapter(&cAbi);
         }
     }
     const FirstPersonPreset next = m_dataSpaceCameraAdapter->CycleFirstPersonPreset();
+    if (next != FirstPersonPreset::OffThirdPerson &&
+        m_theaterOverride == TheaterOverrideMode::FORCE_THEATER) {
+        m_theaterOverride = TheaterOverrideMode::AUTO;
+        LOG_INFO("[FPV] [F5] Cleared ForceTheater override -> Auto so First-Person preset '%s' can activate.",
+                 DataSpaceCameraAdapter::PresetName(next));
+    }
     m_loggedOcclusionStatus = false;
     m_loggedStereoSync = false;
     const FppCameraState curState = GetFppCameraState();
@@ -720,7 +908,7 @@ void VrSessionOrchestrator::UpdateLockedCameraMemory(
     }
     if (!m_dataSpaceCameraAdapter) {
         m_dataSpaceCameraAdapter = std::make_unique<DataSpaceCameraAdapter>();
-        if (!m_hasAdapter) {
+        if (!m_adapterBreaker.IsAttached()) {
             IStereixEngineAdapter cAbi = m_dataSpaceCameraAdapter->MakeCAbiAdapter();
             RegisterAdapter(&cAbi);
         }
@@ -758,6 +946,143 @@ FppViewmodelPrereqStatus VrSessionOrchestrator::GetFppViewmodelPrereqStatus() co
 
 uint32_t VrSessionOrchestrator::GetFppNonPersistingStreak() const {
     return m_dataSpaceCameraAdapter ? m_dataSpaceCameraAdapter->GetNonPersistingWriteStreak() : 0u;
+}
+
+bool VrSessionOrchestrator::GetAuthoritativeCamera(AuthoritativeLayer2Camera& outCam) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    outCam = m_authCamera;
+    return m_authCamera.valid;
+}
+
+uint64_t VrSessionOrchestrator::GetLatestRenderedPoseId() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_authCamera.valid ? m_authCamera.renderedPoseId : 0ULL;
+}
+
+float VrSessionOrchestrator::GetMeasuredFps() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_perfDiag.lastMeasuredFps;
+}
+
+void VrSessionOrchestrator::RecordFrameDiagnostics(
+    float frameMs,
+    float cpuMs,
+    float gpuStereoMs,
+    float xrWaitMs,
+    uint64_t totalDroppedFrames,
+    uint64_t poseAgeFrames,
+    bool posePaired,
+    bool camValid,
+    bool stereoValid,
+    bool osrExecuted,
+    uint64_t vramUsedBytes,
+    uint64_t vramBudgetBytes) {
+    const float safeFrameMs = (std::isfinite(frameMs) && frameMs > 0.01f && frameMs < 10000.0f) ? frameMs : 13.89f;
+    const float safeCpuMs = (std::isfinite(cpuMs) && cpuMs >= 0.0f && cpuMs < 10000.0f) ? cpuMs : 0.0f;
+    const float safeGpuMs = (std::isfinite(gpuStereoMs) && gpuStereoMs >= 0.0f && gpuStereoMs < 10000.0f) ? gpuStereoMs : 0.0f;
+    const float safeXrWaitMs = (std::isfinite(xrWaitMs) && xrWaitMs >= 0.0f && xrWaitMs < 10000.0f) ? xrWaitMs : 0.0f;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto& w = m_perfDiag;
+    if (!w.hasPrevDropped) {
+        w.prevDroppedTotal = totalDroppedFrames;
+        w.hasPrevDropped = true;
+    }
+
+    w.frameMsSamples[w.count] = safeFrameMs;
+    w.sumFrameMs += safeFrameMs;
+    w.sumCpuMs += safeCpuMs;
+    w.sumGpuMs += safeGpuMs;
+    w.sumXrWaitMs += safeXrWaitMs;
+    w.sumPoseAge += static_cast<double>(poseAgeFrames);
+    if (safeFrameMs > w.maxFrameMs) w.maxFrameMs = safeFrameMs;
+    if (poseAgeFrames > w.maxPoseAge) w.maxPoseAge = poseAgeFrames;
+    if (posePaired) ++w.pairedCount;
+    if (camValid) ++w.camOkCount;
+    if (stereoValid) ++w.stereoOkCount;
+    if (osrExecuted) ++w.osrOkCount;
+    ++w.count;
+
+    if (w.count < PerfDiagWindow::kWindowSize) {
+        return;
+    }
+
+    const double n = static_cast<double>(w.count);
+    const double avgFrame = w.sumFrameMs / n;
+    double varSum = 0.0;
+    for (size_t i = 0; i < w.count; ++i) {
+        const double d = static_cast<double>(w.frameMsSamples[i]) - avgFrame;
+        varSum += d * d;
+    }
+    const double sdFrame = std::sqrt(varSum / n);
+    std::array<float, PerfDiagWindow::kWindowSize> sorted = w.frameMsSamples;
+    std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(w.count));
+    const size_t p95Idx = (w.count > 1u) ? ((w.count * 95u) / 100u) : 0u;
+    const float p95Frame = sorted[p95Idx];
+    const float measuredFps = (avgFrame > 0.01) ? static_cast<float>(1000.0 / avgFrame) : 0.0f;
+    w.lastMeasuredFps = measuredFps;
+    m_telemetry.p95FrameMs = p95Frame;
+
+    const uint64_t dropDelta = (totalDroppedFrames >= w.prevDroppedTotal) ? (totalDroppedFrames - w.prevDroppedTotal) : 0ULL;
+    w.prevDroppedTotal = totalDroppedFrames;
+
+    const double avgCpu = w.sumCpuMs / n;
+    const double avgGpu = w.sumGpuMs / n;
+    const double avgXrWait = w.sumXrWaitMs / n;
+    const double avgPoseAge = w.sumPoseAge / n;
+    const double pairPct = (100.0 * static_cast<double>(w.pairedCount)) / n;
+    const double camPct = (100.0 * static_cast<double>(w.camOkCount)) / n;
+    const double stereoPct = (100.0 * static_cast<double>(w.stereoOkCount)) / n;
+    const double osrPct = (100.0 * static_cast<double>(w.osrOkCount)) / n;
+    const unsigned long long vramUsedMB = static_cast<unsigned long long>(vramUsedBytes / (1024ULL * 1024ULL));
+    const unsigned long long vramBudgetMB = static_cast<unsigned long long>(vramBudgetBytes / (1024ULL * 1024ULL));
+
+    LOG_INFO("[PERF-DIAG] fps=%.1f frameMs=(avg=%.2f p95=%.2f max=%.2f sd=%.2f) cpuMs=%.2f gpuMs=%.2f xrWaitMs=%.2f drop=%llu poseAge=(avg=%.1f max=%llu pair=%.0f%%) camOk=%.0f%% stereoOk=%.0f%% osr=%.0f%% vram=%llu/%lluMB",
+             measuredFps,
+             avgFrame,
+             p95Frame,
+             w.maxFrameMs,
+             sdFrame,
+             avgCpu,
+             avgGpu,
+             avgXrWait,
+             static_cast<unsigned long long>(dropDelta),
+             avgPoseAge,
+             static_cast<unsigned long long>(w.maxPoseAge),
+             pairPct,
+             camPct,
+             stereoPct,
+             osrPct,
+             vramUsedMB,
+             vramBudgetMB);
+
+    w.count = 0;
+    w.sumFrameMs = 0.0;
+    w.sumCpuMs = 0.0;
+    w.sumGpuMs = 0.0;
+    w.sumXrWaitMs = 0.0;
+    w.sumPoseAge = 0.0;
+    w.maxFrameMs = 0.0f;
+    w.maxPoseAge = 0;
+    w.pairedCount = 0;
+    w.camOkCount = 0;
+    w.stereoOkCount = 0;
+    w.osrOkCount = 0;
+}
+
+void VrSessionOrchestrator::UpdateDiagnosticsMetadata(
+    const std::string& vrsMode,
+    const std::string& aswState,
+    bool depthLayerActive,
+    bool spaceWarpLayerActive,
+    const std::string& buildKey)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!vrsMode.empty()) m_telemetry.vrsMode = vrsMode;
+    if (!aswState.empty()) m_telemetry.aswState = aswState;
+    m_telemetry.depthLayerActive = depthLayerActive;
+    m_telemetry.spaceWarpLayerActive = spaceWarpLayerActive;
+    if (!buildKey.empty()) m_telemetry.buildKey = buildKey;
 }
 
 } // namespace vrinject

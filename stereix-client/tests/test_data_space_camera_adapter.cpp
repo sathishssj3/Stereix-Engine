@@ -378,5 +378,50 @@ TEST(DataSpaceCameraAdapterTest, RefusesWriteUnlessWriteAuthorizedAndDetectsNonP
     EXPECT_EQ(out.activeCameraMode, static_cast<uint32_t>(STEREIX_CAMERA_MODE_3DOF_INPUT_ONLY));
 }
 
+TEST(DataSpaceCameraAdapterTest, DoesNotThrashReprobeWhenProjectionHandednessOverridesCallerHint) {
+    auto camHeap = std::make_unique<MockReEngineCameraStruct>();
+    auto& cam = *camHeap;
+    const float eye[3] = { 10.0f, 2.0f, 5.0f };
+    BuildLookAtRowMajorLH(eye, 0.25f, cam.view, cam.world);
+    BuildPerspectiveRowMajorLHRevZ(16.0f / 9.0f, 1.05f, 0.1f, cam.proj);
+    // Switch projection to Right-Handed row-major Reverse-Z (m[2][3] == -1.0, m[3][2] == +0.1)
+    // matching Capcom RE Engine 0x16E9AB530 while caller passes stale isLeftHanded=true hint.
+    cam.proj[11] = -1.0f;
+    Mul4x4(cam.view, cam.proj, cam.viewProj);
+    cam.camPos[0] = eye[0];
+    cam.camPos[1] = eye[1];
+    cam.camPos[2] = eye[2];
+    cam.camPos[3] = 1.0f;
+
+    DataSpaceCameraAdapter adapter;
+    adapter.UpdateLockedAddresses(
+        reinterpret_cast<uint8_t*>(cam.view),
+        reinterpret_cast<uint8_t*>(cam.proj),
+        false, true /*stale LH hint*/, true);
+
+    const auto layout1 = adapter.GetDiscoveredLayout();
+    ASSERT_TRUE(adapter.HasAttachedCamera());
+    EXPECT_TRUE(layout1.hasProj);
+    EXPECT_TRUE(layout1.hasWorld);
+    EXPECT_TRUE(layout1.handednessFromProj);
+    EXPECT_FALSE(layout1.isLeftHanded);
+    EXPECT_TRUE(layout1.rowMajorInMemory);
+
+    // Zero the adjacent World slot after initial discovery. If a subsequent UpdateLockedAddresses
+    // call with the same stale isLeftHanded=true hint wrongly triggers ResetSession + ProbeNeighborhoodLocked,
+    // hasWorld would drop to false on the second call.
+    std::memset(cam.world, 0, sizeof(cam.world));
+    adapter.UpdateLockedAddresses(
+        reinterpret_cast<uint8_t*>(cam.view),
+        reinterpret_cast<uint8_t*>(cam.proj),
+        false, true /*same stale LH hint*/, true);
+
+    const auto layout2 = adapter.GetDiscoveredLayout();
+    EXPECT_TRUE(layout2.hasProj);
+    EXPECT_TRUE(layout2.hasWorld);
+    EXPECT_TRUE(layout2.handednessFromProj);
+    EXPECT_FALSE(layout2.isLeftHanded);
+}
+
 } // namespace
 } // namespace vrinject

@@ -159,6 +159,9 @@ bool VrPoseRig::PublishFrame(
 
     const float addYaw = m_additionalYawRad.load(std::memory_order_acquire);
     const VrHandPoseState rawHands[2] = { rawLeftHand, rawRightHand };
+    auto clamp01 = [](float v) {
+        return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+    };
     for (int h = 0; h < 2; ++h) {
         next.hands[h].isTracked = false;
         if (rawHands[h].isTracked && IsPoseFiniteAndValid(rawHands[h].gripPose)) {
@@ -174,6 +177,9 @@ bool VrPoseRig::PublishFrame(
         } else if (next.hands[h].isTracked) {
             next.hands[h].aimPose = next.hands[h].gripPose;
         }
+        next.hands[h].trigger = next.hands[h].isTracked ? clamp01(rawHands[h].trigger) : 0.0f;
+        next.hands[h].grip    = next.hands[h].isTracked ? clamp01(rawHands[h].grip)    : 0.0f;
+        next.hands[h].thumb   = next.hands[h].isTracked ? clamp01(rawHands[h].thumb)   : 0.0f;
     }
 
     // Seqlock write protocol (odd = writer active, even = stable)
@@ -181,7 +187,40 @@ bool VrPoseRig::PublishFrame(
     m_seqlock.store(seq + 1, std::memory_order_release);
     m_published = next;
     m_seqlock.store(seq + 2, std::memory_order_release);
+
+    if (eyesValid) {
+        std::lock_guard<std::mutex> ledgerLock(m_ledgerMutex);
+        PoseLedgerEntry& slot = m_poseLedger[next.framePoseId % kPoseLedgerSize];
+        slot.poseId = next.framePoseId;
+        slot.displayTimeNs = next.predictedDisplayTimeNs;
+        slot.rawEyePose[0] = next.rawEyePose[0];
+        slot.rawEyePose[1] = next.rawEyePose[1];
+        slot.eyeFovTan[0] = next.eyeFovTan[0];
+        slot.eyeFovTan[1] = next.eyeFovTan[1];
+        slot.valid = true;
+        m_latestLedgerPoseId = next.framePoseId;
+    }
     return eyesValid;
+}
+
+bool VrPoseRig::LookupLedgerPose(
+    uint64_t poseId,
+    uint64_t maxAgeFrames,
+    StereixPose6DOF outEyePose[2],
+    uint64_t* outAgeFrames) const {
+    if (poseId == 0 || !outEyePose) return false;
+    std::lock_guard<std::mutex> ledgerLock(m_ledgerMutex);
+    if (m_latestLedgerPoseId < poseId) return false;
+    const uint64_t age = m_latestLedgerPoseId - poseId;
+    if (age > maxAgeFrames) return false;
+    const PoseLedgerEntry& slot = m_poseLedger[poseId % kPoseLedgerSize];
+    if (!slot.valid || slot.poseId != poseId) return false;
+    outEyePose[0] = slot.rawEyePose[0];
+    outEyePose[1] = slot.rawEyePose[1];
+    if (outAgeFrames) {
+        *outAgeFrames = age;
+    }
+    return true;
 }
 
 VrFramePosePacket VrPoseRig::ReadLatest() const {
@@ -214,6 +253,11 @@ void VrPoseRig::ResetCalibration() {
     m_originX = m_originY = m_originZ = m_originYawRad = 0.0f;
     m_additionalYawRad.store(0.0f, std::memory_order_release);
     m_recenterRequested.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> ledgerLock(m_ledgerMutex);
+    for (auto& slot : m_poseLedger) {
+        slot = PoseLedgerEntry{};
+    }
+    m_latestLedgerPoseId = 0;
 }
 
 } // namespace vrinject

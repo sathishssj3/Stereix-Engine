@@ -44,7 +44,8 @@ typedef enum StereixAdapterCapabilityBits {
     STEREIX_CAP_SKELETON_JOINT_WRITE     = (1u << 5),
     STEREIX_CAP_HUD_SELECTIVE_ISOLATION  = (1u << 6), // Must also support 100% verified restoration
     STEREIX_CAP_SCENE_STATE_SIGNALS      = (1u << 7),
-    STEREIX_CAP_OPTIONAL_INTEROP_ACTIVE  = (1u << 8)  // Set when an optional external interop bridge is active
+    STEREIX_CAP_OPTIONAL_INTEROP_ACTIVE  = (1u << 8), // Set when an optional external interop bridge is active
+    STEREIX_CAP_SYNC_SEQUENTIAL          = (1u << 9)  // Adapter supports synchronized sequential two-eye pass
 } StereixAdapterCapabilityBits;
 
 // Authoritative Layer 2 scene classification hint
@@ -83,6 +84,7 @@ typedef struct StereixAdapterFrameInput {
     uint32_t targetEyeIndex;        // 0 = left, 1 = right (used for Tier 2 AER)
     uint32_t requestFirstPerson;    // 1 = request FPP camera attach when available
     uint32_t requestHideOriginalHud;// 1 = hide original PC HUD ONLY if selective isolation+restore is verified
+    uint64_t framePoseId;            // Monotonic Pose Ledger ID matching headPose/eyePose/eyeFov
 } StereixAdapterFrameInput;
 
 typedef struct StereixAdapterFrameOutput {
@@ -93,6 +95,16 @@ typedef struct StereixAdapterFrameOutput {
     uint32_t originalHudSafelyHidden; // 1 ONLY when selective hide + restoration guarantee succeeded
     uint32_t cameraWriteApplied;    // 1 when 6DOF eye pose was actually applied to the engine camera
     uint32_t activeCameraMode;      // StereixCameraControlMode
+    uint64_t renderedPoseId;         // Echoed framePoseId used when engine camera was written (0 if not HMD-driven)
+    uint32_t hasAuthoritativeCamera; // 1 when viewMatrix & projection params below are valid for this frame
+    uint32_t cameraReversedZ;        // 1 = reverse-Z (1 near, 0 far), 0 = standard-Z
+    uint32_t cameraLeftHanded;       // 1 = LH (+Z fwd), 0 = RH (-Z fwd)
+    uint32_t cameraFovIsVertical;    // 1 = cameraFovDeg is vertical FOV, 0 = horizontal FOV
+    float    cameraFovDeg;           // Effective camera FOV in degrees
+    float    cameraNearPlane;        // Effective camera near clip plane in meters
+    float    cameraFarPlane;         // Effective camera far clip plane in meters
+    float    cameraAspectHint;       // Optional aspect hint (0 = use swapchain width/height)
+    float    viewMatrix[16];         // Canonical row-major 4x4 camera View matrix (world -> camera)
 } StereixAdapterFrameOutput;
 
 typedef struct StereixAdapterDescriptor {
@@ -120,6 +132,32 @@ typedef struct IStereixEngineAdapter {
 
     void (*Shutdown)(void* userContext);
 } IStereixEngineAdapter;
+
+// Additive C ABI v2 (zero-breakage migration alongside v1 shim & 3-fault session circuit breaker)
+#define STEREIX_ADAPTER_ABI_MAJOR 2u
+#define STEREIX_ADAPTER_ABI_MINOR 0u
+#define STEREIX_IFACE_ENGINE_ADAPTER_V2 "stereix.engine_adapter"
+
+typedef struct StereixInterfaceHeader {
+    uint32_t struct_size;
+    uint32_t abi_major;
+    uint32_t abi_minor;
+} StereixInterfaceHeader;
+
+typedef int (*StereixGetInterfaceFn)(const char* id, uint32_t major, uint32_t minor, void** out_iface);
+
+typedef struct IStereixEngineAdapterV2 {
+    StereixInterfaceHeader header;
+    void* userContext;
+
+    int  (*ProbeCapabilities)(void* userContext, StereixAdapterDescriptor* outDesc);
+    int  (*OnFrameUpdate)(void* userContext, const StereixAdapterFrameInput* input, StereixAdapterFrameOutput* output);
+    void (*RestoreOriginalState)(void* userContext);
+    void (*Shutdown)(void* userContext);
+
+    // Optional synchronized sequential stereo eye callback (freezeSimulation=1 during eye 0 -> eye 1)
+    int  (*OnSyncSequentialEyePass)(void* userContext, uint32_t eyeIndex, uint32_t freezeSimulation);
+} IStereixEngineAdapterV2;
 
 #ifdef __cplusplus
 } // extern "C"

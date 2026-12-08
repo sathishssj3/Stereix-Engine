@@ -14,6 +14,7 @@
 #include "vr/cutscene_detector.h"
 #include "vr/comfort_vignette.h"
 #include "vr/horizon_lock.h"
+#include "vr/vr_hud_presentation_manager.h"
 
 namespace vrinject {
 
@@ -83,7 +84,26 @@ struct DX12StereoShaderConstants {
     float laserHitY;
     float laserHitZ;
 
-    float _reserved[20];
+    uint32_t hudPresentationMode;
+    float hudYawDelta;
+    float hudPitchDelta;
+    float hudVerticalOffset;
+    float hudHorizontalOffset;
+    float hudBrightnessCap;
+    float subtitleOpacity;
+    float subtitleDistance;
+    float subtitleScale;
+    float subtitleVerticalOffset;
+    float objectiveOpacity;
+    float objectiveDistance;
+    float objectiveScale;
+    float objectiveHorizontalOffset;
+    float objectiveVerticalOffset;
+    float modalOpacity;
+
+    float outputDitherScale;
+    uint32_t debugFlags;
+    float _reserved[2];
 };
 static_assert(sizeof(DX12StereoShaderConstants) == 512, "DX12StereoShaderConstants must be 512 bytes");
 
@@ -125,7 +145,8 @@ public:
         bool uiPanelCurvedMenu = false,
         bool laserActive = false,
         const float* laserOrigin = nullptr,
-        const float* laserHit = nullptr);
+        const float* laserHit = nullptr,
+        const VrHudShaderParams* hudParams = nullptr);
 
     // Clears retained COM refs for a fenced slot once GPU work on that slot completes
     void ClearSlotRetainedResources(uint32_t frameSlot);

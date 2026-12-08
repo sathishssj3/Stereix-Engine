@@ -597,5 +597,23 @@ TEST(DX12CommandStateTrackerTest, ResourceStateTrackerReportsFirstFaultingResour
     EXPECT_EQ(faultRes, danglingRes);
 }
 
+TEST(DX12CommandStateTrackerTest, UiSnapshotStateResetPerFrameCountersPreventsOscillation) {
+    DX12UiSurfaceBridge::Clear();
+
+    DX12UiSnapshotState snap{};
+    EXPECT_FALSE(DX12UiSurfaceBridge::ConsumeUiSnapshotState(snap));
+    EXPECT_EQ(snap.rtToSrvTargetCount, 1u);
+    EXPECT_EQ(snap.rtToSrvHitsThisFrame, 0u);
+    EXPECT_FALSE(snap.clearedGameUiThisFrame);
+
+    // Simulating a skipped OpenXR frame keeps expected target count stable at 1
+    DX12UiSurfaceBridge::ResetPerFrameCounters();
+    EXPECT_FALSE(DX12UiSurfaceBridge::ConsumeUiSnapshotState(snap));
+    EXPECT_EQ(snap.rtToSrvTargetCount, 1u);
+    EXPECT_EQ(snap.rtToSrvHitsThisFrame, 0u);
+
+    DX12UiSurfaceBridge::Clear();
+}
+
 } // namespace
 } // namespace vrinject

@@ -104,8 +104,10 @@ struct OsrProjectionMath {
         float& outTanY)
     {
         float aspect = (gameAspect > 0.4f && gameAspect < 4.0f) ? gameAspect : (16.0f / 9.0f);
+        float upAbs = std::fabs(eyeFovTan[3]);
+        float dnAbs = std::fabs(eyeFovTan[2]);
         float eyeHalfTanY = ((eyeFovTan[3] - eyeFovTan[2]) > 0.01f)
-            ? (0.5f * (eyeFovTan[3] - eyeFovTan[2]))
+            ? ((upAbs > dnAbs) ? upAbs : dnAbs)
             : baseGameTanY;
         float immersiveTanY = (baseGameTanY > eyeHalfTanY) ? baseGameTanY : eyeHalfTanY;
         float immersiveTanX = immersiveTanY * aspect;
@@ -172,6 +174,30 @@ struct alignas(256) DX12OsrShaderConstants {
     float laserHitX;
     float laserHitY;
     float laserHitZ;
+
+    uint32_t hudPresentationMode;
+    float hudYawDelta;
+    float hudPitchDelta;
+    float hudVerticalOffset;
+
+    float hudHorizontalOffset;
+    float hudBrightnessCap;
+    float subtitleOpacity;
+    float subtitleDistance;
+
+    float subtitleScale;
+    float subtitleVerticalOffset;
+    float objectiveOpacity;
+    float objectiveDistance;
+
+    float objectiveScale;
+    float objectiveHorizontalOffset;
+    float objectiveVerticalOffset;
+    float modalOpacity;
+
+    float outputDitherScale;
+    uint32_t debugFlags;
+    float _osrPad[2];
 };
 static_assert(sizeof(DX12OsrShaderConstants) == 256, "DX12OsrShaderConstants must be 256 bytes");
 
@@ -208,6 +234,24 @@ struct DX12OsrDispatchParams {
     bool  laserActive = false;
     float laserOrigin[3] = { 0.24f, -0.34f, -0.22f };
     float laserHit[3] = { 0.0f, 0.0f, -1.75f };
+    uint32_t hudPresentationMode = 0u;
+    float hudYawDelta = 0.0f;
+    float hudPitchDelta = 0.0f;
+    float hudVerticalOffset = -0.08f;
+    float hudHorizontalOffset = 0.0f;
+    float hudBrightnessCap = 0.90f;
+    float subtitleOpacity = 0.0f;
+    float subtitleDistance = 1.65f;
+    float subtitleScale = 0.88f;
+    float subtitleVerticalOffset = -0.22f;
+    float objectiveOpacity = 0.0f;
+    float objectiveDistance = 1.75f;
+    float objectiveScale = 0.84f;
+    float objectiveHorizontalOffset = 0.10f;
+    float objectiveVerticalOffset = -0.04f;
+    float modalOpacity = 0.0f;
+    float outputDitherScale = 0.0f;
+    uint32_t debugFlags = 0u;
 };
 
 class DX12FenceManager;
@@ -227,6 +271,10 @@ public:
 
     // Lazily allocates/resizes OSR scratch UAVs for (width x height); safe to call before dispatch
     bool EnsureScratchResources(uint32_t width, uint32_t height, DX12FenceManager* fenceManager = nullptr);
+
+    // Releases OSR scratch UAVs (2x R32_UINT eye buffers, ~27.3 MB at Quest 2 res) immediately when
+    // OSR is disabled due to VRAM pressure, keeping PSO/root-sig intact for instant re-enable.
+    void ReleaseScratchResources(DX12FenceManager* fenceManager = nullptr);
 
     // Records the full 4-pass OSR compute pipeline for both Left & Right eyes onto cmdList.
     // Caller must ensure srcColor/srcDepth are in SHADER_RESOURCE state and outLeftEye/outRightEye in UNORDERED_ACCESS state.

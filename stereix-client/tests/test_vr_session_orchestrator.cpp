@@ -311,5 +311,112 @@ TEST(VrSessionOrchestratorTest, ReadOnlyCameraDiscoveryBlocksAllWritesEvenWithAt
     EXPECT_EQ(*viewHeap, originalView);
 }
 
+TEST(VrSessionOrchestratorTest, Layer2AdapterIgnoresWin32CursorAndRespectsAuthoritativeSceneHints) {
+    VrSessionOrchestrator orch;
+    PublishTestVrPose(orch);
+
+    struct AdapterCapture {
+        uint32_t lastReqFirstPerson = 999u;
+        uint32_t reportSceneHint = STEREIX_SCENE_HINT_GAMEPLAY;
+    } cap;
+
+    IStereixEngineAdapter adapter{};
+    adapter.structSize = sizeof(IStereixEngineAdapter);
+    adapter.abiVersion = STEREIX_ADAPTER_ABI_VERSION;
+    adapter.userContext = &cap;
+    adapter.ProbeCapabilities = [](void*, StereixAdapterDescriptor* outDesc) -> int {
+        outDesc->supportedCapabilities =
+            STEREIX_CAP_CAMERA_READ | STEREIX_CAP_CAMERA_WRITE_6DOF | STEREIX_CAP_FIRST_PERSON_ATTACH;
+        return 1;
+    };
+    adapter.OnFrameUpdate = [](void* ctx, const StereixAdapterFrameInput* in, StereixAdapterFrameOutput* out) -> int {
+        auto* c = static_cast<AdapterCapture*>(ctx);
+        c->lastReqFirstPerson = in->requestFirstPerson;
+        out->activeCapabilities = STEREIX_CAP_CAMERA_READ | STEREIX_CAP_CAMERA_WRITE_6DOF | STEREIX_CAP_FIRST_PERSON_ATTACH;
+        out->sceneHint = c->reportSceneHint;
+        out->cameraWriteApplied = (in->requestFirstPerson != 0u) ? 1u : 0u;
+        out->activeCameraMode = (in->requestFirstPerson != 0u)
+            ? STEREIX_CAMERA_MODE_NATIVE_6DOF_FPP
+            : STEREIX_CAMERA_MODE_3DOF_INPUT_ONLY;
+        return 1;
+    };
+    adapter.RestoreOriginalState = [](void*) {};
+    ASSERT_TRUE(orch.RegisterAdapter(&adapter));
+
+    orch.CycleFirstPersonCamera(); // F5 -> CloseOverShoulder
+
+    SceneClassifierInputs in{};
+    in.draw3DCount = 64u;
+    in.depthClearCount = 1u;
+    in.hasValidCameraLock = true;
+    in.hasValidProjectionMatrix = true;
+    in.stereoSessionActive = true;
+    in.autoTheaterEnabled = true;
+    in.cursorVisibleInGame = true;
+    in.letterboxBarsDetected = true;
+
+    HudLayerSettings hudIn{};
+    SceneClassifierOutput sceneOut{};
+    CinemaAnchorPose cinemaOut{};
+    HudLayerOutput hudOut{};
+    StereixStereoTier tierOut = STEREIX_STEREO_TIER_5_MONO_THEATER;
+
+    // 30 consecutive frames of Win32 cursor + heuristic letterbox bars must NEVER drop FPP or force 2D Theater
+    // while Layer 2 adapter confirms active gameplay
+    for (uint64_t f = 0; f < 30ULL; ++f) {
+        orch.UpdateFrame(f, in, hudIn, "Auto", true, true, 16.0f / 9.0f, 2.5f, false,
+                         sceneOut, cinemaOut, hudOut, tierOut);
+        EXPECT_NE(cap.lastReqFirstPerson, 0u) << "Win32 cursor/letterbox prematurely dropped FPP on frame " << f;
+        EXPECT_EQ(sceneOut.mode, SceneDisplayMode::GAMEPLAY_STEREO) << "Scene falsely dropped to Theater on frame " << f;
+    }
+
+    // Authoritative pause menu hint from Layer 2 adapter immediately drops FPP cleanly
+    in.adapterSceneHint = STEREIX_SCENE_HINT_PAUSE_OR_SETTINGS;
+    cap.reportSceneHint = STEREIX_SCENE_HINT_PAUSE_OR_SETTINGS;
+    orch.UpdateFrame(30ULL, in, hudIn, "Auto", true, true, 16.0f / 9.0f, 2.5f, false,
+                     sceneOut, cinemaOut, hudOut, tierOut);
+    EXPECT_EQ(cap.lastReqFirstPerson, 0u);
+
+    // Restoring gameplay hint re-enables FPP, while explicit manual FORCE_THEATER override still blocks FPP
+    in.adapterSceneHint = STEREIX_SCENE_HINT_UNKNOWN;
+    cap.reportSceneHint = STEREIX_SCENE_HINT_GAMEPLAY;
+    in.manualOverride = TheaterOverrideMode::FORCE_THEATER;
+    orch.UpdateFrame(31ULL, in, hudIn, "Auto", true, true, 16.0f / 9.0f, 2.5f, false,
+                     sceneOut, cinemaOut, hudOut, tierOut);
+    EXPECT_EQ(cap.lastReqFirstPerson, 0u);
+
+    // Clearing manual override immediately restores FPP cleanly
+    in.manualOverride = TheaterOverrideMode::AUTO;
+    orch.UpdateFrame(32ULL, in, hudIn, "Auto", true, true, 16.0f / 9.0f, 2.5f, false,
+                     sceneOut, cinemaOut, hudOut, tierOut);
+    EXPECT_NE(cap.lastReqFirstPerson, 0u);
+    orch.UnregisterAdapter();
+}
+
+TEST(VrSessionOrchestratorTest, F11PrefersForceVrFirstAndF5ClearsForceTheaterTrap) {
+    VrSessionOrchestrator orch;
+    EXPECT_EQ(orch.GetTheaterOverride(), TheaterOverrideMode::AUTO);
+
+    // First F11 press enters FORCE_VR (keeps 3D VR + FPP active) instead of trapping user in ForceTheater
+    orch.CycleTheaterOverride();
+    EXPECT_EQ(orch.GetTheaterOverride(), TheaterOverrideMode::FORCE_VR);
+
+    orch.CycleTheaterOverride();
+    EXPECT_EQ(orch.GetTheaterOverride(), TheaterOverrideMode::FORCE_THEATER);
+
+    // Pressing F5 to request a First-Person preset while stuck in FORCE_THEATER automatically returns to AUTO
+    orch.CycleFirstPersonCamera();
+    EXPECT_EQ(orch.GetRequestedFirstPersonPreset(), FirstPersonPreset::CloseOverShoulder);
+    EXPECT_EQ(orch.GetTheaterOverride(), TheaterOverrideMode::AUTO);
+
+    // Cycling F11 once more -> FORCE_VR -> FORCE_THEATER -> AUTO wraps cleanly
+    orch.CycleTheaterOverride();
+    EXPECT_EQ(orch.GetTheaterOverride(), TheaterOverrideMode::FORCE_VR);
+    orch.CycleTheaterOverride();
+    EXPECT_EQ(orch.GetTheaterOverride(), TheaterOverrideMode::FORCE_THEATER);
+    orch.CycleTheaterOverride();
+    EXPECT_EQ(orch.GetTheaterOverride(), TheaterOverrideMode::AUTO);
+}
+
 } // namespace
 } // namespace vrinject

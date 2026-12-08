@@ -31,6 +31,9 @@ struct BackendTelemetry {
     bool dlssFrameGenDetected = false;
     uint32_t frameDrawIndexedCount = 0;
     uint32_t frameDepthClearCount = 0;
+    uint64_t poseAgeFrames = 0;
+    bool poseLedgerPaired = false;
+    bool stereoExecuted = false;
 };
 
 // Unified abstract interface for any graphics backend (DX11, DX12, Vulkan)

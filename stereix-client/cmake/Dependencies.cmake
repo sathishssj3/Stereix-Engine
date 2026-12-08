@@ -102,3 +102,19 @@ set(IMGUI_SOURCES
 
 
 # ---------------------------------------------------------------------------
+# Dependencies – Microsoft DirectX-Headers (MIT, pinned retail Agility SDK)
+# ---------------------------------------------------------------------------
+FetchContent_Declare(
+    directx_headers
+    GIT_REPOSITORY https://github.com/microsoft/DirectX-Headers.git
+    GIT_TAG v1.621.0
+)
+set(DXHEADERS_BUILD_TEST OFF CACHE BOOL "" FORCE)
+set(DXHEADERS_BUILD_GOOGLE_TEST OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(directx_headers)
+set(DIRECTX_HEADERS_INCLUDE_DIR
+    ${directx_headers_SOURCE_DIR}/include/directx
+    ${directx_headers_SOURCE_DIR}/include/dxguids
+)
+
+# ---------------------------------------------------------------------------

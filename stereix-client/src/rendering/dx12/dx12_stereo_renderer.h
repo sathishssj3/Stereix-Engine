@@ -14,7 +14,11 @@
 #include "rendering/dx12/dx12_dred_diagnostics.h"
 #include "rendering/dx12/dx12_osr_reconstructor.h"
 #include "rendering/dx12/dx12_fpp_viewmodel.h"
+#include "rendering/dx12/dx12_debug_dump.h"
+#include "rendering/dx12/dx12_video_recorder.h"
+#include "vr/vr_hud_presentation_manager.h"
 #include <memory>
+#include <string>
 
 namespace vrinject {
 
@@ -54,16 +58,23 @@ public:
         const DX12OsrDispatchParams* osrParams = nullptr,
         bool* outOsrExecuted = nullptr,
         bool renderFppViewmodel = false,
-        const VrFramePosePacket* fppPosePacket = nullptr);
+        const VrFramePosePacket* fppPosePacket = nullptr,
+        bool renderMenuHands = false,
+        const MenuHandBeams* menuHandBeams = nullptr,
+        const HandRigVisualFrame* handRigVisual = nullptr);
 
     // Returns the latest zero-stall 16-point interior alpha probe result for uiMask.
     // outOpaqueSamples counts pixels with alpha >= 48/255 (opaque screens + translucent menu backdrops);
     // outSolidSamples counts pixels with alpha >= 200/255.
     bool GetLastUiAlphaCoverage(uint32_t& outOpaqueSamples, uint32_t& outSolidSamples, uint32_t& outTotalSamples) const;
 
+    // Returns the latest zero-stall 32-point semantic multi-zone alpha occupancy for uiMask.
+    bool GetLastUiZoneOccupancy(UiZoneOccupancy& outZones) const;
+
 private:
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 3;
-    static constexpr uint32_t UI_PROBE_SAMPLE_COUNT = 16;
+    static constexpr uint32_t UI_PROBE_INTERIOR_COUNT = 16;
+    static constexpr uint32_t UI_PROBE_SAMPLE_COUNT = 32;
     static constexpr UINT64 UI_PROBE_SAMPLE_STRIDE = 512; // D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_commandAllocators[MAX_FRAMES_IN_FLIGHT];
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> m_commandLists[MAX_FRAMES_IN_FLIGHT];
@@ -74,6 +85,7 @@ private:
     bool m_uiProbePending[MAX_FRAMES_IN_FLIGHT] = {false, false, false};
     uint32_t m_lastUiOpaqueSamples = 0;
     uint32_t m_lastUiSolidSamples = 0;
+    UiZoneOccupancy m_lastUiZones{};
     bool m_lastUiProbeValid = false;
     uint64_t m_frameFences[MAX_FRAMES_IN_FLIGHT] = {0, 0, 0};
     uint32_t m_currentFrameIndex = 0;
@@ -82,6 +94,14 @@ private:
     
     mutable std::mutex m_mutex;
     std::unique_ptr<DX12FppViewmodelRenderer> m_fppViewmodel;
+    std::unique_ptr<DX12DebugDumpCapture> m_pendingDumpCapture;
+    std::unique_ptr<DX12VideoRecorder> m_videoRecorder;
+    bool m_pendingDumpRecorded = false;
+    std::string m_pendingDumpDir;
+    bool m_pendingDumpEyesLinear = true;
+    bool m_pendingDumpDepthRevZ = true;
+    float m_pendingDumpNear = 0.1f;
+    float m_pendingDumpFar = 1000.0f;
     
     bool m_isDegraded = false;
 };

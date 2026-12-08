@@ -46,8 +46,12 @@ public:
     uint32_t GetRecommendedEyeHeight() const { return recommendedEyeHeight_; }
     float GetActiveRefreshRateHz() const { return activeRefreshRateHz_; }
     bool IsDepthLayerSupported() const { return depthLayerSupported_; }
+    bool IsSpaceWarpSupported() const { return spaceWarpExtSupported_; }
     bool IsCylinderLayerSupported() const { return cylinderLayerSupported_; }
     bool IsRefreshRateExtSupported() const { return displayRefreshRateSupported_; }
+    bool IsHandTrackingExtSupported() const { return handTrackingExtSupported_; }
+    bool IsHandTrackingSupported() const { return handTrackingExtSupported_ && handTrackingSystemSupported_; }
+    bool IsExternalAswRuntimeActive() const;
     bool RequestDisplayRefreshRate(float targetHz);
 
 private:
@@ -75,8 +79,11 @@ private:
     uint32_t recommendedEyeHeight_ = 0;
     float activeRefreshRateHz_ = 0.0f;
     bool depthLayerSupported_ = false;
+    bool spaceWarpExtSupported_ = false;
     bool cylinderLayerSupported_ = false;
     bool displayRefreshRateSupported_ = false;
+    bool handTrackingExtSupported_ = false;
+    bool handTrackingSystemSupported_ = false;
 };
 
 } // namespace openxr

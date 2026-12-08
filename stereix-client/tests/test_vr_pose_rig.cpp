@@ -73,5 +73,31 @@ TEST(VrPoseRigTest, NanPoseRejectedWithoutCorruptingLastValidPacket) {
     EXPECT_TRUE(std::isfinite(pkt.rawHeadPose.px));
 }
 
+TEST(VrPoseRigTest, UninitializedOrInvalidFlagsDoNotOverwriteLivePoseWithIdentity) {
+    VrPoseRig rig;
+    StereixPose6DOF liveL = MakeYawPose(35.0f, -0.032f, 1.55f, 0.1f);
+    StereixPose6DOF liveR = MakeYawPose(35.0f,  0.032f, 1.55f, 0.1f);
+    StereixFovTangents fov{-1.0f, 1.0f, -1.0f, 1.0f};
+    VrHandPoseState empty{};
+
+    // Calling with zeroed/invalid identity-like flags (0u) must stay trackingValid == false
+    StereixPose6DOF uninitIdentity{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u};
+    EXPECT_FALSE(rig.PublishFrame(100LL, uninitIdentity, fov, uninitIdentity, fov, empty, empty, true));
+    EXPECT_FALSE(rig.ReadLatest().trackingValid);
+
+    // Publish valid tracked pose
+    ASSERT_TRUE(rig.PublishFrame(200LL, liveL, fov, liveR, fov, empty, empty, true));
+    VrFramePosePacket livePkt = rig.ReadLatest();
+    ASSERT_TRUE(livePkt.trackingValid);
+    EXPECT_NEAR(livePkt.rawHeadPose.qy, liveL.qy, 1e-4f);
+
+    // Subsequent invalid publish preserves previous rawEyePose & calibratedHeadPose cleanly
+    EXPECT_FALSE(rig.PublishFrame(300LL, uninitIdentity, fov, uninitIdentity, fov, empty, empty, true));
+    VrFramePosePacket afterPkt = rig.ReadLatest();
+    EXPECT_FALSE(afterPkt.trackingValid);
+    EXPECT_NEAR(afterPkt.rawEyePose[0].qy, liveL.qy, 1e-4f);
+    EXPECT_NEAR(afterPkt.calibratedHeadPose.qw, livePkt.calibratedHeadPose.qw, 1e-4f);
+}
+
 } // namespace
 } // namespace vrinject

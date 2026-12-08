@@ -40,16 +40,63 @@ bool IsColumnMajorProjectionLayout(const Matrix4x4& m) {
     return (std::abs(std::abs(m.m[3][2]) - 1.0f) <= 0.05f && std::abs(m.m[2][3]) < 0.05f && std::abs(m.m[3][3]) <= 0.01f);
 }
 
+bool ShouldTransposeReadMatrix(const Matrix4x4& raw, bool configPrefersColMajor) {
+    // Perspective projection matrices carry +-1 in m[2][3] (row-major) vs m[3][2] (col-major).
+    if (std::abs(raw.m[3][3]) <= 0.05f) {
+        const bool rowMajorProj = (std::abs(std::abs(raw.m[2][3]) - 1.0f) <= 0.05f &&
+                                   std::abs(std::abs(raw.m[3][2]) - 1.0f) > 0.05f);
+        if (rowMajorProj) return false;
+        if (IsColumnMajorProjectionLayout(raw)) return true;
+        return configPrefersColMajor;
+    }
+
+    // Rigid View / World transforms store translation cleanly in row 3 (row-major) or col 3 (col-major).
+    if (std::abs(raw.m[3][3] - 1.0f) <= 0.08f) {
+        const float colTrans = std::abs(raw.m[0][3]) + std::abs(raw.m[1][3]) + std::abs(raw.m[2][3]);
+        const float rowTrans = std::abs(raw.m[3][0]) + std::abs(raw.m[3][1]) + std::abs(raw.m[3][2]);
+        if ((rowTrans > 0.05f && colTrans <= 0.05f) || (rowTrans > colTrans * 2.0f && rowTrans > 0.10f)) {
+            return false; // Already row-major in memory; never double-transpose
+        }
+        if ((colTrans > 0.05f && rowTrans <= 0.05f) || (colTrans > rowTrans * 2.0f && colTrans > 0.10f)) {
+            return true; // Column-major in memory -> normalize to canonical row-major
+        }
+    }
+
+    return configPrefersColMajor;
+}
+
+bool IsLandscapeWidescreenProjection(const Matrix4x4& testMat) {
+    if (!PageScanner::IsValidProjectionMatrixFloat(&testMat.m[0][0], 90.0f)) return false;
+    const float m00 = std::abs(testMat.m[0][0]);
+    const float m11 = std::abs(testMat.m[1][1]);
+    if (m00 < 0.1f || m11 < 0.1f) return false;
+    // Shadow cascades/cubemaps are square (1.0); portrait projections have m11 < m00 (e.g. 0.562).
+    // Standard landscape game cameras (16:9, 16:10, 21:9) strictly satisfy 1.25 <= m11/m00 <= 2.8.
+    const float aspect = m11 / m00;
+    return (aspect >= 1.25f && aspect <= 2.8f);
+}
+
 bool IsLikely2dUiOrthoTransform(const Matrix4x4& m) {
-    // Screen-pixel UI/HUD transforms keep exact planar Z=(0,0,1) while X/Y translate across hundreds/thousands of pixels
-    const float absX = std::abs(m.m[3][0]);
-    const float absY = std::abs(m.m[3][1]);
-    const float absZ = std::abs(m.m[3][2]);
-    return (absX > 150.0f || absY > 150.0f) &&
-           absZ < 0.02f &&
-           std::abs(m.m[2][2] - 1.0f) < 0.01f &&
-           std::abs(m.m[2][0]) < 0.01f &&
-           std::abs(m.m[2][1]) < 0.01f;
+    // Screen-pixel UI/HUD transforms keep exact planar Z=(0,0,1) while X/Y translate across pixels
+    // in either row 3 (row-major) or column 3 (column-major).
+    const bool planarZ = std::abs(m.m[2][2] - 1.0f) < 0.01f &&
+                         std::abs(m.m[2][0]) < 0.01f &&
+                         std::abs(m.m[2][1]) < 0.01f &&
+                         std::abs(m.m[0][2]) < 0.01f &&
+                         std::abs(m.m[1][2]) < 0.01f;
+    if (!planarZ) return false;
+
+    const float rowX = std::abs(m.m[3][0]);
+    const float rowY = std::abs(m.m[3][1]);
+    const float rowZ = std::abs(m.m[3][2]);
+    const bool rowUi = (rowX > 150.0f || rowY > 150.0f) && rowZ < 0.02f;
+
+    const float colX = std::abs(m.m[0][3]);
+    const float colY = std::abs(m.m[1][3]);
+    const float colZ = std::abs(m.m[2][3]);
+    const bool colUi = (colX > 150.0f || colY > 150.0f) && colZ < 0.02f;
+
+    return rowUi || colUi;
 }
 } // namespace
 
@@ -91,8 +138,8 @@ bool CameraDeltaTracker::SafeReadMatrix(uint8_t* address, bool isDouble, bool is
         }
     }
 
-    // Normalize column-major engines (e.g., rowMajorMatrices=false) to canonical internal row-major form
-    if (ShouldTransposeColumnMajor()) {
+    // Normalize column-major matrices into canonical internal row-major form without double-transposing row-major data
+    if (ShouldTransposeReadMatrix(outMatrix, ShouldTransposeColumnMajor())) {
         outMatrix = TransposeMatrix4x4(outMatrix);
     }
     return true;
@@ -191,11 +238,25 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
         }
     }
 
+    bool lockedHasPairedProj = false;
+    if (m_lockedPointer) {
+        auto it = m_candidates.find(m_lockedPointer);
+        if (it != m_candidates.end()) {
+            if (!it->second.hasProbedProjNeighbor) {
+                it->second.hasNearbyWidescreenProj = HasNearbyWidescreenProjection(m_lockedPointer, it->second.isDoublePrecision);
+                it->second.hasProbedProjNeighbor = true;
+            }
+            lockedHasPairedProj = it->second.hasNearbyWidescreenProj;
+        }
+    }
+
     // Pull candidates by sweep generation counter (never skipped just because cap size remained 608)
+    // Allow PageScanner refreshes whenever unlocked OR periodically (1/30 frames) when holding an unpaired fallback.
     uint64_t sweepGen = 0;
     std::vector<MemoryMatrixCandidate> dynamicCands;
     if (auto* pageScanner = SubsystemContext::Get().GetPageScanner();
-        !m_lockedPointer && pageScanner && pageScanner->GetDynamicCandidatesWithGeneration(sweepGen, dynamicCands)) {
+        (!m_lockedPointer || (!lockedHasPairedProj && (m_trackerFrame % 30ULL) == 0ULL)) &&
+        pageScanner && pageScanner->GetDynamicCandidatesWithGeneration(sweepGen, dynamicCands)) {
         if (sweepGen != 0 && sweepGen != m_lastSyncedSweepGen && !dynamicCands.empty()) {
             IngestCandidates(sweepGen, dynamicCands);
         }
@@ -251,12 +312,13 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
                     LOG_WARN("[CAM-LOCK-EVICT] Evicting static non-moving View matrix %p (staleMotion=%u score=%.2f t=(%.2f,%.2f,%.2f)) — waking PageScanner for real camera.",
                              m_lockedPointer, m_staleLockedMotionSamples, it->second.temporalScore,
                              lockedMat.m[3][0], lockedMat.m[3][1], lockedMat.m[3][2]);
-                    m_rejectedUntilFrame[m_lockedPointer] = m_trackerFrame + 1800ULL;
+                    m_rejectedUntilFrame[m_lockedPointer] = m_trackerFrame + (it->second.hasNearbyWidescreenProj ? 120ULL : 1800ULL);
                     m_candidates.erase(it);
                     m_lockedPointer = nullptr;
                     m_lockedProjPointer = nullptr;
                     m_lockedConfidence = 0.0f;
                     m_staleLockedMotionSamples = 0;
+                    lockedHasPairedProj = false;
                 } else {
                     lockedStillValid = true;
                 }
@@ -279,9 +341,10 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
         }
     }
 
-    // Fast-path: When camera is already locked and memory remains valid,
-    // immediately return without evaluating candidates on the render thread!
-    if (lockedStillValid) {
+    // Fast-path: When camera is already locked on a paired View+Proj struct and memory remains valid,
+    // return immediately every frame. When holding an unpaired fallback, skip re-eval on 29/30 frames
+    // so render-thread cost stays near zero while paired preemption can still trigger every 30th frame.
+    if (lockedStillValid && (lockedHasPairedProj || (m_trackerFrame % 30ULL) != 0ULL)) {
         m_lockedConfidence = (std::max)(m_lockedConfidence, 0.90f);
         return;
     }
@@ -290,6 +353,7 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
     float bestScore = -1.0f;
     size_t viewCandCount = 0;
     uint32_t bestMatches = 0;
+    int projProbesThisPoll = 0;
 
     if (m_pollOrder.size() != m_candidates.size()) {
         m_pollOrder.clear();
@@ -343,11 +407,26 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
         }
 
         float score = cand.temporalScore;
+        bool farPlaneFloatAnchor = false;
         if (cand.isViewMatrix) {
             score += 2.0f;
             const float tMag = std::abs(currentMatrix.m[3][0]) + std::abs(currentMatrix.m[3][1]) + std::abs(currentMatrix.m[3][2]);
-            if (tMag > 1.5f) {
+            farPlaneFloatAnchor = (!cand.isDoublePrecision && tMag > 10000.0f);
+            if (tMag > 1.5f && !farPlaneFloatAnchor) {
                 score += 0.15f;
+            }
+            if (!cand.isLikelyUiOrtho && !farPlaneFloatAnchor &&
+                (cand.consecutiveMatches >= 1 || cand.temporalScore >= 0.50f) &&
+                !cand.hasProbedProjNeighbor &&
+                projProbesThisPoll < 4) {
+                ++projProbesThisPoll;
+                cand.hasNearbyWidescreenProj = HasNearbyWidescreenProjection(ptr, cand.isDoublePrecision);
+                cand.hasProbedProjNeighbor = true;
+            }
+            if (cand.hasNearbyWidescreenProj) {
+                score += 0.65f;
+            } else if (cand.isCompact3x4) {
+                score -= 0.30f;
             }
         }
         if (isDoubleExpected && cand.isDoublePrecision) {
@@ -359,7 +438,7 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
             score -= 0.40f;
         }
 
-        if (score > bestScore && cand.isViewMatrix && !cand.isLikelyUiOrtho) {
+        if (score > bestScore && cand.isViewMatrix && !cand.isLikelyUiOrtho && !farPlaneFloatAnchor) {
             bestScore = score;
             bestPointer = ptr;
             bestMatches = cand.consecutiveMatches;
@@ -478,15 +557,22 @@ void CameraDeltaTracker::PollAndTrackCandidates() {
 
     if (bestPointer && bestMatches >= 2 && bestScore >= 2.75f) { // require >= 2 correlated matches (no static 0-match hijacks)
         if (m_lockedPointer != bestPointer) {
-            // Only switch to a different pointer if we don't have a valid lock, or if the new candidate is exceptionally strong
-            if (!lockedStillValid || bestScore >= 2.85f) {
+            auto& lockCand = m_candidates[bestPointer];
+            if (!lockCand.hasProbedProjNeighbor) {
+                lockCand.hasNearbyWidescreenProj = HasNearbyWidescreenProjection(bestPointer, lockCand.isDoublePrecision);
+                lockCand.hasProbedProjNeighbor = true;
+            }
+            // Only switch to a different pointer if we don't have a valid lock,
+            // or if we hold an unpaired fallback and a true View+Proj camera struct beats it cleanly.
+            const bool canPreemptUnpaired = (lockedStillValid && !lockedHasPairedProj && lockCand.hasNearbyWidescreenProj && bestScore >= 3.10f);
+            if (!lockedStillValid || canPreemptUnpaired) {
                 Matrix4x4 lockedPreview{};
-                const auto& lockCand = m_candidates[bestPointer];
                 SafeReadMatrix(bestPointer, lockCand.isDoublePrecision, lockCand.isCompact3x4, lockedPreview);
-                LOG_INFO("[OK] Camera Tracking: 6DOF View Matrix Locked addr=%p dbl=%d compact=%d (Confidence: %.0f%%, matches=%u, t=(%.2f,%.2f,%.2f))",
+                LOG_INFO("[OK] Camera Tracking: 6DOF View Matrix Locked addr=%p dbl=%d compact=%d pairedProj=%d (Confidence: %.0f%%, matches=%u, t=(%.2f,%.2f,%.2f))",
                          bestPointer,
                          lockCand.isDoublePrecision ? 1 : 0,
                          lockCand.isCompact3x4 ? 1 : 0,
+                         lockCand.hasNearbyWidescreenProj ? 1 : 0,
                          (std::min)(100.0f, (bestScore - 2.0f) * 100.0f),
                          lockCand.consecutiveMatches,
                          lockedPreview.m[3][0], lockedPreview.m[3][1], lockedPreview.m[3][2]);
@@ -547,20 +633,21 @@ std::vector<uint8_t*> CameraDeltaTracker::GetSiblingViewAddresses() const {
     return siblings;
 }
 
+bool CameraDeltaTracker::HasNearbyWidescreenProjection(uint8_t* viewAddress, bool isDouble) {
+    if (!viewAddress) return false;
+    const int nearbyOffsets[] = { 64, -64, 128, -128, 192, -192, 256, -256 };
+    for (int offset : nearbyOffsets) {
+        uint8_t* probeAddr = viewAddress + offset;
+        Matrix4x4 testMat;
+        if (SafeReadMatrix(probeAddr, isDouble, false, testMat) && IsLandscapeWidescreenProjection(testMat)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void CameraDeltaTracker::FindMatchingProjection(uint8_t* viewAddress, bool isDouble) {
     if (!viewAddress) return;
-
-    auto isWidescreenProj = [](const Matrix4x4& testMat) -> bool {
-        if (!PageScanner::IsValidProjectionMatrixFloat(&testMat.m[0][0], 90.0f)) return false;
-        float m00 = std::abs(testMat.m[0][0]);
-        float m11 = std::abs(testMat.m[1][1]);
-        if (m00 < 0.1f || m11 < 0.1f) return false;
-        // Shadow cascades and reflection probes are square (aspect ratio 1.0).
-        // Camera projections in games (16:9, 16:10, 21:9) have aspect ratio > 1.25.
-        float aspectRow = m11 / m00;
-        float aspectCol = m00 / m11;
-        return (aspectRow > 1.25f && aspectRow < 2.8f) || (aspectCol > 1.25f && aspectCol < 2.8f);
-    };
 
     // First, inspect nearby struct offsets: cameras frequently store View and Proj adjacently
     const int nearbyOffsets[] = { 64, -64, 128, -128, 192, -192, 256, -256, 320, 384, 512 };
@@ -568,7 +655,7 @@ void CameraDeltaTracker::FindMatchingProjection(uint8_t* viewAddress, bool isDou
         uint8_t* probeAddr = viewAddress + offset;
         Matrix4x4 testMat;
         if (SafeReadMatrix(probeAddr, isDouble, false, testMat)) {
-            if (isWidescreenProj(testMat)) {
+            if (IsLandscapeWidescreenProjection(testMat)) {
                 m_lockedProjPointer = probeAddr;
                 LOG_DEBUG("CameraDeltaTracker: Found paired widescreen projection matrix at offset %d (%p)", offset, probeAddr);
                 return;
@@ -581,7 +668,7 @@ void CameraDeltaTracker::FindMatchingProjection(uint8_t* viewAddress, bool isDou
         if (pair.second.isProjectionMatrix && pair.second.temporalScore > 0.5f) {
             Matrix4x4 testMat;
             if (SafeReadMatrix(pair.first, pair.second.isDoublePrecision, false, testMat)) {
-                if (isWidescreenProj(testMat)) {
+                if (IsLandscapeWidescreenProjection(testMat)) {
                     m_lockedProjPointer = pair.first;
                     LOG_DEBUG("CameraDeltaTracker: Found matching widescreen projection matrix candidate at %p", pair.first);
                     return;
@@ -651,16 +738,8 @@ bool CameraDeltaTracker::GetLockedCamera(Matrix4x4& outView, Matrix4x4& outProj)
             if (IsColumnMajorProjectionLayout(outProj)) {
                 outProj = TransposeMatrix4x4(outProj);
             }
-            if (PageScanner::IsValidProjectionMatrixFloat(&outProj.m[0][0], 90.0f)) {
-                float m00 = std::abs(outProj.m[0][0]);
-                float m11 = std::abs(outProj.m[1][1]);
-                if (m00 >= 0.1f && m11 >= 0.1f) {
-                    float aspectRow = m11 / m00;
-                    float aspectCol = m00 / m11;
-                    if ((aspectRow > 1.25f && aspectRow < 2.8f) || (aspectCol > 1.25f && aspectCol < 2.8f)) {
-                        hasValidProj = true;
-                    }
-                }
+            if (IsLandscapeWidescreenProjection(outProj)) {
+                hasValidProj = true;
             }
         }
     }
@@ -710,7 +789,8 @@ void CameraDeltaTracker::UpdateCandidateMotion(DynamicCandidate& candidate, cons
         ++candidate.changedPolls;
     }
 
-    if (candidate.isViewMatrix && IsLikely2dUiOrthoTransform(currentMatrix)) {
+    const float tMag = std::abs(currentMatrix.m[3][0]) + std::abs(currentMatrix.m[3][1]) + std::abs(currentMatrix.m[3][2]);
+    if (candidate.isViewMatrix && (IsLikely2dUiOrthoTransform(currentMatrix) || (!candidate.isDoublePrecision && tMag > 10000.0f))) {
         candidate.isLikelyUiOrtho = true;
         candidate.consecutiveMatches = 0;
         candidate.temporalScore = (std::min)(candidate.temporalScore, 0.20f);
@@ -723,11 +803,10 @@ void CameraDeltaTracker::UpdateCandidateMotion(DynamicCandidate& candidate, cons
     const float maxInputRotDelta = (std::min)(5.0f, 2.5f * pollScale);
 
     if (candidate.isViewMatrix) {
-        const float tMag = std::abs(currentMatrix.m[3][0]) + std::abs(currentMatrix.m[3][1]) + std::abs(currentMatrix.m[3][2]);
         if (rotDelta > 0.0002f && rotDelta < maxInputRotDelta && hasPhysicalMotion) {
             candidate.temporalScore = (std::min)(candidate.temporalScore + 0.20f, 1.0f);
             candidate.consecutiveMatches++;
-        } else if (rotDelta < 0.0001f && hasPhysicalMotion) {
+        } else if (rotDelta < 0.0001f && transDelta < 0.005f && hasPhysicalMotion) {
             // Player moved view, but matrix didn't rotate (static object / HUD)
             candidate.temporalScore = (std::max)(candidate.temporalScore - 0.10f, 0.0f);
             candidate.consecutiveMatches = 0;

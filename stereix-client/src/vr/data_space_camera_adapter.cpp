@@ -461,7 +461,7 @@ void DataSpaceCameraAdapter::UpdateLockedAddresses(
 
     if (resolvedView == m_layout.viewAddress &&
         isDoublePrecision == m_layout.isDoublePrecision &&
-        isLeftHanded == m_layout.isLeftHanded &&
+        (m_layout.handednessFromProj || isLeftHanded == m_layout.isLeftHanded) &&
         isCompact3x4 == m_layout.isCompact3x4) {
         refreshSiblings();
         return;
@@ -590,6 +590,7 @@ void DataSpaceCameraAdapter::ProbeNeighborhoodLocked(uint8_t* viewAddr, uint8_t*
 
     if (m_layout.hasProj) {
         m_layout.isLeftHanded = (projMat[11] > 0.0f);
+        m_layout.handednessFromProj = true;
     }
 
     // 3. If Proj was found, discover closest paired ViewProj (= View * Proj) and InvViewProj

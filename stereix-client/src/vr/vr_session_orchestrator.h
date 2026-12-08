@@ -6,16 +6,23 @@
 // - Owns VrPoseRig, SceneModeClassifier, HudLayerController, optional IStereixEngineAdapter host,
 //   5-step stereo tier selection, and honest live telemetry snapshot (VDXR/OpenXR/VRAM/GPU/CPU).
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include "stereix/engine_adapter_abi.h"
+#include "stereix/hand_interaction_abi.h"
+#include "rendering/hand_rig_renderer.h"
 #include "vr/vr_pose_rig.h"
 #include "vr/scene_mode_classifier.h"
 #include "vr/hud_layer_controller.h"
 #include "vr/data_space_camera_adapter.h"
 #include "vr/external_adapter_bridge.h"
+#include "vr/adapter_circuit_breaker.h"
+#include "vr/hand_gesture_recognizer.h"
+#include "vr/hand_object_interaction_controller.h"
+#include "vr/external_hand_interaction_bridge.h"
 
 namespace vrinject {
 
@@ -65,9 +72,18 @@ struct VrTelemetrySnapshot {
 
     float    cpuFrameMs = 0.0f;
     float    gpuStereoPassMs = 0.0f;
+    float    p95FrameMs = 0.0f;
     uint64_t dedicatedVramUsageBytes = 0;
     uint64_t dedicatedVramBudgetBytes = 0;
     uint64_t sharedVramUsageBytes = 0;
+
+    std::string vrsMode = "Off";
+    std::string aswState = "Stereix_ASW_Ready";
+    std::string adapterBreakerState = "Disabled";
+    uint32_t    adapterFaultCount = 0u;
+    bool        depthLayerActive = false;
+    bool        spaceWarpLayerActive = false;
+    std::string buildKey = "unindexed";
 
     FppCameraState fppCameraState = FppCameraState::NO_CAMERA_BACKEND;
     std::string fppCameraStateReason = "no_camera_backend_attached";
@@ -87,7 +103,11 @@ public:
     // Attach an optional Layer 2 engine adapter (never required by Layer 1).
     // Immediately runs read-only ProbeCapabilities(); rejects incompatible adapters cleanly.
     bool RegisterAdapter(const IStereixEngineAdapter* adapter);
+    bool RegisterAdapterV2(const IStereixEngineAdapterV2* adapter);
+    bool RegisterAdapterFromQuery(StereixGetInterfaceFn getInterfaceFn);
     void UnregisterAdapter();
+    AdapterBreakerState GetAdapterBreakerState() const { return m_adapterBreaker.GetState(); }
+    uint32_t GetAdapterFaultCount() const { return m_adapterBreaker.GetFaultCount(); }
 
     // Compute exact active stereo tier along the locked 5-step hierarchy without false promotion:
     // Tier 1 Native Dual-Eye -> Tier 2 AER -> Tier 3 OSR -> Tier 4 Depth Reproj -> Tier 5 Mono/Theater
@@ -111,6 +131,14 @@ public:
     SceneModeClassifier& GetSceneClassifier() { return m_sceneClassifier; }
     HudLayerController& GetHudController() { return m_hudController; }
 
+    // Hand-based object interaction (4 decoupled modules; opt-in and adapter-confirmed)
+    void SetTrackedHandsSnapshot(const StereixTrackedHandSnapshot hands[2]);
+    bool RegisterHandInteractionAdapter(const IStereixHandInteractionAdapter* adapter);
+    void UnregisterHandInteractionAdapter();
+    HandRigVisualFrame GetHandRigVisualFrame() const;
+    HandInteractionStatus GetHandInteractionStatus(int handIdx) const;
+    bool ConsumeVerifiedHandActivatePulse();
+
     // Update OpenXR / hardware / VRAM telemetry fields
     void UpdateRuntimeInfo(
         const std::string& runtimeName,
@@ -125,6 +153,12 @@ public:
         uint64_t vramUsageBytes,
         uint64_t vramBudgetBytes,
         uint64_t sharedVramBytes);
+    void UpdateDiagnosticsMetadata(
+        const std::string& vrsMode,
+        const std::string& aswState,
+        bool depthLayerActive,
+        bool spaceWarpLayerActive,
+        const std::string& buildKey = "");
     void SetDlssFrameGenWarning(bool detected);
 
     // Per-frame orchestration step (Layer 1 + optional Layer 2 adapter call)
@@ -173,12 +207,50 @@ public:
     FppViewmodelPrereqStatus GetFppViewmodelPrereqStatus() const;
     uint32_t GetFppNonPersistingStreak() const;
 
+    struct AuthoritativeLayer2Camera {
+        bool     valid = false;
+        uint64_t renderedPoseId = 0;
+        bool     reversedZ = true;
+        bool     leftHanded = false;
+        bool     fovIsVertical = true;
+        float    fovDeg = 90.0f;
+        float    nearPlane = 0.08f;
+        float    farPlane = 1000.0f;
+        float    aspectHint = 0.0f;
+        float    viewMatrix[16]{};
+    };
+
+    bool GetAuthoritativeCamera(AuthoritativeLayer2Camera& outCam) const;
+    uint64_t GetLatestRenderedPoseId() const;
+    void RecordFrameDiagnostics(
+        float frameMs,
+        float cpuMs,
+        float gpuStereoMs,
+        float xrWaitMs,
+        uint64_t totalDroppedFrames,
+        uint64_t poseAgeFrames,
+        bool posePaired,
+        bool camValid,
+        bool stereoValid,
+        bool osrExecuted,
+        uint64_t vramUsedBytes,
+        uint64_t vramBudgetBytes);
+    float GetMeasuredFps() const;
+
 private:
     VrPoseRig m_poseRig;
     SceneModeClassifier m_sceneClassifier;
     HudLayerController m_hudController;
     std::unique_ptr<DataSpaceCameraAdapter> m_dataSpaceCameraAdapter;
     ExternalAdapterBridge m_externalBridge;
+    HandGestureRecognizer m_handGestureRecognizer;
+    HandObjectInteractionController m_handInteractionController;
+    ExternalHandInteractionBridge m_externalHandBridge;
+    HandRigRenderer m_handRigRenderer;
+    StereixTrackedHandSnapshot m_latestTrackedHands[2]{};
+    RecognizedHandGesture m_latestHandGestures[2]{};
+    HandInteractionStatus m_latestHandInteractStatus[2]{};
+    HandRigVisualFrame m_latestHandRigFrame{};
     bool m_f5WasDown = false;
     bool m_f4WasDown = false;
     bool m_fppViewmodelEnabled = false;
@@ -186,11 +258,11 @@ private:
     bool m_loggedHmdFpvPose = false;
     bool m_loggedStereoSync = false;
     bool m_externalFppAutoEnabled = false;
+    uint32_t m_cursorVisibleStreak = 0u;
+    StereixAdapterSceneHint m_lastAdapterSceneHint = STEREIX_SCENE_HINT_UNKNOWN;
 
     mutable std::mutex m_mutex;
-    IStereixEngineAdapter m_adapter{};
-    StereixAdapterDescriptor m_adapterDesc{};
-    bool m_hasAdapter = false;
+    AdapterCircuitBreaker m_adapterBreaker;
     uint32_t m_activeAdapterCaps = STEREIX_CAP_NONE;
     uint32_t m_aerEyeToggle = 0;
 
@@ -205,6 +277,27 @@ private:
     FppViewmodelPrereqStatus m_fppViewmodelPrereqs{};
 
     VrTelemetrySnapshot m_telemetry{};
+    AuthoritativeLayer2Camera m_authCamera{};
+
+    struct PerfDiagWindow {
+        static constexpr size_t kWindowSize = 120u;
+        std::array<float, kWindowSize> frameMsSamples{};
+        size_t count = 0;
+        double sumFrameMs = 0.0;
+        double sumCpuMs = 0.0;
+        double sumGpuMs = 0.0;
+        double sumXrWaitMs = 0.0;
+        double sumPoseAge = 0.0;
+        float  maxFrameMs = 0.0f;
+        uint64_t maxPoseAge = 0;
+        uint64_t pairedCount = 0;
+        uint64_t camOkCount = 0;
+        uint64_t stereoOkCount = 0;
+        uint64_t osrOkCount = 0;
+        uint64_t prevDroppedTotal = 0;
+        bool     hasPrevDropped = false;
+        float    lastMeasuredFps = 0.0f;
+    } m_perfDiag{};
 };
 
 } // namespace vrinject

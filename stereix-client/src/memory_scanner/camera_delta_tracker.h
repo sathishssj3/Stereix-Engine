@@ -15,6 +15,8 @@ struct DynamicCandidate {
     bool isProjectionMatrix = false;
     bool isCompact3x4 = false;
     bool isLikelyUiOrtho = false;
+    bool hasProbedProjNeighbor = false;
+    bool hasNearbyWidescreenProj = false;
     float temporalScore = 0.0f;
     Matrix4x4 previousMatrix = {};
     bool hasPrevious = false;
@@ -104,6 +106,7 @@ private:
     
     // Helper to read float, double, or compact 3x4 matrix safely
     bool SafeReadMatrix(uint8_t* address, bool isDouble, bool isCompact3x4, Matrix4x4& outMatrix);
+    bool HasNearbyWidescreenProjection(uint8_t* viewAddress, bool isDouble);
     void FindMatchingProjection(uint8_t* viewAddress, bool isDouble);
 };
 

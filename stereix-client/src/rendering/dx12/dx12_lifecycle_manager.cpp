@@ -21,7 +21,8 @@ RenderFrameSnapshot Dx12LifecycleManager::ProcessPresent(IDXGISwapChain* swapCha
         return CreateSnapshot();
     }
 
-    if (!m_deviceResources.device || !m_deviceResources.commandQueue ||
+    if (!m_deviceResources.device || !m_deviceResources.commandQueue || !m_swapchainResources.swapChain ||
+        (swapChain != nullptr && swapChain != m_swapchainResources.swapChain.Get()) ||
         currentState == RenderState::UNINITIALIZED || currentState == RenderState::RECOVERING || currentState == RenderState::REINITIALIZING) {
         Discover(swapChain, commandQueue);
     } else if (currentState == RenderState::RUNNING) {
@@ -192,8 +193,13 @@ void Dx12LifecycleManager::ReleaseSwapchainReferences() {
     }
 
     m_swapchainResources.backBuffer.Reset();
-    m_state.store(RenderState::RESIZE_PENDING, std::memory_order_release);
-    LOG_INFO("Dx12LifecycleManager: Released swapchain backbuffer reference for ResizeBuffers (GPU idle verified).");
+    if (m_swapchainResources.swapChain) {
+        m_state.store(RenderState::RESIZE_PENDING, std::memory_order_release);
+        LOG_INFO("Dx12LifecycleManager: Released swapchain backbuffer reference for ResizeBuffers (GPU idle verified).");
+    } else {
+        m_state.store(RenderState::UNINITIALIZED, std::memory_order_release);
+        LOG_INFO("Dx12LifecycleManager: ReleaseSwapchainReferences called before swapchain discovery; staying UNINITIALIZED.");
+    }
 }
 
 void Dx12LifecycleManager::ResetSwapchain() {
@@ -233,8 +239,18 @@ void Dx12LifecycleManager::ResetSwapchain() {
 
 void Dx12LifecycleManager::NotifyResizeComplete() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_state.store(RenderState::RESIZE_PENDING, std::memory_order_release);
-    LOG_INFO("Dx12LifecycleManager: ResizeBuffers completed, marked for rebuild");
+    if (m_swapchainResources.swapChain) {
+        m_state.store(RenderState::RESIZE_PENDING, std::memory_order_release);
+        LOG_INFO("Dx12LifecycleManager: ResizeBuffers completed, marked for rebuild");
+    } else {
+        m_state.store(RenderState::UNINITIALIZED, std::memory_order_release);
+        LOG_INFO("Dx12LifecycleManager: ResizeBuffers completed before swapchain discovery; awaiting next Present for Discover");
+    }
+}
+
+Microsoft::WRL::ComPtr<ID3D12CommandQueue> Dx12LifecycleManager::GetMainQueueComPtr() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_deviceResources.commandQueue;
 }
 
 void Dx12LifecycleManager::HandleDeviceLoss(HRESULT presentResult) {

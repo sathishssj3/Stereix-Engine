@@ -127,3 +127,99 @@ TEST_F(DepthLockTest, ReleasingLockedDepthSurfaceTransitionsToLostAndPurgesColle
         EXPECT_NE(candidate.identity.nativeHandle, trackedPtr);
     }
 }
+
+TEST_F(DepthLockTest, LockedStateSurvivesTransientMissedFrames) {
+    DepthLockManager& manager = *SubsystemContext::Get().GetDepthLockManager();
+    auto* collector = SubsystemContext::Get().GetDepthCandidateCollector();
+    manager.OnDeviceLost();
+    collector->Clear();
+
+    void* depthPtr = reinterpret_cast<void*>(0x5555);
+    collector->OnDepthSurfaceCreated(depthPtr, 1280, 720, 40, 1, 1, 1, 1);
+    for (uint64_t f = 1; f <= 5; ++f) {
+        for (int b = 0; b < 5; ++b) collector->OnOMSetRenderTargets(depthPtr);
+        collector->OnClearDepthStencilView(depthPtr, 0.0f);
+        manager.OnFrameEnd(f, 1, 1, 1920, 1080);
+        collector->OnFrameEnd(f);
+    }
+    ASSERT_EQ(manager.GetState(), DepthLockState::LOCKED);
+
+    // 5 consecutive missed frames (collector empty) must stay LOCKED with valid snapshot
+    collector->Clear();
+    for (uint64_t f = 6; f <= 10; ++f) {
+        manager.OnFrameEnd(f, 1, 1, 1920, 1080);
+        collector->OnFrameEnd(f);
+        EXPECT_EQ(manager.GetState(), DepthLockState::LOCKED);
+        EXPECT_TRUE(manager.GetSnapshot().IsValid());
+    }
+
+    // 6th missed frame (> MAX_LOCKED_MISS_FRAMES = 5) drops to LOST
+    manager.OnFrameEnd(11, 1, 1, 1920, 1080);
+    collector->OnFrameEnd(11);
+    EXPECT_EQ(manager.GetState(), DepthLockState::LOST);
+    EXPECT_FALSE(manager.GetSnapshot().IsValid());
+}
+
+TEST_F(DepthLockTest, LockedStateHandsOffBetweenPingPongSameResolutionDepthTargets) {
+    DepthLockManager& manager = *SubsystemContext::Get().GetDepthLockManager();
+    auto* collector = SubsystemContext::Get().GetDepthCandidateCollector();
+    manager.OnDeviceLost();
+    collector->Clear();
+
+    void* ptrA = reinterpret_cast<void*>(0xA001);
+    void* ptrB = reinterpret_cast<void*>(0xB002);
+    collector->OnDepthSurfaceCreated(ptrA, 1280, 720, 40, 1, 1, 1, 1);
+    for (uint64_t f = 1; f <= 5; ++f) {
+        for (int b = 0; b < 5; ++b) collector->OnOMSetRenderTargets(ptrA);
+        collector->OnClearDepthStencilView(ptrA, 0.0f);
+        manager.OnFrameEnd(f, 1, 1, 1920, 1080);
+        collector->OnFrameEnd(f);
+    }
+    ASSERT_EQ(manager.GetState(), DepthLockState::LOCKED);
+    ASSERT_EQ(manager.GetSnapshot().identity.nativeHandle, ptrA);
+
+    // Swap completely to ptrB of identical 1280x720 dimensions across multiple frames -> seamless handoff
+    collector->Clear();
+    collector->OnDepthSurfaceCreated(ptrB, 1280, 720, 40, 1, 1, 1, 1);
+    for (uint64_t f = 6; f <= 10; ++f) {
+        for (int b = 0; b < 5; ++b) collector->OnOMSetRenderTargets(ptrB);
+        collector->OnClearDepthStencilView(ptrB, 0.0f);
+        manager.OnFrameEnd(f, 1, 1, 1920, 1080);
+        collector->OnFrameEnd(f);
+        EXPECT_EQ(manager.GetState(), DepthLockState::LOCKED);
+        EXPECT_TRUE(manager.GetSnapshot().IsValid());
+    }
+    EXPECT_EQ(manager.GetSnapshot().identity.nativeHandle, ptrB);
+}
+
+TEST_F(DepthLockTest, ReleasedLockedSurfaceRelocksImmediatelyToSameResReplacement) {
+    DepthLockManager& manager = *SubsystemContext::Get().GetDepthLockManager();
+    auto* collector = SubsystemContext::Get().GetDepthCandidateCollector();
+    manager.OnDeviceLost();
+    collector->Clear();
+
+    void* ptrA = reinterpret_cast<void*>(0xC001);
+    void* ptrB = reinterpret_cast<void*>(0xC002);
+    collector->OnDepthSurfaceCreated(ptrA, 1280, 720, 40, 1, 1, 1, 1);
+    for (uint64_t f = 1; f <= 5; ++f) {
+        for (int b = 0; b < 5; ++b) collector->OnOMSetRenderTargets(ptrA);
+        collector->OnClearDepthStencilView(ptrA, 0.0f);
+        manager.OnFrameEnd(f, 1, 1, 1920, 1080);
+        collector->OnFrameEnd(f);
+    }
+    ASSERT_EQ(manager.GetState(), DepthLockState::LOCKED);
+
+    // Simulate render-graph release of transient placed depth buffer ptrA
+    collector->OnDepthSurfaceReleased(ptrA);
+    manager.OnDepthSurfaceReleased(ptrA);
+    EXPECT_EQ(manager.GetState(), DepthLockState::LOST);
+
+    // Same-resolution replacement ptrB on the very next frame re-locks immediately in 1 frame
+    collector->OnDepthSurfaceCreated(ptrB, 1280, 720, 40, 1, 1, 1, 1);
+    for (int b = 0; b < 5; ++b) collector->OnOMSetRenderTargets(ptrB);
+    collector->OnClearDepthStencilView(ptrB, 0.0f);
+    manager.OnFrameEnd(6, 1, 1, 1920, 1080);
+    collector->OnFrameEnd(6);
+    EXPECT_EQ(manager.GetState(), DepthLockState::LOCKED);
+    EXPECT_EQ(manager.GetSnapshot().identity.nativeHandle, ptrB);
+}

@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include "core/engine_detector.h"
+#include "core/config_manager.h"
+#include "core/subsystem_context.h"
+#include <memory>
 
 using namespace vrinject;
 
@@ -82,4 +85,19 @@ TEST(EngineDetector, MultiGameIsolation_HogwartsLegacyAndModernUE5) {
     EXPECT_NE(hlDetection.type, ue5Detection.type);
     EXPECT_EQ(hlDetection.versionString, "UE4.xx");
     EXPECT_EQ(ue5Detection.versionString, "UE5.x");
+}
+
+TEST(EngineDetector, DetectsReEngineAndSetsRowMajorReverseZDefaults) {
+    auto cfg = std::make_shared<ConfigManager>();
+    cfg->GetConfigMutable().engineType = "REEngine";
+    SubsystemContext::Get().Initialize(nullptr, cfg);
+
+    EngineDetector detector;
+    detector.Detect();
+
+    EXPECT_EQ(detector.GetEngineType(), EngineType::REEngine);
+    EXPECT_TRUE(detector.GetDetection().tuning.reverseZ);
+    EXPECT_TRUE(detector.GetDetection().tuning.rowMajorMatrices);
+
+    SubsystemContext::Get().Shutdown();
 }

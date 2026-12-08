@@ -104,3 +104,17 @@ TEST(OpenXRPacingLifecycleTest, ScopedSubmissionGuardAbortsUncommittedAndRespect
     EXPECT_FALSE(swapchainMgr.HasAcquiredImages());
     EXPECT_FALSE(swapchainMgr.HasAcquiredHudImage());
 }
+
+TEST(OpenXRPacingLifecycleTest, LastKnownEyePosesUnsetBeforeValidLocate) {
+    OpenXRHealthMonitor health;
+    OpenXRFrameSubmitter submitter(&health);
+
+    XrPosef leftPose{{0.1f, 0.2f, 0.3f, 0.9f}, {1.0f, 2.0f, 3.0f}};
+    XrPosef rightPose{{0.1f, 0.2f, 0.3f, 0.9f}, {1.5f, 2.0f, 3.0f}};
+    XrFovf leftFov{-0.5f, 0.5f, -0.5f, 0.5f};
+    XrFovf rightFov{-0.5f, 0.5f, -0.5f, 0.5f};
+
+    EXPECT_FALSE(submitter.GetLastKnownEyePoses(leftPose, leftFov, rightPose, rightFov));
+    EXPECT_FLOAT_EQ(leftPose.position.x, 1.0f);
+    EXPECT_FLOAT_EQ(rightPose.position.x, 1.5f);
+}

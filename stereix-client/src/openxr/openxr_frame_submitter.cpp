@@ -12,8 +12,89 @@ namespace openxr {
 OpenXRFrameSubmitter::OpenXRFrameSubmitter(OpenXRHealthMonitor* healthMonitor)
     : healthMonitor_(healthMonitor) {}
 
+uint64_t PresenterFrameMailbox::Publish(const PresenterFrameSnapshot& snap) {
+    slots_[producerSlot_] = snap;
+    if (slots_[producerSlot_].framePoseId == 0ULL) {
+        slots_[producerSlot_].framePoseId = nextPoseId_.fetch_add(1ULL, std::memory_order_relaxed);
+    } else {
+        uint64_t curNext = nextPoseId_.load(std::memory_order_relaxed);
+        while (slots_[producerSlot_].framePoseId >= curNext &&
+               !nextPoseId_.compare_exchange_weak(
+                   curNext,
+                   slots_[producerSlot_].framePoseId + 1ULL,
+                   std::memory_order_relaxed)) {}
+    }
+    slots_[producerSlot_].valid = true;
+    const uint64_t assignedPoseId = slots_[producerSlot_].framePoseId;
+
+    const uint32_t prev = middleState_.exchange(producerSlot_ | kDirtyBit, std::memory_order_acq_rel);
+    producerSlot_ = prev & kSlotMask;
+    if ((prev & kDirtyBit) != 0u) {
+        overwrittenCount_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    publishedCount_.fetch_add(1ULL, std::memory_order_relaxed);
+    lastPublishedPoseId_.store(assignedPoseId, std::memory_order_release);
+    return assignedPoseId;
+}
+
+bool PresenterFrameMailbox::ConsumeLatest(PresenterFrameSnapshot& outSnap) {
+    if ((middleState_.load(std::memory_order_acquire) & kDirtyBit) != 0u) {
+        const uint32_t prev = middleState_.exchange(consumerSlot_, std::memory_order_acq_rel);
+        consumerSlot_ = prev & kSlotMask;
+    }
+
+    const PresenterFrameSnapshot& current = slots_[consumerSlot_];
+    if (!current.valid) {
+        return false;
+    }
+
+    outSnap = current;
+    consumedCount_.fetch_add(1ULL, std::memory_order_relaxed);
+    return true;
+}
+
+void PresenterFrameMailbox::Reset() {
+    for (auto& slot : slots_) {
+        slot = PresenterFrameSnapshot{};
+    }
+    producerSlot_ = 0u;
+    consumerSlot_ = 1u;
+    middleState_.store(2u, std::memory_order_release);
+    nextPoseId_.store(1ULL, std::memory_order_release);
+    publishedCount_.store(0ULL, std::memory_order_release);
+    consumedCount_.store(0ULL, std::memory_order_release);
+    overwrittenCount_.store(0ULL, std::memory_order_release);
+    lastPublishedPoseId_.store(0ULL, std::memory_order_release);
+}
+
 OpenXRFrameSubmitter::~OpenXRFrameSubmitter() {
     StopPacingThread();
+}
+
+bool OpenXRFrameSubmitter::GetLastKnownEyePoses(
+    XrPosef& outLeftPose, XrFovf& outLeftFov,
+    XrPosef& outRightPose, XrFovf& outRightFov) const
+{
+    if (!hasValidLocatePose_) {
+        return false;
+    }
+    outLeftPose = lastLeftPose_;
+    outLeftFov = lastLeftFov_;
+    outRightPose = lastRightPose_;
+    outRightFov = lastRightFov_;
+    return true;
+}
+
+void OpenXRFrameSubmitter::SetPostLocateCallback(PostLocateCallback cb) {
+    postLocateCallback_ = std::move(cb);
+}
+
+void OpenXRFrameSubmitter::SetSubmitPoseOverride(bool enabled, const XrPosef& leftPose, const XrPosef& rightPose) {
+    submitPoseOverrideActive_ = enabled;
+    if (enabled) {
+        overrideLeftPose_ = leftPose;
+        overrideRightPose_ = rightPose;
+    }
 }
 
 void OpenXRFrameSubmitter::BeginShutdown() {
@@ -37,7 +118,11 @@ void OpenXRFrameSubmitter::EnsurePacingThreadRunning(XrSession session) {
     }
 
     if (needRestart) {
+        const bool sessionChanged = (pacingSession_ != session);
         StopPacingThread();
+        if (sessionChanged) {
+            hasValidLocatePose_ = false;
+        }
 
         std::lock_guard<std::mutex> lock(pacingMutex_);
         pacingSession_ = session;
@@ -100,8 +185,8 @@ bool OpenXRFrameSubmitter::ConsumePacedFrameState(XrSession session, XrFrameStat
     if (!pacingRunning_.load(std::memory_order_acquire) || pacingSession_ != session) return false;
 
     if (!pacingFrameReady_ && !pacingFailed_ && (pacingInFlight_ || pacingWaitRequested_)) {
-        // Wait up to 16ms ONLY when a pacing wait is actually requested or in flight (avoid 16ms dead-stall after failed xrBeginFrame)
-        cvPacingReady_.wait_for(lock, std::chrono::milliseconds(16), [this]() {
+        // Wait up to 30ms so 72Hz half-rate ASW pacing (27.78ms) does not spuriously time out
+        cvPacingReady_.wait_for(lock, std::chrono::milliseconds(30), [this]() {
             return pacingFrameReady_ || pacingFailed_ || !pacingRunning_.load(std::memory_order_acquire);
         });
     }
@@ -143,8 +228,10 @@ void OpenXRFrameSubmitter::TriggerNextPacingWait(XrSession session) {
 }
 
 bool OpenXRFrameSubmitter::WaitAndBeginFrame(XrSession session) {
+    submitPoseOverrideActive_ = false;
     EnsurePacingThreadRunning(session);
 
+    const auto waitStart = std::chrono::high_resolution_clock::now();
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     bool pacingBusyOrFailed = false;
     bool gotPacedState = ConsumePacedFrameState(session, frameState, pacingBusyOrFailed);
@@ -160,6 +247,27 @@ bool OpenXRFrameSubmitter::WaitAndBeginFrame(XrSession session) {
         if (XR_FAILED(res)) {
             if (healthMonitor_) healthMonitor_->RecordFrameDropped();
             return false;
+        }
+    }
+    const auto waitEnd = std::chrono::high_resolution_clock::now();
+    lastXrWaitMs_.store(std::chrono::duration<double, std::milli>(waitEnd - waitStart).count(),
+                        std::memory_order_relaxed);
+
+    // Filter transient single-cycle slow predictedDisplayPeriod spikes (Cyberpunk SteamVR pacing fix)
+    if (frameState.predictedDisplayPeriod > 0) {
+        if (stableDisplayPeriodNs_ <= 0 || frameState.predictedDisplayPeriod <= stableDisplayPeriodNs_) {
+            stableDisplayPeriodNs_ = frameState.predictedDisplayPeriod;
+            slowPeriodStreak_ = 0;
+        } else if (frameState.predictedDisplayPeriod > (stableDisplayPeriodNs_ * 135LL) / 100LL) {
+            if (++slowPeriodStreak_ >= 60u) {
+                stableDisplayPeriodNs_ = frameState.predictedDisplayPeriod;
+                slowPeriodStreak_ = 0;
+            } else {
+                frameState.predictedDisplayPeriod = stableDisplayPeriodNs_;
+            }
+        } else {
+            stableDisplayPeriodNs_ = frameState.predictedDisplayPeriod;
+            slowPeriodStreak_ = 0;
         }
     }
 
@@ -192,6 +300,7 @@ void OpenXRFrameSubmitter::EndEmptyFrame(XrSession session) {
     endInfo.layerCount = 0;
     xrEndFrame(session, &endInfo);
     frameBegun_ = false;
+    submitPoseOverrideActive_ = false;
 }
 
 void OpenXRFrameSubmitter::AbortFrame(XrSession session, OpenXRSwapchainManager* swapchainManager) {
@@ -219,9 +328,44 @@ bool OpenXRFrameSubmitter::LocateViews(XrSession session, XrSpace referenceSpace
     XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     XrResult res = xrLocateViews(session, &viewLocateInfo, &viewState, 2, &viewCountOutput, views);
 
+    auto validateAndNormalizePose = [](XrPosef& pose) -> bool {
+        const float qx = pose.orientation.x;
+        const float qy = pose.orientation.y;
+        const float qz = pose.orientation.z;
+        const float qw = pose.orientation.w;
+        const float px = pose.position.x;
+        const float py = pose.position.y;
+        const float pz = pose.position.z;
+        if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw) ||
+            !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+            return false;
+        }
+        const float normSq = qx * qx + qy * qy + qz * qz + qw * qw;
+        if (normSq < 0.98f || normSq > 1.02f) {
+            return false;
+        }
+        const float invNorm = 1.0f / std::sqrt(normSq);
+        pose.orientation.x = qx * invNorm;
+        pose.orientation.y = qy * invNorm;
+        pose.orientation.z = qz * invNorm;
+        pose.orientation.w = qw * invNorm;
+        return true;
+    };
+    auto validateFov = [](const XrFovf& f) -> bool {
+        return std::isfinite(f.angleLeft) && std::isfinite(f.angleRight) &&
+               std::isfinite(f.angleDown) && std::isfinite(f.angleUp) &&
+               std::fabs(f.angleLeft) < 1.56f && std::fabs(f.angleRight) < 1.56f &&
+               std::fabs(f.angleDown) < 1.56f && std::fabs(f.angleUp) < 1.56f &&
+               f.angleLeft < f.angleRight && f.angleDown < f.angleUp;
+    };
+
     if (XR_SUCCEEDED(res) && viewCountOutput == 2 &&
         (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) &&
-        (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+        (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
+        validateAndNormalizePose(views[0].pose) &&
+        validateAndNormalizePose(views[1].pose) &&
+        validateFov(views[0].fov) &&
+        validateFov(views[1].fov)) {
         
         outLeftPose = views[0].pose;
         outLeftFov = views[0].fov;
@@ -232,6 +376,15 @@ bool OpenXRFrameSubmitter::LocateViews(XrSession session, XrSpace referenceSpace
         lastLeftFov_ = outLeftFov;
         lastRightPose_ = outRightPose;
         lastRightFov_ = outRightFov;
+        hasValidLocatePose_ = true;
+
+        PresenterFrameSnapshot mailSnap{};
+        mailSnap.predictedDisplayTimeNs = currentFrameState_.predictedDisplayTime;
+        mailSnap.leftPose = outLeftPose;
+        mailSnap.leftFov = outLeftFov;
+        mailSnap.rightPose = outRightPose;
+        mailSnap.rightFov = outRightFov;
+        frameMailbox_.Publish(mailSnap);
 
         static uint64_t s_locateDiagCount = 0;
         if ((s_locateDiagCount++ % 360ULL) == 0ULL) {
@@ -290,6 +443,10 @@ bool OpenXRFrameSubmitter::BeginAndAcquireDX11(
 
     // Locate views for head tracking
     LocateViews(session, referenceSpace, outLeftPose, outLeftFov, outRightPose, outRightFov);
+    if (postLocateCallback_) {
+        postLocateCallback_(currentFrameState_.predictedDisplayTime,
+                            outLeftPose, outLeftFov, outRightPose, outRightFov);
+    }
 
     // 3. Acquire Images
     state_ = SubmitterState::ACQUIRE_IMAGES;
@@ -440,7 +597,7 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX11(
     };
 
     // Left Eye - Native full surrounding headset FOV
-    projectionViews[0].pose = lastLeftPose_;
+    projectionViews[0].pose = submitPoseOverrideActive_ ? overrideLeftPose_ : lastLeftPose_;
     projectionViews[0].fov = lastLeftFov_;
     projectionViews[0].subImage.swapchain = swapchainManager->GetLeftSwapchain();
     projectionViews[0].subImage.imageArrayIndex = 0;
@@ -448,12 +605,25 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX11(
     projectionViews[0].subImage.imageRect.extent = extentOf(leftDest);
 
     // Right Eye - Native full surrounding headset FOV
-    projectionViews[1].pose = lastRightPose_;
+    projectionViews[1].pose = submitPoseOverrideActive_ ? overrideRightPose_ : lastRightPose_;
     projectionViews[1].fov = lastRightFov_;
     projectionViews[1].subImage.swapchain = swapchainManager->GetRightSwapchain();
     projectionViews[1].subImage.imageArrayIndex = 0;
     projectionViews[1].subImage.imageRect.offset = {0, 0};
     projectionViews[1].subImage.imageRect.extent = extentOf(rightDest);
+
+    XrCompositionLayerDepthInfoKHR depthInfos[2]{
+        {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR},
+        {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}
+    };
+    XrCompositionLayerSpaceWarpInfoFB spaceWarpInfos[2]{
+        {XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB},
+        {XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB}
+    };
+    const uint32_t extLayerMask = depthSpaceWarpFallbackActive_
+        ? 0u
+        : BuildProjectionViewNextChains(
+              projectionViews, depthLayerConfig_, spaceWarpConfig_, depthInfos, spaceWarpInfos);
 
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     layer.layerFlags = 0; // Opaque layer
@@ -494,7 +664,13 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX11(
 
     XrResult res = xrEndFrame(session, &endInfo);
     frameBegun_ = false;
+    submitPoseOverrideActive_ = false;
     if (XR_FAILED(res)) {
+        if (extLayerMask != 0u && !depthSpaceWarpFallbackActive_) {
+            depthSpaceWarpFallbackActive_ = true;
+            LOG_WARN("OpenXRFrameSubmitter: DX11 runtime rejected Depth/SpaceWarp next-chain (res=%d, mask=0x%X); falling back cleanly to color projection.",
+                     static_cast<int>(res), extLayerMask);
+        }
         // OpenXR forbids calling xrEndFrame twice for one xrBeginFrame; latch fallback immediately
         // so the very next frame submits Projection-only (layers=1) with in-shader stereo 3D HUD.
         if (layerCount > 1 && !quadLayerFallbackActive_) {
@@ -541,6 +717,10 @@ bool OpenXRFrameSubmitter::BeginAndAcquireDX12(
 
     // Locate views for head tracking
     LocateViews(session, referenceSpace, outLeftPose, outLeftFov, outRightPose, outRightFov);
+    if (postLocateCallback_) {
+        postLocateCallback_(currentFrameState_.predictedDisplayTime,
+                            outLeftPose, outLeftFov, outRightPose, outRightFov);
+    }
 
     // 3. Acquire Images
     state_ = SubmitterState::ACQUIRE_IMAGES;
@@ -584,7 +764,7 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX12(
     };
 
     // Left Eye - Native full surrounding headset FOV
-    projectionViews[0].pose = lastLeftPose_;
+    projectionViews[0].pose = submitPoseOverrideActive_ ? overrideLeftPose_ : lastLeftPose_;
     projectionViews[0].fov = lastLeftFov_;
     projectionViews[0].subImage.swapchain = swapchainManager->GetLeftSwapchain();
     projectionViews[0].subImage.imageArrayIndex = 0;
@@ -593,13 +773,26 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX12(
     projectionViews[0].subImage.imageRect.extent.height = leftHeight;
     
     // Right Eye - Native full surrounding headset FOV
-    projectionViews[1].pose = lastRightPose_;
+    projectionViews[1].pose = submitPoseOverrideActive_ ? overrideRightPose_ : lastRightPose_;
     projectionViews[1].fov = lastRightFov_;
     projectionViews[1].subImage.swapchain = swapchainManager->GetRightSwapchain();
     projectionViews[1].subImage.imageArrayIndex = 0;
     projectionViews[1].subImage.imageRect.offset = {0, 0};
     projectionViews[1].subImage.imageRect.extent.width = rightWidth;
     projectionViews[1].subImage.imageRect.extent.height = rightHeight;
+
+    XrCompositionLayerDepthInfoKHR depthInfos[2]{
+        {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR},
+        {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}
+    };
+    XrCompositionLayerSpaceWarpInfoFB spaceWarpInfos[2]{
+        {XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB},
+        {XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB}
+    };
+    const uint32_t extLayerMask = depthSpaceWarpFallbackActive_
+        ? 0u
+        : BuildProjectionViewNextChains(
+              projectionViews, depthLayerConfig_, spaceWarpConfig_, depthInfos, spaceWarpInfos);
 
     XrCompositionLayerProjection projectionLayer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     projectionLayer.layerFlags = 0; // Opaque layer - do not blend with SteamVR void background
@@ -640,7 +833,13 @@ bool OpenXRFrameSubmitter::ReleaseAndEndDX12(
 
     XrResult res = xrEndFrame(session, &endInfo);
     frameBegun_ = false;
+    submitPoseOverrideActive_ = false;
     if (XR_FAILED(res)) {
+        if (extLayerMask != 0u && !depthSpaceWarpFallbackActive_) {
+            depthSpaceWarpFallbackActive_ = true;
+            LOG_WARN("OpenXRFrameSubmitter: DX12 runtime rejected Depth/SpaceWarp next-chain (res=%d, mask=0x%X); falling back cleanly to color projection.",
+                     static_cast<int>(res), extLayerMask);
+        }
         // OpenXR forbids calling xrEndFrame twice per xrBeginFrame; latch fallback immediately
         // so the very next frame submits Projection-only (layers=1) + in-shader stereo 3D transparent HUD.
         if (layerCount > 1 && !quadLayerFallbackActive_) {
@@ -696,6 +895,10 @@ bool OpenXRFrameSubmitter::BeginAndAcquireVulkan(
 
     // Locate views for head tracking
     LocateViews(session, referenceSpace, outLeftPose, outLeftFov, outRightPose, outRightFov);
+    if (postLocateCallback_) {
+        postLocateCallback_(currentFrameState_.predictedDisplayTime,
+                            outLeftPose, outLeftFov, outRightPose, outRightFov);
+    }
 
     // 3. Acquire Images
     state_ = SubmitterState::ACQUIRE_IMAGES;
@@ -739,7 +942,7 @@ bool OpenXRFrameSubmitter::ReleaseAndEndVulkan(
     };
 
     // Left Eye - Native full surrounding headset FOV
-    projectionViews[0].pose = lastLeftPose_;
+    projectionViews[0].pose = submitPoseOverrideActive_ ? overrideLeftPose_ : lastLeftPose_;
     projectionViews[0].fov = lastLeftFov_;
     projectionViews[0].subImage.swapchain = swapchainManager->GetLeftSwapchain();
     projectionViews[0].subImage.imageArrayIndex = 0;
@@ -748,13 +951,26 @@ bool OpenXRFrameSubmitter::ReleaseAndEndVulkan(
     projectionViews[0].subImage.imageRect.extent.height = leftHeight;
     
     // Right Eye - Native full surrounding headset FOV
-    projectionViews[1].pose = lastRightPose_;
+    projectionViews[1].pose = submitPoseOverrideActive_ ? overrideRightPose_ : lastRightPose_;
     projectionViews[1].fov = lastRightFov_;
     projectionViews[1].subImage.swapchain = swapchainManager->GetRightSwapchain();
     projectionViews[1].subImage.imageArrayIndex = 0;
     projectionViews[1].subImage.imageRect.offset = {0, 0};
     projectionViews[1].subImage.imageRect.extent.width = rightWidth;
     projectionViews[1].subImage.imageRect.extent.height = rightHeight;
+
+    XrCompositionLayerDepthInfoKHR depthInfos[2]{
+        {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR},
+        {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}
+    };
+    XrCompositionLayerSpaceWarpInfoFB spaceWarpInfos[2]{
+        {XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB},
+        {XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB}
+    };
+    const uint32_t extLayerMask = depthSpaceWarpFallbackActive_
+        ? 0u
+        : BuildProjectionViewNextChains(
+              projectionViews, depthLayerConfig_, spaceWarpConfig_, depthInfos, spaceWarpInfos);
 
     XrCompositionLayerProjection projectionLayer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     projectionLayer.layerFlags = 0; // Opaque layer
@@ -795,7 +1011,13 @@ bool OpenXRFrameSubmitter::ReleaseAndEndVulkan(
 
     XrResult res = xrEndFrame(session, &endInfo);
     frameBegun_ = false;
+    submitPoseOverrideActive_ = false;
     if (XR_FAILED(res)) {
+        if (extLayerMask != 0u && !depthSpaceWarpFallbackActive_) {
+            depthSpaceWarpFallbackActive_ = true;
+            LOG_WARN("OpenXRFrameSubmitter: Vulkan runtime rejected Depth/SpaceWarp next-chain (res=%d, mask=0x%X); falling back cleanly to color projection.",
+                     static_cast<int>(res), extLayerMask);
+        }
         if (layerCount > 1 && !quadLayerFallbackActive_) {
             quadLayerFallbackActive_ = true;
             LOG_WARN("OpenXRFrameSubmitter: Vulkan runtime rejected multi-layer Quad (res=%d); switching to Projection-only layers=1 on next frame.",
@@ -953,6 +1175,101 @@ void OpenXRFrameSubmitter::RecenterCinemaQuad(const XrPosef& headPose) {
     cinemaQuadConfig_.pose.position.x = headPose.position.x + vx * cinemaQuadConfig_.distance;
     cinemaQuadConfig_.pose.position.y = headPose.position.y;
     cinemaQuadConfig_.pose.position.z = headPose.position.z + vz * cinemaQuadConfig_.distance;
+}
+
+void OpenXRFrameSubmitter::SetDepthLayerConfig(const DepthLayerSubmissionConfig& cfg) {
+    depthLayerConfig_ = cfg;
+}
+
+void OpenXRFrameSubmitter::ClearDepthLayerConfig() {
+    depthLayerConfig_ = DepthLayerSubmissionConfig{};
+}
+
+void OpenXRFrameSubmitter::SetSpaceWarpLayerConfig(const SpaceWarpLayerSubmissionConfig& cfg) {
+    spaceWarpConfig_ = cfg;
+}
+
+void OpenXRFrameSubmitter::ClearSpaceWarpLayerConfig() {
+    spaceWarpConfig_ = SpaceWarpLayerSubmissionConfig{};
+}
+
+uint32_t OpenXRFrameSubmitter::BuildProjectionViewNextChains(
+    XrCompositionLayerProjectionView projectionViews[2],
+    const DepthLayerSubmissionConfig& depthCfg,
+    const SpaceWarpLayerSubmissionConfig& swCfg,
+    XrCompositionLayerDepthInfoKHR outDepthInfos[2],
+    XrCompositionLayerSpaceWarpInfoFB outSpaceWarpInfos[2])
+{
+    uint32_t attachedMask = 0u;
+    const bool attachDepth = depthCfg.enabled &&
+                             depthCfg.leftDepthSwapchain != XR_NULL_HANDLE &&
+                             depthCfg.rightDepthSwapchain != XR_NULL_HANDLE &&
+                             depthCfg.width > 0u && depthCfg.height > 0u &&
+                             depthCfg.maxDepth > depthCfg.minDepth &&
+                             depthCfg.nearZ > 0.0f && depthCfg.farZ > 0.0f;
+    const bool attachSw = swCfg.enabled &&
+                          swCfg.leftMotionSwapchain != XR_NULL_HANDLE &&
+                          swCfg.rightMotionSwapchain != XR_NULL_HANDLE &&
+                          swCfg.leftDepthSwapchain != XR_NULL_HANDLE &&
+                          swCfg.rightDepthSwapchain != XR_NULL_HANDLE &&
+                          swCfg.width > 0u && swCfg.height > 0u &&
+                          swCfg.maxDepth > swCfg.minDepth &&
+                          swCfg.nearZ > 0.0f && swCfg.farZ > 0.0f;
+
+    for (uint32_t eye = 0u; eye < 2u; ++eye) {
+        const void* headNext = nullptr;
+
+        if (attachSw && outSpaceWarpInfos) {
+            auto& sw = outSpaceWarpInfos[eye];
+            sw = XrCompositionLayerSpaceWarpInfoFB{XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB};
+            sw.next = nullptr;
+            sw.layerFlags = 0;
+            sw.motionVectorSubImage.swapchain = (eye == 0u) ? swCfg.leftMotionSwapchain : swCfg.rightMotionSwapchain;
+            sw.motionVectorSubImage.imageArrayIndex = 0u;
+            sw.motionVectorSubImage.imageRect.offset = {0, 0};
+            sw.motionVectorSubImage.imageRect.extent = {
+                static_cast<int32_t>(swCfg.width),
+                static_cast<int32_t>(swCfg.height)
+            };
+            sw.appSpaceDeltaPose = swCfg.appSpaceDeltaPose;
+            sw.depthSubImage.swapchain = (eye == 0u) ? swCfg.leftDepthSwapchain : swCfg.rightDepthSwapchain;
+            sw.depthSubImage.imageArrayIndex = 0u;
+            sw.depthSubImage.imageRect.offset = {0, 0};
+            sw.depthSubImage.imageRect.extent = {
+                static_cast<int32_t>(swCfg.width),
+                static_cast<int32_t>(swCfg.height)
+            };
+            sw.minDepth = swCfg.minDepth;
+            sw.maxDepth = swCfg.maxDepth;
+            sw.nearZ = swCfg.nearZ;
+            sw.farZ = swCfg.farZ;
+            headNext = &sw;
+            attachedMask |= 2u;
+        }
+
+        if (attachDepth && outDepthInfos) {
+            auto& d = outDepthInfos[eye];
+            d = XrCompositionLayerDepthInfoKHR{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR};
+            d.next = headNext;
+            d.subImage.swapchain = (eye == 0u) ? depthCfg.leftDepthSwapchain : depthCfg.rightDepthSwapchain;
+            d.subImage.imageArrayIndex = 0u;
+            d.subImage.imageRect.offset = {0, 0};
+            d.subImage.imageRect.extent = {
+                static_cast<int32_t>(depthCfg.width),
+                static_cast<int32_t>(depthCfg.height)
+            };
+            d.minDepth = depthCfg.minDepth;
+            d.maxDepth = depthCfg.maxDepth;
+            d.nearZ = depthCfg.nearZ;
+            d.farZ = depthCfg.farZ;
+            headNext = &d;
+            attachedMask |= 1u;
+        }
+
+        projectionViews[eye].next = headNext;
+    }
+
+    return attachedMask;
 }
 
 } // namespace openxr

@@ -1,4 +1,5 @@
 #include "rendering/dx12/dx12_descriptor_tracker.h"
+#include "core/logger.h"
 
 namespace vrinject {
 
@@ -57,6 +58,13 @@ void Dx12DescriptorTracker::RegisterDescriptor(ID3D12Device* ownerDevice, D3D12_
     if (!resource) return;
     
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_internalDepthResources.count(resource) != 0) {
+        m_descriptors.erase(destHandle.ptr);
+        m_internalDsvHandles.insert(destHandle.ptr);
+        m_resourceToDescriptors[resource].push_back(destHandle.ptr);
+        return;
+    }
+    m_internalDsvHandles.erase(destHandle.ptr);
     if (ownerDevice != nullptr) {
         if (m_ownerDevice != nullptr && m_ownerDevice != ownerDevice) {
             m_descriptors.clear();
@@ -121,6 +129,10 @@ bool Dx12DescriptorTracker::ResolveDescriptorRaw(
     outIsShaderReadable = false;
     std::lock_guard<std::mutex> lock(m_mutex);
 
+    if (m_internalDsvHandles.count(handle.ptr) != 0) {
+        return false;
+    }
+
     auto it = m_descriptors.find(handle.ptr);
     if (it == m_descriptors.end()) {
         m_resolveMisses.fetch_add(1, std::memory_order_relaxed);
@@ -173,14 +185,151 @@ bool Dx12DescriptorTracker::ResolveDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle
     return isReadable;
 }
 
+static bool SafeGetResourceDescForBarrier(ID3D12Resource* resource, D3D12_RESOURCE_DESC& outDesc) {
+    if (!resource) return false;
+    __try {
+        outDesc = resource->GetDesc();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool Dx12DescriptorTracker::ObserveDepthTransitionBarrier(
+    ID3D12Resource* resource,
+    D3D12_RESOURCE_STATES stateBefore,
+    D3D12_RESOURCE_STATES stateAfter,
+    GraphicsResourceIdentity& outIdentity,
+    bool& outIsSceneDepthToSrv)
+{
+    outIsSceneDepthToSrv = false;
+    if (!resource) return false;
+    constexpr D3D12_RESOURCE_STATES kDepthStates =
+        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ;
+    if (((stateBefore | stateAfter) & kDepthStates) == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_internalDepthResources.count(resource) != 0) {
+        return false;
+    }
+    auto it = m_barrierDepthCache.find(resource);
+    if (it == m_barrierDepthCache.end()) {
+        BarrierDepthCacheEntry entry{};
+        D3D12_RESOURCE_DESC desc{};
+        const bool descOk = SafeGetResourceDescForBarrier(resource, desc);
+
+        if (descOk &&
+            desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            desc.SampleDesc.Count == 1 &&
+            desc.Width >= 64 && desc.Height >= 64 &&
+            (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+            const bool denyShader = (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
+            const bool isTypelessDepth = (
+                desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+                desc.Format == DXGI_FORMAT_R32_TYPELESS ||
+                desc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+                desc.Format == DXGI_FORMAT_R16_TYPELESS
+            );
+            entry.isReadableDepth = (!denyShader && isTypelessDepth);
+            if (entry.isReadableDepth) {
+                entry.identity.backend = GraphicsBackend::DX12;
+                entry.identity.nativeHandle = resource;
+                entry.identity.width = static_cast<uint32_t>(desc.Width);
+                entry.identity.height = static_cast<uint32_t>(desc.Height);
+                entry.identity.format = static_cast<int64_t>(desc.Format);
+                entry.identity.sampleCount = desc.SampleDesc.Count;
+                entry.identity.arraySize = desc.DepthOrArraySize;
+                entry.identity.mipLevels = desc.MipLevels;
+                entry.identity.epoch.resourceGeneration = m_nextGeneration.fetch_add(1);
+                if (desc.Width >= 384 && desc.Height >= 216) {
+                    m_hasBarrierDepth.store(true, std::memory_order_release);
+                }
+            }
+            if (m_loggedBarrierDepthDiagCount < 6 && desc.Width >= 256 && desc.Height >= 144) {
+                ++m_loggedBarrierDepthDiagCount;
+                LOG_INFO("[DEPTH-BARRIER-DIAG] res=%p %ux%u fmt=%d flags=0x%X readable=%d trans=0x%X->0x%X",
+                         resource,
+                         static_cast<unsigned>(desc.Width),
+                         static_cast<unsigned>(desc.Height),
+                         static_cast<int>(desc.Format),
+                         static_cast<unsigned>(desc.Flags),
+                         entry.isReadableDepth ? 1 : 0,
+                         static_cast<unsigned>(stateBefore),
+                         static_cast<unsigned>(stateAfter));
+            }
+        }
+
+        if (m_barrierDepthCache.size() >= 2048u) {
+            m_barrierDepthCache.clear();
+        }
+        it = m_barrierDepthCache.emplace(resource, entry).first;
+    }
+
+    if (!it->second.isReadableDepth) {
+        return false;
+    }
+
+    outIdentity = it->second.identity;
+    outIsSceneDepthToSrv =
+        ((stateBefore & D3D12_RESOURCE_STATE_DEPTH_WRITE) != 0) &&
+        ((stateAfter & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                        D3D12_RESOURCE_STATE_DEPTH_READ)) != 0);
+    return ((stateBefore & D3D12_RESOURCE_STATE_DEPTH_WRITE) != 0) ||
+           ((stateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE) != 0);
+}
+
+bool Dx12DescriptorTracker::HasObservedReadableBarrierDepth() const {
+    return m_hasBarrierDepth.load(std::memory_order_acquire);
+}
+
+void Dx12DescriptorTracker::MarkInternalDepthResource(ID3D12Resource* resource) {
+    if (!resource) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_internalDepthResources.insert(resource);
+    m_barrierDepthCache.erase(resource);
+    auto it = m_resourceToDescriptors.find(resource);
+    if (it != m_resourceToDescriptors.end()) {
+        for (SIZE_T ptr : it->second) {
+            auto descIt = m_descriptors.find(ptr);
+            if (descIt != m_descriptors.end() && descIt->second.resource == resource) {
+                m_descriptors.erase(descIt);
+            }
+            m_internalDsvHandles.insert(ptr);
+        }
+    }
+}
+
+void Dx12DescriptorTracker::UnmarkInternalDepthResource(ID3D12Resource* resource) {
+    if (!resource) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_internalDepthResources.erase(resource);
+    auto it = m_resourceToDescriptors.find(resource);
+    if (it != m_resourceToDescriptors.end()) {
+        for (SIZE_T ptr : it->second) {
+            m_internalDsvHandles.erase(ptr);
+            auto descIt = m_descriptors.find(ptr);
+            if (descIt != m_descriptors.end() && descIt->second.resource == resource) {
+                m_descriptors.erase(descIt);
+            }
+        }
+        m_resourceToDescriptors.erase(it);
+    }
+}
+
 void Dx12DescriptorTracker::OnResourceReleased(ID3D12Resource* resource) {
     if (!resource) return;
     
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_internalDepthResources.erase(resource);
+    m_barrierDepthCache.erase(resource);
     
     auto it = m_resourceToDescriptors.find(resource);
     if (it != m_resourceToDescriptors.end()) {
         for (SIZE_T ptr : it->second) {
+            m_internalDsvHandles.erase(ptr);
             // Only erase if the descriptor still points to THIS resource.
             // (ABA could mean a new resource was created and claimed the descriptor handle, 
             // though unlikely without freeing it first, we double check).
@@ -212,6 +361,11 @@ bool Dx12DescriptorTracker::ClearIfDeviceChanged(ID3D12Device* currentDevice) {
     if (currentDevice != nullptr && m_ownerDevice != nullptr && currentDevice != m_ownerDevice) {
         m_descriptors.clear();
         m_resourceToDescriptors.clear();
+        m_barrierDepthCache.clear();
+        m_internalDepthResources.clear();
+        m_internalDsvHandles.clear();
+        m_hasBarrierDepth.store(false, std::memory_order_release);
+        m_loggedBarrierDepthDiagCount = 0;
         m_ownerDevice = currentDevice;
         return true;
     }
@@ -252,6 +406,11 @@ void Dx12DescriptorTracker::Clear() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_descriptors.clear();
     m_resourceToDescriptors.clear();
+    m_barrierDepthCache.clear();
+    m_internalDepthResources.clear();
+    m_internalDsvHandles.clear();
+    m_hasBarrierDepth.store(false, std::memory_order_release);
+    m_loggedBarrierDepthDiagCount = 0;
     m_ownerDevice = nullptr;
     m_registerCalls.store(0, std::memory_order_relaxed);
     m_resolveHits.store(0, std::memory_order_relaxed);

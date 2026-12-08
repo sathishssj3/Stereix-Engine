@@ -317,7 +317,7 @@ VkImage OpenXRSwapchainManager::GetHudSwapchainImageVulkan(uint32_t index) const
     return hudImagesVulkan_[index].image;
 }
 
-int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsBackend backendAPI, int64_t gameFormat) {
+int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsBackend backendAPI, int64_t gameFormat, bool preferHighPrecision) {
     uint32_t fmtCount = 0;
     if (XR_FAILED(xrEnumerateSwapchainFormats(session, 0, &fmtCount, nullptr)) || fmtCount == 0) {
         return (backendAPI == GraphicsBackend::Vulkan) ? 43 : 28;
@@ -344,7 +344,11 @@ int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsB
         return 43; // fallback: VK_FORMAT_R8G8B8A8_SRGB
     } else {
         std::vector<int64_t> familyPreference;
-        if (gameFormat == 29) {
+        if (preferHighPrecision) {
+            // H1: Prefer FP16 linear (10) to avoid dark-gradient quantization in linear UNORM,
+            // falling back to hardware _SRGB (29/91) before linear UNORM (24/28/87).
+            familyPreference = {10, 29, 91, 24, 28, 87};
+        } else if (gameFormat == 29) {
             familyPreference = {29, 28};
         } else if (gameFormat == 28) {
             familyPreference = {28, 29};
@@ -353,23 +357,24 @@ int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsB
         } else if (gameFormat == 87) {
             familyPreference = {87, 91};
         } else if (gameFormat == 24) {
-            familyPreference = {24};
+            familyPreference = {10, 29, 91, 24};
         } else if (gameFormat == 10) {
             familyPreference = {10};
         } else {
-            familyPreference = {gameFormat, 28, 87, 24, 29, 91, 10};
+            familyPreference = {gameFormat, 10, 29, 91, 24, 28, 87};
         }
 
         for (int64_t pref : familyPreference) {
             for (int64_t supported : fmts) {
                 if (supported == pref) {
-                    LOG_DEBUG("OpenXRSwapchainManager: Selected DXGI swapchain format %lld matching game family", pref);
+                    LOG_INFO("OpenXRSwapchainManager: Selected DXGI swapchain format %lld (gameFmt=%lld, preferFp16=%d)",
+                             pref, gameFormat, preferHighPrecision ? 1 : 0);
                     return pref;
                 }
             }
         }
 
-        const int64_t dxgiPreferred[] = {28, 87, 24, 29, 91, 10, 2};
+        const int64_t dxgiPreferred[] = {29, 91, 24, 28, 87, 10, 2};
         for (int64_t pref : dxgiPreferred) {
             for (int64_t supported : fmts) {
                 if (supported == pref) {

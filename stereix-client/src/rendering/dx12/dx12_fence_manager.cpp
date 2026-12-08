@@ -47,8 +47,15 @@ uint64_t DX12FenceManager::Signal(ID3D12CommandQueue* commandQueue) {
         signalValue = m_fenceValue;
     }
     
-    commandQueue->Signal(m_fence.Get(), signalValue);
+    if (FAILED(commandQueue->Signal(m_fence.Get(), signalValue))) {
+        return 0;
+    }
     return signalValue;
+}
+
+bool DX12FenceManager::WaitOnQueue(ID3D12CommandQueue* commandQueue, uint64_t fenceValue) {
+    if (!commandQueue || !m_fence || fenceValue == 0) return false;
+    return SUCCEEDED(commandQueue->Wait(m_fence.Get(), fenceValue));
 }
 
 void DX12FenceManager::WaitForFenceValue(uint64_t fenceValue) {

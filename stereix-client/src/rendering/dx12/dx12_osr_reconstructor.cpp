@@ -227,6 +227,36 @@ bool DX12OsrReconstructor::EnsureScratchResources(uint32_t width, uint32_t heigh
     return true;
 }
 
+void DX12OsrReconstructor::ReleaseScratchResources(DX12FenceManager* fenceManager) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_splatDepthKey && !m_splatColorPacked) {
+        m_width = 0;
+        m_height = 0;
+        return;
+    }
+
+    const uint32_t prevW = m_width;
+    const uint32_t prevH = m_height;
+    if (fenceManager) {
+        const uint64_t val = fenceManager->GetLastSignaledValue();
+        if (val > 0) {
+            fenceManager->WaitForFenceValue(val);
+        }
+        if (m_splatDepthKey) fenceManager->DeferRelease(m_splatDepthKey, val);
+        if (m_splatColorPacked) fenceManager->DeferRelease(m_splatColorPacked, val);
+        fenceManager->ProcessDeferredReleases();
+    }
+
+    m_splatDepthKey.Reset();
+    m_splatColorPacked.Reset();
+    m_width = 0;
+    m_height = 0;
+
+    const double mb = (static_cast<double>(prevW) * static_cast<double>(prevH) * 8.0) / (1024.0 * 1024.0);
+    LOG_INFO("[OSR-VRAM] Released OSR scratch UAVs (%ux%u, ~%.1f MB dedicated VRAM reclaimed).",
+             prevW, prevH, mb);
+}
+
 bool DX12OsrReconstructor::Dispatch(
     ID3D12GraphicsCommandList* cmdList,
     uint32_t frameSlot,
@@ -383,6 +413,24 @@ bool DX12OsrReconstructor::Dispatch(
             c.laserHitX = params.laserHit[0];
             c.laserHitY = params.laserHit[1];
             c.laserHitZ = params.laserHit[2];
+            c.hudPresentationMode = params.hudPresentationMode;
+            c.hudYawDelta = params.hudYawDelta;
+            c.hudPitchDelta = params.hudPitchDelta;
+            c.hudVerticalOffset = params.hudVerticalOffset;
+            c.hudHorizontalOffset = params.hudHorizontalOffset;
+            c.hudBrightnessCap = params.hudBrightnessCap;
+            c.subtitleOpacity = params.subtitleOpacity;
+            c.subtitleDistance = params.subtitleDistance;
+            c.subtitleScale = params.subtitleScale;
+            c.subtitleVerticalOffset = params.subtitleVerticalOffset;
+            c.objectiveOpacity = params.objectiveOpacity;
+            c.objectiveDistance = params.objectiveDistance;
+            c.objectiveScale = params.objectiveScale;
+            c.objectiveHorizontalOffset = params.objectiveHorizontalOffset;
+            c.objectiveVerticalOffset = params.objectiveVerticalOffset;
+            c.modalOpacity = params.modalOpacity;
+            c.outputDitherScale = params.outputDitherScale;
+            c.debugFlags = params.debugFlags;
 
             std::memcpy(cbBase + static_cast<size_t>(eye * 4 + pass) * sizeof(DX12OsrShaderConstants),
                         &c, sizeof(DX12OsrShaderConstants));

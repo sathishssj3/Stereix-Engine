@@ -37,7 +37,8 @@ RenderFrameSnapshot Dx11LifecycleManager::ProcessPresent(IDXGISwapChain* swapCha
         return CreateSnapshot();
     }
 
-    if (!m_deviceResources.device ||
+    if (!m_deviceResources.device || !m_swapchainResources.swapChain ||
+        (swapChain != nullptr && swapChain != m_swapchainResources.swapChain.Get()) ||
         currentState == RenderState::UNINITIALIZED || currentState == RenderState::RECOVERING || currentState == RenderState::REINITIALIZING) {
         Discover(swapChain);
     } else if (currentState == RenderState::RUNNING) {
@@ -324,9 +325,14 @@ void Dx11LifecycleManager::ResetSwapchain() {
 
 void Dx11LifecycleManager::NotifyResizeComplete() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    // Mark for rebuild — the next ProcessPresent will re-acquire the backbuffer
-    m_state.store(RenderState::RESIZE_PENDING, std::memory_order_release);
-    LOG_INFO("Dx11LifecycleManager: ResizeBuffers completed, marked for rebuild");
+    if (m_swapchainResources.swapChain) {
+        // Mark for rebuild — the next ProcessPresent will re-acquire the backbuffer
+        m_state.store(RenderState::RESIZE_PENDING, std::memory_order_release);
+        LOG_INFO("Dx11LifecycleManager: ResizeBuffers completed, marked for rebuild");
+    } else {
+        m_state.store(RenderState::UNINITIALIZED, std::memory_order_release);
+        LOG_INFO("Dx11LifecycleManager: ResizeBuffers completed before swapchain discovery; awaiting next Present for Discover");
+    }
 }
 
 } // namespace vrinject

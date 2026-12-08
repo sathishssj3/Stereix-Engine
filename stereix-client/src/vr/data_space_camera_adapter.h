@@ -33,6 +33,7 @@ struct DiscoveredCameraStructLayout {
     bool isCompact3x4 = false;
     bool viewSlotIsWorld = false;
     bool writablePageVerified = false;
+    bool handednessFromProj = false;
 
     int32_t worldMatrixOffset = 0;    // 0 = not found
     int32_t projMatrixOffset = 0;     // 0 = not found

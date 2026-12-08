@@ -2,6 +2,9 @@
 
 #include "openxr/openxr_types.h"
 #include "openxr/openxr_health_monitor.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <vector>
@@ -10,12 +13,111 @@
 namespace vrinject {
 namespace openxr {
 
+enum class GpuVramTier : uint8_t {
+    Unknown = 0,
+    Tight,
+    Mid,
+    High
+};
+
+struct AdaptiveSwapchainPlan {
+    GpuVramTier tier = GpuVramTier::Unknown;
+    bool preferFp16 = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float appliedScale = 1.0f;
+};
+
 class OpenXRSwapchainManager {
 public:
     OpenXRSwapchainManager(OpenXRHealthMonitor* healthMonitor);
     ~OpenXRSwapchainManager();
 
-    static int64_t SelectOptimalFormat(XrSession session, GraphicsBackend backendAPI, int64_t gameFormat);
+    static const char* GpuVramTierName(GpuVramTier tier) {
+        switch (tier) {
+            case GpuVramTier::Tight: return "Tight";
+            case GpuVramTier::Mid:   return "Mid";
+            case GpuVramTier::High:  return "High";
+            case GpuVramTier::Unknown:
+            default:                 return "Unknown";
+        }
+    }
+
+    static GpuVramTier ClassifyGpuVramBudget(uint64_t dedicatedBudgetBytes) {
+        if (dedicatedBudgetBytes == 0ULL) {
+            return GpuVramTier::Unknown;
+        }
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        if (dedicatedBudgetBytes < 6ULL * kGiB) {
+            return GpuVramTier::Tight;
+        }
+        if (dedicatedBudgetBytes < 10ULL * kGiB) {
+            return GpuVramTier::Mid;
+        }
+        return GpuVramTier::High;
+    }
+
+    /// Computes universal GPU-tier and aspect-preserving eye swapchain size & format.
+    static AdaptiveSwapchainPlan ComputeAdaptiveEyeSwapchainPlan(
+        uint32_t baseWidth,
+        uint32_t baseHeight,
+        float userResolutionScale,
+        uint64_t dedicatedBudgetBytes,
+        bool isDx12,
+        bool gameIsHdr) {
+        AdaptiveSwapchainPlan plan{};
+        plan.tier = ClassifyGpuVramBudget(dedicatedBudgetBytes);
+        plan.preferFp16 = isDx12 &&
+                          (plan.tier == GpuVramTier::High ||
+                           (plan.tier == GpuVramTier::Mid && gameIsHdr) ||
+                           (plan.tier == GpuVramTier::Unknown && gameIsHdr));
+
+        const float clampedUser = std::isfinite(userResolutionScale)
+            ? (std::min)(1.50f, (std::max)(0.50f, userResolutionScale))
+            : 1.0f;
+        float effScale = clampedUser;
+        if (plan.tier == GpuVramTier::Tight && clampedUser >= 0.95f && clampedUser <= 1.05f) {
+            const float budgetGiB = static_cast<float>(dedicatedBudgetBytes) / 1073741824.0f;
+            const float autoScale = (std::min)(1.0f, (std::max)(0.72f, std::sqrt(budgetGiB / 5.2f)));
+            effScale = clampedUser * autoScale;
+        }
+        plan.appliedScale = effScale;
+
+        const uint32_t safeBaseW = (baseWidth > 0u) ? baseWidth : 1280u;
+        const uint32_t safeBaseH = (baseHeight > 0u) ? baseHeight : 720u;
+        double w = static_cast<double>(safeBaseW) * static_cast<double>(effScale);
+        double h = static_cast<double>(safeBaseH) * static_cast<double>(effScale);
+
+        const double maxDim = (std::max)(w, h);
+        if (maxDim > 4096.0) {
+            const double f = 4096.0 / maxDim;
+            w *= f;
+            h *= f;
+        }
+        const double minDim = (std::min)(w, h);
+        const double minFloor = (safeBaseW >= 640u && safeBaseH >= 640u) ? 640.0 : 256.0;
+        if (minDim < minFloor && minDim > 1.0) {
+            const double g = minFloor / minDim;
+            w *= g;
+            h *= g;
+            const double clampedMax = (std::max)(w, h);
+            if (clampedMax > 4096.0) {
+                const double f = 4096.0 / clampedMax;
+                w *= f;
+                h *= f;
+            }
+        }
+
+        auto align8 = [](double v) -> uint32_t {
+            const uint32_t iv = static_cast<uint32_t>(std::floor(v + 1e-6));
+            return (std::max)(256u, (std::min)(4096u, (iv / 8u) * 8u));
+        };
+        plan.width = align8(w);
+        plan.height = align8(h);
+        return plan;
+    }
+
+    static int64_t SelectOptimalFormat(XrSession session, GraphicsBackend backendAPI, int64_t gameFormat, bool preferHighPrecision = false);
 
     bool Initialize(XrSession session, int64_t format, uint32_t width, uint32_t height, GraphicsBackend backendAPI);
     void Shutdown();

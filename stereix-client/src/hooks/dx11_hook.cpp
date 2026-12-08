@@ -26,6 +26,7 @@
 #include "heuristics/depth_lock_manager.h"
 #include "heuristics/camera_lock_manager.h"
 #include "hooks/dxgi_factory_hook.h"
+#include "hooks/dx12_hook.h"
 extern HMODULE g_hModule; // Declared in dllmain.cpp
 
 namespace vrinject {
@@ -197,6 +198,7 @@ HRESULT ProcessPresent(SwapChainType* pSwapChain, OriginalFunc originalFunc, boo
                              static_cast<unsigned long long>(warnIdx + 1));
                 }
             }
+            DX12Hook::OnPresent(baseSwapChain);
             snapshot = Dx12LifecycleManager::Get().ProcessPresent(
                 baseSwapChain, capturedQueue.Get(), hr);
             // Self-healing: if DX12 lifecycle stays broken, auto-fallback to DX11
@@ -308,6 +310,23 @@ HRESULT __stdcall hkPresent1(IDXGISwapChain1* pSwapChain, UINT SyncInterval, UIN
     }
 }
 
+static bool SafeReleaseCoordinatorGraphicsResources(FrameCoordinator* frameCoord) {
+    if (!frameCoord) return true;
+    __try {
+        frameCoord->ReleaseGraphicsResources();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ReleaseCoordinatorGraphicsResources() {
+    auto* frameCoord = SubsystemContext::Get().GetFrameCoordinator();
+    if (!SafeReleaseCoordinatorGraphicsResources(frameCoord)) {
+        LOG_WARN("DX11Hook: Isolated SEH fault in ReleaseCoordinatorGraphicsResources.");
+    }
+}
+
 static HRESULT hkResizeBuffersInternal(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags, bool& originalCalled, HRESULT& outHr) {
     if (OriginalResizeBuffers) {
         // CRITICAL: Release ALL our references to the swapchain's backbuffer
@@ -326,8 +345,8 @@ static HRESULT hkResizeBuffersInternal(IDXGISwapChain* pSwapChain, UINT BufferCo
 
         // Release shadow copy resources in graphics backend
         auto* frameCoord = SubsystemContext::Get().GetFrameCoordinator();
-        if (frameCoord) {
-            frameCoord->ReleaseGraphicsResources();
+        if (!SafeReleaseCoordinatorGraphicsResources(frameCoord)) {
+            LOG_WARN("DX11Hook: Isolated SEH fault in ReleaseGraphicsResources during hkResizeBuffers.");
         }
 
         originalCalled = true;
@@ -684,7 +703,6 @@ bool Initialize() {
     if (IsValidHookTarget(presentAddress)) {
         if (MH_CreateHook(presentAddress, (void*)hkPresent, (void**)&OriginalPresent) == MH_OK) {
             g_targetPresent = presentAddress;
-            MH_EnableHook(presentAddress);
             hookedAny = true;
         }
     }
@@ -692,7 +710,6 @@ bool Initialize() {
     if (IsValidHookTarget(present1Address)) {
         if (MH_CreateHook(present1Address, (void*)hkPresent1, (void**)&OriginalPresent1) == MH_OK) {
             g_targetPresent1 = present1Address;
-            MH_EnableHook(present1Address);
             hookedAny = true;
         }
     }
@@ -700,49 +717,42 @@ bool Initialize() {
     if (IsValidHookTarget(resizeBuffersAddress)) {
         if (MH_CreateHook(resizeBuffersAddress, (void*)hkResizeBuffers, (void**)&OriginalResizeBuffers) == MH_OK) {
             g_targetResizeBuffers = resizeBuffersAddress;
-            MH_EnableHook(resizeBuffersAddress);
         }
     }
 
     if (IsValidHookTarget(updateSubresourceAddress)) {
         if (MH_CreateHook(updateSubresourceAddress, (void*)hkUpdateSubresource, (void**)&OriginalUpdateSubresource) == MH_OK) {
             g_targetUpdateSubresource = updateSubresourceAddress;
-            MH_EnableHook(updateSubresourceAddress);
         }
     }
     
     if (IsValidHookTarget(mapAddress)) {
         if (MH_CreateHook(mapAddress, (void*)hkMap, (void**)&OriginalMap) == MH_OK) {
             g_targetMap = mapAddress;
-            MH_EnableHook(mapAddress);
         }
     }
 
     if (IsValidHookTarget(unmapAddress)) {
         if (MH_CreateHook(unmapAddress, (void*)hkUnmap, (void**)&OriginalUnmap) == MH_OK) {
             g_targetUnmap = unmapAddress;
-            MH_EnableHook(unmapAddress);
         }
     }
     
     if (IsValidHookTarget(omSetRenderTargetsAddress)) {
         if (MH_CreateHook(omSetRenderTargetsAddress, (void*)hkOMSetRenderTargets, (void**)&OriginalOMSetRenderTargets) == MH_OK) {
             g_targetOMSetRenderTargets = omSetRenderTargetsAddress;
-            MH_EnableHook(omSetRenderTargetsAddress);
         }
     }
 
     if (IsValidHookTarget(clearDepthStencilViewAddress)) {
         if (MH_CreateHook(clearDepthStencilViewAddress, (void*)hkClearDepthStencilView, (void**)&OriginalClearDepthStencilView) == MH_OK) {
             g_targetClearDepthStencilView = clearDepthStencilViewAddress;
-            MH_EnableHook(clearDepthStencilViewAddress);
         }
     }
 
     if (IsValidHookTarget(createTexture2DAddress)) {
         if (MH_CreateHook(createTexture2DAddress, (void*)hkCreateTexture2D, (void**)&OriginalCreateTexture2D) == MH_OK) {
             g_targetCreateTexture2D = createTexture2DAddress;
-            MH_EnableHook(createTexture2DAddress);
         }
     }
 

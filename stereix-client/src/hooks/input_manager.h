@@ -1,10 +1,16 @@
 #pragma once
+#include <atomic>
 #include <d3d11.h>
 #include <string>
+#include <windows.h>
+#include <xinput.h>
 
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_D3D11
 #include "rendering/openxr/openxr.h"
+#include "stereix/engine_adapter_abi.h"
+#include "openxr/openxr_hand_tracker.h"
+#include <mutex>
 
 namespace vrinject {
 
@@ -33,6 +39,11 @@ public:
     // Rising-edge controller chord (Left Grip + Left Stick Click) for instant VR HUD Show/Hide
     bool ConsumeVrHudToggleRequest();
 
+    // Thread-safe analog finger states (0..1) for rigged VR hand visualization
+    void GetHandAnalogState(int handIdx, float& outTrigger, float& outGrip, float& outThumb) const;
+    void GetLatestTrackedHands(StereixTrackedHandSnapshot outHands[2]) const;
+    bool IsOpticalHandTrackingActive() const { return m_handTracker.IsOpticalHandTrackingActive(); }
+
     // Drives 6DOF/3DOF game camera look from live OpenXR headset orientation deltas
     void UpdateHeadTracking(const XrPosef& headPose, bool active);
 
@@ -40,6 +51,10 @@ public:
     static void ExtractHeadAnglesDeg(const XrQuaternionf& q, float& outYawDeg, float& outPitchDeg);
     static void ComputeHeadDeltaDeg(const XrQuaternionf& prevQ, const XrQuaternionf& currQ,
                                     float& outDeltaYawDeg, float& outDeltaPitchDeg);
+    static void ApplyRadialDeadzone(float rawX, float rawY, float deadzone, float& outX, float& outY);
+    static void TransformStickToHmdForward(float stickX, float stickY,
+                                           const StereixPose6DOF& calibratedHeadPose,
+                                           float& outX, float& outY);
 
 private:
     XrActionSet m_actionSet = XR_NULL_HANDLE;
@@ -92,9 +107,13 @@ private:
     void ApplyHaptics(XrSession session, float leftAmplitude, float rightAmplitude);
     void ApplyRightHapticClick(XrSession session, float amplitude, int64_t durationNs);
 
-    // P0.1: D-Pad emulation state
+    // P0.1: D-Pad emulation & persistent VR Touch gamepad state
     bool m_leftStickClickHeld = false;
     bool m_menuLeftMouseHeld = false;
+    bool m_vrControllersLatched = false;
+    bool m_anyHandTracked = false;
+    DWORD m_xinputPacketNumber = 1;
+    XINPUT_GAMEPAD m_prevEmulatedGamepad = {};
     int  m_snapTurnDeg = 0; // [F9] cycle: 0 (Smooth) -> 30 -> 45 deg
     bool m_f9WasDown = false;
     bool m_snapTurnLatched = false;
@@ -102,6 +121,14 @@ private:
     // Head-tracking orientation delta state
     XrPosef m_prevHeadPose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     bool m_hasPrevHeadPose = false;
+
+    std::atomic<float> m_handTrigger[2]{{0.0f}, {0.0f}};
+    std::atomic<float> m_handGrip[2]{{0.0f}, {0.0f}};
+    std::atomic<float> m_handThumb[2]{{0.0f}, {0.0f}};
+
+    openxr::OpenXRHandTracker m_handTracker;
+    mutable std::mutex m_trackedHandsMutex;
+    StereixTrackedHandSnapshot m_latestTrackedHands[2]{};
 };
 
 } // namespace vrinject

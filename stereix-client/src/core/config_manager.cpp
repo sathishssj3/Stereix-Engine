@@ -12,6 +12,7 @@ using json = nlohmann::json;
 namespace vrinject {
 
 bool ConfigManager::Load(const std::string& moduleDir, const std::string& explicitHostExeDir) {
+    m_moduleDir = moduleDir;
     std::vector<std::string> candidatePaths;
 
     auto addHierarchicalCandidates = [&candidatePaths](std::string dir) {
@@ -158,7 +159,7 @@ bool ConfigManager::Load(const std::string& moduleDir, const std::string& explic
         m_config.theaterCutThreshold = clampFinite(j.value("theaterCutThreshold", 120.0f), 120.0f, 30.0f, 360.0f);
 
         // P1.2: Comfort Vignette
-        m_config.comfortVignette = j.value("comfortVignette", true);
+        m_config.comfortVignette = j.value("comfortVignette", false);
         m_config.vignetteStrength = clampFinite(j.value("vignetteStrength", 0.6f), 0.6f, 0.0f, 1.0f);
         m_config.vignetteOnset = clampFinite(j.value("vignetteOnset", 45.0f), 45.0f, 10.0f, 180.0f);
 
@@ -173,15 +174,80 @@ bool ConfigManager::Load(const std::string& moduleDir, const std::string& explic
         m_config.hideOriginalHud = j.value("hideOriginalHud", true);
         m_config.hudScale = clampFinite(j.value("hudScale", 1.0f), 1.0f, 0.5f, 2.0f);
         m_config.hudOpacity = clampFinite(j.value("hudOpacity", 0.92f), 0.92f, 0.1f, 1.0f);
-        m_config.hudYawDeadzoneDeg = clampFinite(j.value("hudYawDeadzoneDeg", 60.0f), 60.0f, 15.0f, 90.0f);
+        m_config.hudYawDeadzoneDeg = clampFinite(j.value("hudYawDeadzoneDeg", 18.0f), 18.0f, 8.0f, 90.0f);
         m_config.autoTheaterMode = j.value("autoTheaterMode", true);
+
+        auto readDimClamped = [](const json& obj, const char* key, uint32_t defVal) -> uint32_t {
+            if (!obj.contains(key)) return defVal;
+            const auto& v = obj.at(key);
+            if (!v.is_number()) return defVal;
+            const double d = v.get<double>();
+            if (!std::isfinite(d) || d <= 0.0) return 0u;
+            const uint32_t raw = static_cast<uint32_t>((std::min)(4096.0, d));
+            if (raw < 640u) return 640u;
+            return (raw / 8u) * 8u;
+        };
+        m_config.vrRenderWidth = readDimClamped(j, "vrRenderWidth", 0u);
+        m_config.vrRenderHeight = readDimClamped(j, "vrRenderHeight", 0u);
+        m_config.blockAltEnterFullscreen = j.value("blockAltEnterFullscreen", true);
+        m_config.fppHeadBobScale = clampFinite(j.value("fppHeadBobScale", 0.0f), 0.0f, 0.0f, 1.0f);
+        m_config.autoDisableHostilePostFx = j.value("autoDisableHostilePostFx", true);
+        m_config.sharpenStrength = clampFinite(j.value("sharpenStrength", 0.55f), 0.55f, 0.0f, 1.0f);
+        m_config.enableHandInteraction = j.value("enableHandInteraction", false);
+        m_config.handInteractionControllerFallback = j.value("handInteractionControllerFallback", true);
+        m_config.handInteractionAllowInputActivateFallback = j.value("handInteractionAllowInputActivateFallback", false);
+
+        // Category-Aware VR HUD Presentation Controls
+        m_config.fallbackToOriginalHud = j.value("fallbackToOriginalHud", false);
+        m_config.peripheralHudAdaptation = j.value("peripheralHudAdaptation", true);
+        m_config.hudVerticalOffset = clampFinite(j.value("hudVerticalOffset", -0.08f), -0.08f, -0.50f, 0.50f);
+        m_config.hudHorizontalOffset = clampFinite(j.value("hudHorizontalOffset", 0.0f), 0.0f, -0.50f, 0.50f);
+        m_config.hudBrightnessCap = clampFinite(j.value("hudBrightnessCap", 0.90f), 0.90f, 0.50f, 1.00f);
+        m_config.hudFadeInSec = clampFinite(j.value("hudFadeInSec", 0.18f), 0.18f, 0.0f, 2.00f);
+        m_config.hudFadeOutSec = clampFinite(j.value("hudFadeOutSec", 0.35f), 0.35f, 0.0f, 3.00f);
+        m_config.combatHudEnabled = j.value("combatHudEnabled", true);
+        m_config.survivalHudEnabled = j.value("survivalHudEnabled", true);
+        m_config.currencyHudEnabled = j.value("currencyHudEnabled", true);
+        m_config.subtitlesEnabled = j.value("subtitlesEnabled", true);
+        m_config.subtitleDistance = clampFinite(j.value("subtitleDistance", 1.65f), 1.65f, 0.80f, 4.00f);
+        m_config.subtitleScale = clampFinite(j.value("subtitleScale", 0.88f), 0.88f, 0.40f, 1.60f);
+        m_config.subtitleVerticalOffset = clampFinite(j.value("subtitleVerticalOffset", -0.22f), -0.22f, -0.55f, 0.10f);
+        m_config.subtitleCurvature = clampFinite(j.value("subtitleCurvature", 0.28f), 0.28f, 0.0f, 0.45f);
+        m_config.subtitlePersistenceSec = clampFinite(j.value("subtitlePersistenceSec", 0.35f), 0.35f, 0.0f, 3.00f);
+        m_config.objectivesEnabled = j.value("objectivesEnabled", true);
+        m_config.objectiveDistance = clampFinite(j.value("objectiveDistance", 1.75f), 1.75f, 0.80f, 4.00f);
+        m_config.objectiveScale = clampFinite(j.value("objectiveScale", 0.84f), 0.84f, 0.40f, 1.60f);
+        m_config.objectiveHorizontalOffset = clampFinite(j.value("objectiveHorizontalOffset", 0.10f), 0.10f, -0.50f, 0.50f);
+        m_config.objectiveVerticalOffset = clampFinite(j.value("objectiveVerticalOffset", -0.04f), -0.04f, -0.45f, 0.45f);
+        m_config.objectivePersistenceSec = clampFinite(j.value("objectivePersistenceSec", 0.80f), 0.80f, 0.0f, 4.00f);
+        m_config.tutorialModalEnabled = j.value("tutorialModalEnabled", true);
+        m_config.tutorialModalDistance = clampFinite(j.value("tutorialModalDistance", 1.85f), 1.85f, 1.00f, 4.00f);
+        m_config.tutorialModalScale = clampFinite(j.value("tutorialModalScale", 0.78f), 0.78f, 0.45f, 1.35f);
+        m_config.tutorialModalVerticalOffset = clampFinite(j.value("tutorialModalVerticalOffset", -0.07f), -0.07f, -0.40f, 0.40f);
+        m_config.tutorialModalCurvature = clampFinite(j.value("tutorialModalCurvature", 0.18f), 0.18f, 0.0f, 0.42f);
         m_config.horizontalPanBias = clampFinite(j.value("horizontalPanBias", 0.0f), 0.0f, -0.18f, 0.18f);
         m_config.seatedMode = j.value("seatedMode", true);
         m_config.enableDredDiagnostics = j.value("enableDredDiagnostics", false);
         m_config.enableLayer2Adapter = j.value("enableLayer2Adapter", false);
+        m_config.enableStageTelemetry = j.value("enableStageTelemetry", false);
         m_config.allowSyntheticFppViewmodel = j.value("allowSyntheticFppViewmodel", false);
         m_config.thirdPersonObstructionCleared = j.value("thirdPersonObstructionCleared", false);
         m_config.readOnlyCameraDiscovery = j.value("readOnlyCameraDiscovery", false);
+        m_config.debugBypassCAS = j.value("debugBypassCAS", false);
+        m_config.debugBypassCASGate = j.value("debugBypassCASGate", false);
+        m_config.debugBypassBilateral = j.value("debugBypassBilateral", false);
+        m_config.debugBypassPass3Blur = j.value("debugBypassPass3Blur", false);
+        m_config.debugBypassCatmullRom = j.value("debugBypassCatmullRom", false);
+        m_config.debugDumpEyeTextures = j.value("debugDumpEyeTextures", false);
+        if (m_config.debugDumpEyeTextures) {
+            m_pendingDebugDump.store(true, std::memory_order_release);
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (GetFileAttributesExW(wConfigPath.c_str(), GetFileExInfoStandard, &attr)) {
+            m_lastConfigWriteTime = attr.ftLastWriteTime;
+        }
+        m_lastHotReloadCheckMs = GetTickCount64();
         
         LOG_INFO("Configuration loaded successfully from %s", m_configPath.c_str());
         return true;
@@ -258,13 +324,56 @@ bool ConfigManager::Save() {
         j["hudOpacity"] = m_config.hudOpacity;
         j["hudYawDeadzoneDeg"] = m_config.hudYawDeadzoneDeg;
         j["autoTheaterMode"] = m_config.autoTheaterMode;
+        j["vrRenderWidth"] = m_config.vrRenderWidth;
+        j["vrRenderHeight"] = m_config.vrRenderHeight;
+        j["blockAltEnterFullscreen"] = m_config.blockAltEnterFullscreen;
+        j["fppHeadBobScale"] = m_config.fppHeadBobScale;
+        j["autoDisableHostilePostFx"] = m_config.autoDisableHostilePostFx;
+        j["sharpenStrength"] = m_config.sharpenStrength;
+        j["enableHandInteraction"] = m_config.enableHandInteraction;
+        j["handInteractionControllerFallback"] = m_config.handInteractionControllerFallback;
+        j["handInteractionAllowInputActivateFallback"] = m_config.handInteractionAllowInputActivateFallback;
+        j["fallbackToOriginalHud"] = m_config.fallbackToOriginalHud;
+        j["peripheralHudAdaptation"] = m_config.peripheralHudAdaptation;
+        j["hudVerticalOffset"] = m_config.hudVerticalOffset;
+        j["hudHorizontalOffset"] = m_config.hudHorizontalOffset;
+        j["hudBrightnessCap"] = m_config.hudBrightnessCap;
+        j["hudFadeInSec"] = m_config.hudFadeInSec;
+        j["hudFadeOutSec"] = m_config.hudFadeOutSec;
+        j["combatHudEnabled"] = m_config.combatHudEnabled;
+        j["survivalHudEnabled"] = m_config.survivalHudEnabled;
+        j["currencyHudEnabled"] = m_config.currencyHudEnabled;
+        j["subtitlesEnabled"] = m_config.subtitlesEnabled;
+        j["subtitleDistance"] = m_config.subtitleDistance;
+        j["subtitleScale"] = m_config.subtitleScale;
+        j["subtitleVerticalOffset"] = m_config.subtitleVerticalOffset;
+        j["subtitleCurvature"] = m_config.subtitleCurvature;
+        j["subtitlePersistenceSec"] = m_config.subtitlePersistenceSec;
+        j["objectivesEnabled"] = m_config.objectivesEnabled;
+        j["objectiveDistance"] = m_config.objectiveDistance;
+        j["objectiveScale"] = m_config.objectiveScale;
+        j["objectiveHorizontalOffset"] = m_config.objectiveHorizontalOffset;
+        j["objectiveVerticalOffset"] = m_config.objectiveVerticalOffset;
+        j["objectivePersistenceSec"] = m_config.objectivePersistenceSec;
+        j["tutorialModalEnabled"] = m_config.tutorialModalEnabled;
+        j["tutorialModalDistance"] = m_config.tutorialModalDistance;
+        j["tutorialModalScale"] = m_config.tutorialModalScale;
+        j["tutorialModalVerticalOffset"] = m_config.tutorialModalVerticalOffset;
+        j["tutorialModalCurvature"] = m_config.tutorialModalCurvature;
         j["horizontalPanBias"] = m_config.horizontalPanBias;
         j["seatedMode"] = m_config.seatedMode;
         j["enableDredDiagnostics"] = m_config.enableDredDiagnostics;
         j["enableLayer2Adapter"] = m_config.enableLayer2Adapter;
+        j["enableStageTelemetry"] = m_config.enableStageTelemetry;
         j["allowSyntheticFppViewmodel"] = m_config.allowSyntheticFppViewmodel;
         j["thirdPersonObstructionCleared"] = m_config.thirdPersonObstructionCleared;
         j["readOnlyCameraDiscovery"] = m_config.readOnlyCameraDiscovery;
+        j["debugBypassCAS"] = m_config.debugBypassCAS;
+        j["debugBypassCASGate"] = m_config.debugBypassCASGate;
+        j["debugBypassBilateral"] = m_config.debugBypassBilateral;
+        j["debugBypassPass3Blur"] = m_config.debugBypassPass3Blur;
+        j["debugBypassCatmullRom"] = m_config.debugBypassCatmullRom;
+        j["debugDumpEyeTextures"] = m_config.debugDumpEyeTextures;
         
         // FIX (portable): Use wide path for saving as well.
         int wLen = MultiByteToWideChar(CP_UTF8, 0, m_configPath.c_str(), -1, nullptr, 0);
@@ -280,6 +389,64 @@ bool ConfigManager::Save() {
         LOG_ERROR("Failed to save config file: %s", e.what());
     }
     return false;
+}
+
+void ConfigManager::PollHotReload() {
+    if (m_configPath.empty()) return;
+    const ULONGLONG nowMs = GetTickCount64();
+    if (nowMs - m_lastHotReloadCheckMs < 500ULL) return;
+    m_lastHotReloadCheckMs = nowMs;
+
+    int wLen = MultiByteToWideChar(CP_UTF8, 0, m_configPath.c_str(), -1, nullptr, 0);
+    std::wstring wConfigPath(wLen > 0 ? wLen : 1, L'\0');
+    if (wLen > 0) MultiByteToWideChar(CP_UTF8, 0, m_configPath.c_str(), -1, &wConfigPath[0], wLen);
+
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!GetFileAttributesExW(wConfigPath.c_str(), GetFileExInfoStandard, &attr)) return;
+    if (attr.ftLastWriteTime.dwLowDateTime == m_lastConfigWriteTime.dwLowDateTime &&
+        attr.ftLastWriteTime.dwHighDateTime == m_lastConfigWriteTime.dwHighDateTime) {
+        return;
+    }
+    m_lastConfigWriteTime = attr.ftLastWriteTime;
+
+    std::ifstream file(wConfigPath);
+    if (!file.is_open()) return;
+    try {
+        json j;
+        file >> j;
+        const bool prevCas = m_config.debugBypassCAS;
+        const bool prevGate = m_config.debugBypassCASGate;
+        const bool prevBilat = m_config.debugBypassBilateral;
+        const bool prevPass3 = m_config.debugBypassPass3Blur;
+        const bool prevCatmull = m_config.debugBypassCatmullRom;
+        const bool prevDump = m_config.debugDumpEyeTextures;
+
+        m_config.debugBypassCAS = j.value("debugBypassCAS", m_config.debugBypassCAS);
+        m_config.debugBypassCASGate = j.value("debugBypassCASGate", m_config.debugBypassCASGate);
+        m_config.debugBypassBilateral = j.value("debugBypassBilateral", m_config.debugBypassBilateral);
+        m_config.debugBypassPass3Blur = j.value("debugBypassPass3Blur", m_config.debugBypassPass3Blur);
+        m_config.debugBypassCatmullRom = j.value("debugBypassCatmullRom", m_config.debugBypassCatmullRom);
+        m_config.debugDumpEyeTextures = j.value("debugDumpEyeTextures", false);
+
+        if (m_config.debugDumpEyeTextures && !prevDump) {
+            m_pendingDebugDump.store(true, std::memory_order_release);
+            LOG_INFO("[DEBUG-DUMP] Hot-reloaded debugDumpEyeTextures=true from vrinject.json.");
+        }
+        if (m_config.debugBypassCAS != prevCas ||
+            m_config.debugBypassCASGate != prevGate ||
+            m_config.debugBypassBilateral != prevBilat ||
+            m_config.debugBypassPass3Blur != prevPass3 ||
+            m_config.debugBypassCatmullRom != prevCatmull) {
+            LOG_INFO("[DEBUG-TOGGLES] Hot-reloaded: bypassCAS=%d bypassCASGate=%d bypassBilateral=%d bypassPass3Blur=%d bypassCatmullRom=%d",
+                     m_config.debugBypassCAS ? 1 : 0,
+                     m_config.debugBypassCASGate ? 1 : 0,
+                     m_config.debugBypassBilateral ? 1 : 0,
+                     m_config.debugBypassPass3Blur ? 1 : 0,
+                     m_config.debugBypassCatmullRom ? 1 : 0);
+        }
+    } catch (...) {
+        // Ignore transient partial writes while user is saving vrinject.json
+    }
 }
 
 } // namespace vrinject

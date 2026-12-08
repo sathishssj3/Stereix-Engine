@@ -6,12 +6,103 @@
 #include "core/subsystem_context.h"
 #include "core/config_manager.h"
 #include "core/logger.h"
+#include "vr/vr_session_orchestrator.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <fstream>
 #include <iostream>
 
 namespace vrinject {
+
+namespace {
+const char* DxgiFormatName(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:   return "R16G16B16A16_FLOAT";
+        case DXGI_FORMAT_R10G10B10A2_UNORM:    return "R10G10B10A2_UNORM";
+        case DXGI_FORMAT_R8G8B8A8_UNORM:       return "R8G8B8A8_UNORM";
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:  return "R8G8B8A8_UNORM_SRGB";
+        case DXGI_FORMAT_B8G8R8A8_UNORM:       return "B8G8R8A8_UNORM";
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:  return "B8G8R8A8_UNORM_SRGB";
+        case DXGI_FORMAT_R32_TYPELESS:         return "R32_TYPELESS";
+        case DXGI_FORMAT_R32_FLOAT:            return "R32_FLOAT";
+        case DXGI_FORMAT_D32_FLOAT:            return "D32_FLOAT";
+        case DXGI_FORMAT_R32G8X24_TYPELESS:    return "R32G8X24_TYPELESS";
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return "D32_FLOAT_S8X24_UINT";
+        case DXGI_FORMAT_R24G8_TYPELESS:       return "R24G8_TYPELESS";
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:    return "D24_UNORM_S8_UINT";
+        case DXGI_FORMAT_R16_TYPELESS:         return "R16_TYPELESS";
+        case DXGI_FORMAT_R16_UNORM:            return "R16_UNORM";
+        default:                               return "DXGI_OTHER";
+    }
+}
+
+float ComputeOutputDitherScale(DXGI_FORMAT targetFmt) {
+    switch (targetFmt) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+            return 0.0f;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return 1.0f / 1023.0f;
+        default:
+            return 1.0f / 255.0f;
+    }
+}
+
+struct HostConfigIniSummary {
+    bool parsed = false;
+    bool found = false;
+    std::string upscaleType = "n/a";
+    std::string upscaleMode = "n/a";
+    std::string drs = "n/a";
+    std::string imageQualityRate = "n/a";
+    std::string textureQuality = "n/a";
+    std::string poolStandardMb = "n/a";
+    std::string poolHighMb = "n/a";
+};
+
+const HostConfigIniSummary& GetHostConfigIniSummary() {
+    static HostConfigIniSummary s_summary;
+    if (s_summary.parsed) return s_summary;
+    s_summary.parsed = true;
+
+    char exeBuf[MAX_PATH]{};
+    if (GetModuleFileNameA(nullptr, exeBuf, MAX_PATH) == 0) return s_summary;
+    std::string exePath(exeBuf);
+    const size_t slash = exePath.find_last_of("\\/");
+    if (slash == std::string::npos) return s_summary;
+
+    const std::string iniPath = exePath.substr(0, slash) + "\\config.ini";
+    std::ifstream in(iniPath);
+    if (!in.is_open()) return s_summary;
+    s_summary.found = true;
+
+    std::string line;
+    auto trim = [](std::string s) {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        size_t i = 0;
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+        return s.substr(i);
+    };
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = trim(line.substr(0, eq));
+        const std::string v = trim(line.substr(eq + 1));
+        if (k == "UpscaleTypeOption") s_summary.upscaleType = v;
+        else if (k == "UpscaleModeOption") s_summary.upscaleMode = v;
+        else if (k == "DynamicResolutionScaling") s_summary.drs = v;
+        else if (k == "ImageQualityRate" && s_summary.imageQualityRate == "n/a") s_summary.imageQualityRate = v;
+        else if (k == "TextureQuality" || (k == "TextureQualityOption" && s_summary.textureQuality == "n/a")) s_summary.textureQuality = v;
+        else if (k == "StreamingVRAMSizeStandard") {
+            try { s_summary.poolStandardMb = std::to_string(std::stoull(v) / (1024ULL * 1024ULL)) + "MB"; } catch (...) { s_summary.poolStandardMb = v; }
+        } else if (k == "StreamingVRAMSizeHigh") {
+            try { s_summary.poolHighMb = std::to_string(std::stoull(v) / (1024ULL * 1024ULL)) + "MB"; } catch (...) { s_summary.poolHighMb = v; }
+        }
+    }
+    return s_summary;
+}
+} // namespace
 
 DX12StereoResourceManager::~DX12StereoResourceManager() {
     Shutdown();
@@ -136,6 +227,14 @@ bool DX12StereoResourceManager::CreateEyeTextures(uint32_t width, uint32_t heigh
     if (eyeFmt == DXGI_FORMAT_UNKNOWN) {
         eyeFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
+    // D3D12 forbids ALLOW_UNORDERED_ACCESS on _SRGB textures; store linear-storage UNORM of the same
+    // typeless family and bitwise-copy to OpenXR's _SRGB swapchain image.
+    DXGI_FORMAT resFmt = eyeFmt;
+    if (resFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+        resFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    } else if (resFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        resFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+    }
 
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -143,7 +242,7 @@ bool DX12StereoResourceManager::CreateEyeTextures(uint32_t width, uint32_t heigh
     desc.Height = height;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    desc.Format = eyeFmt;
+    desc.Format = resFmt;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -402,7 +501,8 @@ void DX12StereoResourceManager::UpdateFrameResources(
     bool uiPanelCurvedMenu,
     bool laserActive,
     const float* laserOrigin,
-    const float* laserHit) 
+    const float* laserHit,
+    const VrHudShaderParams* hudParams) 
 {
     if (!m_device || !m_cbvSrvUavHeap) return;
 
@@ -454,7 +554,29 @@ void DX12StereoResourceManager::UpdateFrameResources(
         consts.contrast = (c.contrast > 0.0f) ? c.contrast : 1.0f;
         consts.saturation = (c.saturation > 0.0f) ? c.saturation : 1.0f;
         consts.brightness = (c.brightness > 0.0f) ? c.brightness : 1.0f;
-        consts.srgbCorrection = c.srgbCorrection ? 1 : 0;
+        const bool targetIsSrgb = (m_targetFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                   m_targetFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        consts.srgbCorrection = (c.srgbCorrection && !targetIsSrgb) ? 1 : 0;
+        consts.outputDitherScale = ComputeOutputDitherScale(m_targetFormat);
+        consts.debugFlags =
+            (c.debugBypassCAS ? 1u : 0u) |
+            (c.debugBypassCASGate ? 2u : 0u) |
+            (c.debugBypassBilateral ? 4u : 0u) |
+            (c.debugBypassPass3Blur ? 8u : 0u) |
+            (c.debugBypassCatmullRom ? 16u : 0u);
+        {
+            static uint32_t s_lastDebugFlags = 0xFFFFFFFFu;
+            if (consts.debugFlags != s_lastDebugFlags) {
+                s_lastDebugFlags = consts.debugFlags;
+                LOG_INFO("[DEBUG-TOGGLES] active flags=0x%X (bypassCAS=%d bypassCASGate=%d bypassBilateral=%d bypassPass3Blur=%d bypassCatmullRom=%d)",
+                         consts.debugFlags,
+                         c.debugBypassCAS ? 1 : 0,
+                         c.debugBypassCASGate ? 1 : 0,
+                         c.debugBypassBilateral ? 1 : 0,
+                         c.debugBypassPass3Blur ? 1 : 0,
+                         c.debugBypassCatmullRom ? 1 : 0);
+            }
+        }
 
         // Camera forward vector from view matrix
         Vector3 forward = { cam.view.m[0][2], cam.view.m[1][2], cam.view.m[2][2] };
@@ -525,8 +647,18 @@ void DX12StereoResourceManager::UpdateFrameResources(
         float p00 = std::abs(cam.projection.m[0][0]);
         float p11 = std::abs(cam.projection.m[1][1]);
         if (p00 > 0.25f && p00 < 5.0f && p11 > 0.25f && p11 < 5.0f) {
-            gameTanX = (std::min)(1.85f, (std::max)(0.45f, 1.0f / p00));
-            gameTanY = (std::min)(1.40f, (std::max)(0.25f, 1.0f / p11));
+            gameTanX = (std::min)(2.50f, (std::max)(0.45f, 1.0f / p00));
+            gameTanY = (std::min)(1.80f, (std::max)(0.25f, 1.0f / p11));
+        } else {
+            auto* vrOrch = SubsystemContext::Get().GetVrOrchestrator();
+            if (vrOrch && vrOrch->GetTelemetrySnapshot().activeCameraMode == STEREIX_CAMERA_MODE_NATIVE_6DOF_FPP) {
+                const float oxrSpanY = 0.5f * ((leftEye.fovTan[3] - leftEye.fovTan[2]) +
+                                               (rightEye.fovTan[3] - rightEye.fovTan[2])) * 0.5f;
+                if (oxrSpanY > 0.35f && oxrSpanY < 2.0f) {
+                    gameTanY = (std::min)(1.80f, (std::max)(0.85f, oxrSpanY));
+                    gameTanX = (std::min)(2.50f, (std::max)(0.90f, gameTanY * gameAspect));
+                }
+            }
         }
 
         const bool effectiveRevZ = cam.reversedZ ||
@@ -564,11 +696,26 @@ void DX12StereoResourceManager::UpdateFrameResources(
                 }
             }
         }
+        const auto* vrOrchFov = SubsystemContext::Get().GetVrOrchestrator();
+        if (vrOrchFov && vrOrchFov->GetTelemetrySnapshot().activeCameraMode == STEREIX_CAMERA_MODE_NATIVE_6DOF_FPP &&
+            std::abs(p22) < 1e-5f && std::abs(std::abs(p32) - 0.1f) < 1e-4f) {
+            nearP = 0.08f;
+        }
 
         consts.gameTanHalfFovX = gameTanX;
         consts.gameTanHalfFovY = gameTanY;
-        consts.stereoIpd = (c.ipd > 0.01f) ? c.ipd : 0.064f;
-        consts.stereoConvergence = (c.convergence > 0.1f) ? c.convergence : 3.5f;
+        float resolvedIpd = (c.ipd > 0.01f && c.ipd < 0.15f) ? c.ipd : 0.064f;
+        if (std::abs(resolvedIpd - 0.064f) < 0.0005f && vrOrchFov) {
+            const VrFramePosePacket oxrPose = vrOrchFov->GetPoseRig().ReadLatest();
+            if (oxrPose.trackingValid && std::isfinite(oxrPose.measuredIpdMeters) &&
+                oxrPose.measuredIpdMeters >= 0.052f && oxrPose.measuredIpdMeters <= 0.078f) {
+                resolvedIpd = oxrPose.measuredIpdMeters;
+            }
+        }
+        consts.stereoIpd = resolvedIpd;
+        const bool isFppStereo = (vrOrchFov && vrOrchFov->GetTelemetrySnapshot().activeCameraMode == STEREIX_CAMERA_MODE_NATIVE_6DOF_FPP);
+        const float effectiveConv = (c.convergence > 0.1f) ? c.convergence : 3.5f;
+        consts.stereoConvergence = isFppStereo ? (std::max)(effectiveConv, 5.0f) : effectiveConv;
         consts.isReversedZ = effectiveRevZ ? 1u : 0u;
         consts.isLeftHanded = cam.isLeftHanded ? 1u : 0u;
         consts.nearPlane = nearP;
@@ -627,6 +774,41 @@ void DX12StereoResourceManager::UpdateFrameResources(
             consts.laserHitZ = -1.75f;
         }
 
+        if (hudParams) {
+            consts.hudPresentationMode = hudParams->hudPresentationMode;
+            consts.hudYawDelta = hudParams->hudYawDelta;
+            consts.hudPitchDelta = hudParams->hudPitchDelta;
+            consts.hudVerticalOffset = hudParams->hudVerticalOffset;
+            consts.hudHorizontalOffset = hudParams->hudHorizontalOffset;
+            consts.hudBrightnessCap = hudParams->hudBrightnessCap;
+            consts.subtitleOpacity = hudParams->subtitleOpacity;
+            consts.subtitleDistance = hudParams->subtitleDistance;
+            consts.subtitleScale = hudParams->subtitleScale;
+            consts.subtitleVerticalOffset = hudParams->subtitleVerticalOffset;
+            consts.objectiveOpacity = hudParams->objectiveOpacity;
+            consts.objectiveDistance = hudParams->objectiveDistance;
+            consts.objectiveScale = hudParams->objectiveScale;
+            consts.objectiveHorizontalOffset = hudParams->objectiveHorizontalOffset;
+            consts.objectiveVerticalOffset = hudParams->objectiveVerticalOffset;
+            consts.modalOpacity = hudParams->modalOpacity;
+            if (hudParams->hudPresentationMode != 0u) {
+                consts.hudDistance = hudParams->effectiveDistance;
+                consts.hudCurvature = hudParams->effectiveCurvature;
+                consts.floatingHudScale = hudParams->effectiveScale;
+                consts.floatingHudOpacity = floatingHudEnabled ? hudParams->effectiveOpacity : 0.0f;
+            }
+        } else {
+            consts.hudPresentationMode = 0u;
+            consts.hudBrightnessCap = 0.90f;
+            consts.subtitleDistance = 1.65f;
+            consts.subtitleScale = 0.88f;
+            consts.subtitleVerticalOffset = -0.22f;
+            consts.objectiveDistance = 1.75f;
+            consts.objectiveScale = 0.84f;
+            consts.objectiveHorizontalOffset = 0.10f;
+            consts.objectiveVerticalOffset = -0.04f;
+        }
+
         auto* dstSlotPtr = static_cast<uint8_t*>(m_mappedConstantBuffer) + static_cast<size_t>(slot) * sizeof(DX12StereoShaderConstants);
         memcpy(dstSlotPtr, &consts, sizeof(DX12StereoShaderConstants));
 
@@ -649,6 +831,58 @@ void DX12StereoResourceManager::UpdateFrameResources(
                 s_lastColorSig = sig;
                 LOG_INFO("[COLOR-DIAG] gameFmt=%d eyeFmt=%d uiFmt=%d uiMode=%u srgbCorr=%u",
                          gameFmt, eyeFmt, uiFmt, resolvedUiMode, consts.srgbCorrection);
+            }
+            {
+                static uint64_t s_lastPipeSig = 0xFFFFFFFFFFFFFFFFULL;
+                D3D12_RESOURCE_DESC depthD{};
+                const bool hasDepthDesc = (depth.IsValid() && depth.identity.nativeHandle &&
+                                           dx12_seh::SafeGetResourceDesc(reinterpret_cast<ID3D12Resource*>(depth.identity.nativeHandle), depthD));
+                const DXGI_FORMAT depthDxgi = hasDepthDesc ? depthD.Format : DXGI_FORMAT_UNKNOWN;
+                const uint32_t depthW = hasDepthDesc ? static_cast<uint32_t>(depthD.Width) : depth.identity.width;
+                const uint32_t depthH = hasDepthDesc ? depthD.Height : depth.identity.height;
+                const uint64_t pipeSig = sig ^
+                                         (static_cast<uint64_t>(depthDxgi) << 11) ^
+                                         (static_cast<uint64_t>(depthW) << 21) ^
+                                         (static_cast<uint64_t>(m_currentWidth) << 35) ^
+                                         (static_cast<uint64_t>(m_targetFormat) << 51);
+                if (pipeSig != s_lastPipeSig) {
+                    s_lastPipeSig = pipeSig;
+                    const DXGI_FORMAT gameDxgi = static_cast<DXGI_FORMAT>(gameFmt);
+                    const DXGI_FORMAT eyeDxgi = static_cast<DXGI_FORMAT>(eyeFmt);
+                    const DXGI_FORMAT uiDxgi = static_cast<DXGI_FORMAT>(uiFmt);
+                    LOG_INFO("[PIPELINE-INIT] gameColor=%ux%u/%s(%d) depth=%ux%u/%s(%d) eyeRT=%ux%u/%s(%d) oxrTarget=%s(%d) ui=%s(%d) srgbCorr=%u dither=%.6f",
+                             colorW, colorH, DxgiFormatName(gameDxgi), gameFmt,
+                             depthW, depthH, DxgiFormatName(depthDxgi), static_cast<int>(depthDxgi),
+                             m_currentWidth, m_currentHeight, DxgiFormatName(eyeDxgi), eyeFmt,
+                             DxgiFormatName(m_targetFormat), static_cast<int>(m_targetFormat),
+                             DxgiFormatName(uiDxgi), uiFmt,
+                             consts.srgbCorrection, consts.outputDitherScale);
+                    if (depthW > 0 && depthH > 0 && colorW > 0 && colorH > 0) {
+                        static uint32_t s_prevDepthW = 0;
+                        static uint32_t s_prevDepthH = 0;
+                        static uint32_t s_prevColorW = 0;
+                        static uint32_t s_prevColorH = 0;
+                        static uint32_t s_depthResChanges = 0;
+                        if (s_prevDepthW > 0 && s_prevColorW == colorW && s_prevColorH == colorH &&
+                            (s_prevDepthW != depthW || s_prevDepthH != depthH)) {
+                            ++s_depthResChanges;
+                        }
+                        s_prevDepthW = depthW;
+                        s_prevDepthH = depthH;
+                        s_prevColorW = colorW;
+                        s_prevColorH = colorH;
+                        const float ratioPct = (100.0f * static_cast<float>(depthW)) / static_cast<float>(colorW);
+                        const auto& ini = GetHostConfigIniSummary();
+                        LOG_INFO("[RENDER-RES-DIAG] internalDepth=%ux%u (%.1f%% of color=%ux%u) | drsObserved=%d (depthResChanges=%u) | configIni(found=%d upscale=%s/%s drs=%s imgQual=%s texQual=%s poolStd=%s poolHigh=%s)",
+                                 depthW, depthH, ratioPct, colorW, colorH,
+                                 (s_depthResChanges > 0) ? 1 : 0, s_depthResChanges,
+                                 ini.found ? 1 : 0,
+                                 ini.upscaleType.c_str(), ini.upscaleMode.c_str(),
+                                 ini.drs.c_str(), ini.imageQualityRate.c_str(),
+                                 ini.textureQuality.c_str(),
+                                 ini.poolStandardMb.c_str(), ini.poolHighMb.c_str());
+                    }
+                }
             }
         }
     } else {

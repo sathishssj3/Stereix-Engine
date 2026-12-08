@@ -25,7 +25,10 @@ public:
 
     // Used by OpenXRManager to update the global emulated state
     void UpdateEmulatedState(const XINPUT_STATE& state);
-    void SetVRControllersActive(bool active) { m_vrControllersActive.store(active, std::memory_order_release); }
+    void SetVRControllersActive(bool active);
+    bool AreVRControllersActive() const { return m_vrControllersActive.load(std::memory_order_acquire); }
+    void SetVrMenuPointerActive(bool active) { m_vrMenuPointerActive.store(active, std::memory_order_release); }
+    bool IsVrMenuPointerActive() const { return m_vrMenuPointerActive.load(std::memory_order_acquire); }
     bool PollFirstPhysicalXInput(XINPUT_GAMEPAD& outPad);
 
     // Used by OpenXRManager to inject 1:1 motion aiming
@@ -69,6 +72,9 @@ public:
     void RecordThumbstickDelta(float rx, float ry);
     void ConsumeAccumulatedInputDeltas(float& outMouseDelta, float& outStickDelta);
 
+    typedef DWORD (WINAPI *XInputGetCapabilities_t)(DWORD, DWORD, XINPUT_CAPABILITIES*);
+    DWORD ProcessHookedXInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, XINPUT_CAPABILITIES* pCapabilities, XInputGetCapabilities_t origFn);
+
 private:
     InputHook() = default;
     ~InputHook() = default;
@@ -78,23 +84,32 @@ private:
     bool m_initialized = false;
     bool m_usesRawInput = false;
     std::atomic<bool> m_vrControllersActive{false};
+    std::atomic<bool> m_notifiedVrGamepadConnect{false};
+    std::atomic<bool> m_vrMenuPointerActive{false};
     float m_aimAccumX = 0.0f;
     float m_aimAccumY = 0.0f;
-    // OpenXRManager* m_openxrManager = nullptr;
+    // OpenXR vibration haptics
 
     // Hook definitions
     static DWORD WINAPI HookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState);
+    static DWORD WINAPI HookedXInputGetStateEx(DWORD dwUserIndex, XINPUT_STATE* pState);
+    static DWORD WINAPI HookedXInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, XINPUT_CAPABILITIES* pCapabilities);
     static DWORD WINAPI HookedXInputSetState(DWORD dwUserIndex, XINPUT_VIBRATION* pVibration);
 
     // Trampolines
     typedef DWORD (WINAPI *XInputGetState_t)(DWORD, XINPUT_STATE*);
     typedef DWORD (WINAPI *XInputSetState_t)(DWORD, XINPUT_VIBRATION*);
+    DWORD ProcessHookedXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState, XInputGetState_t origFn, const char* apiLabel);
     
     XInputGetState_t OriginalXInputGetState = nullptr;
+    XInputGetState_t OriginalXInputGetStateEx = nullptr;
+    XInputGetCapabilities_t OriginalXInputGetCapabilities = nullptr;
     XInputSetState_t OriginalXInputSetState = nullptr;
 
     // Tracked MinHook targets so Shutdown() removes every detour cleanly (MED-02)
     void* m_targetXInputGetState = nullptr;
+    void* m_targetXInputGetStateEx = nullptr;
+    void* m_targetXInputGetCapabilities = nullptr;
     void* m_targetXInputSetState = nullptr;
     void* m_targetGetForegroundWindow = nullptr;
     void* m_targetGetActiveWindow = nullptr;

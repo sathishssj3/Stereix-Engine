@@ -68,6 +68,25 @@ VK_BINDING(0) cbuffer StereoConstants : register(b0)
     float LaserHitX;
     float LaserHitY;
     float LaserHitZ;
+    uint HudPresentationMode;
+    float HudYawDelta;
+    float HudPitchDelta;
+    float HudVerticalOffset;
+    float HudHorizontalOffset;
+    float HudBrightnessCap;
+    float SubtitleOpacity;
+    float SubtitleDistance;
+    float SubtitleScale;
+    float SubtitleVerticalOffset;
+    float ObjectiveOpacity;
+    float ObjectiveDistance;
+    float ObjectiveScale;
+    float ObjectiveHorizontalOffset;
+    float ObjectiveVerticalOffset;
+    float ModalOpacity;
+    float OutputDitherScale;
+    uint DebugFlags;
+    float2 ReservedPad;
 };
 
 VK_BINDING(1) Texture2D<float4> GameColor : register(t0);
@@ -118,9 +137,14 @@ float3 ApplyPerceptualGrading(float3 color, float contrast, float saturation, fl
         col = lerp(toe, shoulder, weight);
     }
 
-    // 3. Rec.709 Luminance-preserving chroma adjustment
+    // 3. Rec.709 Luminance-preserving perceptual vibrance & chroma adjustment
+    // Boosts muted midtones while protecting already-saturated highlights from clipping.
     float lum = dot(col, float3(0.2126f, 0.7152f, 0.0722f));
-    col = lerp(float3(lum, lum, lum), col, s);
+    float maxC = max(col.r, max(col.g, col.b));
+    float minC = min(col.r, min(col.g, col.b));
+    float satNow = (maxC > 0.001f) ? ((maxC - minC) / maxC) : 0.0f;
+    float adaptiveS = (s > 1.0f) ? (1.0f + (s - 1.0f) * lerp(1.18f, 0.65f, satNow)) : s;
+    col = lerp(float3(lum, lum, lum), col, adaptiveS);
 
     return saturate(col);
 }
@@ -149,38 +173,117 @@ float3 WorldPositionFromDepth(float2 uv, float depth)
     return worldSpacePosition.xyz / worldSpacePosition.w;
 }
 
-// 8-tap bilateral edge-aware push-pull hole inpainter for disoccluded stereo regions.
-// Uses UV-normalized point sampling on GameDepth so pre-upscale depth buffers (e.g. 1280x720)
-// map accurately onto full-resolution color/eye buffers with zero out-of-bounds reads.
-float4 InpaintDisocclusion(float2 centerUV, float refDepth, float4 fallbackColor, uint w, uint h)
+// Linearize hardware depth [0,1] to camera-space distance in meters
+float LinearizeDepthMeters(float d, uint isReversedZ, float zn, float zf)
 {
-    float4 sumColor = float4(0, 0, 0, 0);
-    float totalWeight = 0.0001f;
+    float n = max(zn, 0.01f);
+    float f = max(zf, n + 1.0f);
+    float z;
+    if (isReversedZ != 0)
+    {
+        float denom = max(d * (f - n) + n, 0.0001f);
+        z = (n * f) / denom;
+    }
+    else
+    {
+        float denom = max(f - d * (f - n), 0.0001f);
+        z = (n * f) / denom;
+    }
+    return clamp(z, n, f);
+}
 
-    float2 stepUV = float2(
-        2.0f / max((float)(ColorWidth > 0 ? ColorWidth : w), 1.0f),
-        2.0f / max((float)(ColorHeight > 0 ? ColorHeight : h), 1.0f));
+// Fix A/B: Sharp metric-depth epipolar background-side disocclusion fill.
+// Walks strictly along the exposed background direction (+eyeSign) up to ~37.5 source texels
+// (~65 Quest 2 eye px) and picks the first genuinely deeper surface (candZ > refZ * 1.12 + 0.05m)
+// so curved close-up foreground shoulders/hilts never self-match or smear across wide holes.
+float4 InpaintDisocclusion(float2 centerUV, float refZ, float4 fallbackColor, uint w, uint h, float eyeSign, float nearP, float farP)
+{
+    float colorW = max((float)(ColorWidth > 0u ? ColorWidth : w), 1.0f);
+    float colorH = max((float)(ColorHeight > 0u ? ColorHeight : h), 1.0f);
+    float stepX = (1.25f / colorW) * eyeSign;
+    float stepY = 1.0f / colorH;
 
-    const float2 offsets[8] = {
-        float2(-1.0f, -1.0f), float2(0.0f, -1.0f), float2(1.0f, -1.0f),
-        float2(-1.0f,  0.0f),                      float2(1.0f,  0.0f),
-        float2(-1.0f,  1.0f), float2(0.0f,  1.0f), float2(1.0f,  1.0f)
-    };
-    
+    float2 bestUv = centerUV;
+    float bestZ = refZ;
+    bool foundBg = false;
+    const float steps[8] = { 1.5f, 3.0f, 5.0f, 8.0f, 12.0f, 17.0f, 23.0f, 30.0f };
+    float bgThresholdZ = refZ * 1.12f + 0.05f;
+
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
-        float2 neighborUV = saturate(centerUV + offsets[i] * stepUV);
+        float2 candUv = saturate(centerUV + float2(steps[i] * stepX, 0.0f));
+        float candDepth = GameDepth.SampleLevel(DEPTH_SAMPLER, candUv, 0).r;
+        float candZ = LinearizeDepthMeters(candDepth, IsReversedZ, nearP, farP);
+        if (candZ > bgThresholdZ && !foundBg)
+        {
+            bestUv = candUv;
+            bestZ = candZ;
+            foundBg = true;
+        }
+    }
+
+    if (!foundBg)
+    {
+        return fallbackColor;
+    }
+
+    // Step 2.0 source texels further into clean background if depth stays at/behind bestZ,
+    // clearing any 1-2 texel AA/DLSS foreground edge halo off the silhouette boundary.
+    float2 cleanUv = saturate(bestUv + float2((2.0f / colorW) * eyeSign, 0.0f));
+    float cleanZ = LinearizeDepthMeters(GameDepth.SampleLevel(DEPTH_SAMPLER, cleanUv, 0).r, IsReversedZ, nearP, farP);
+    if (cleanZ >= bestZ * 0.90f)
+    {
+        bestUv = cleanUv;
+        bestZ = cleanZ;
+    }
+
+    // Tight 1px vertical anti-alias ONLY with neighbors at matching background depth (zero foreground bleed)
+    float4 cCenter = GameColor.SampleLevel(LinearSampler, bestUv, 0);
+    float3 accum = cCenter.rgb * 2.0f;
+    float wSum = 2.0f;
+    float zTol = bestZ * 0.08f + 0.03f;
+
+    float2 upUv = saturate(bestUv + float2(0.0f, -stepY));
+    float upZ = LinearizeDepthMeters(GameDepth.SampleLevel(DEPTH_SAMPLER, upUv, 0).r, IsReversedZ, nearP, farP);
+    if (abs(upZ - bestZ) <= zTol)
+    {
+        accum += GameColor.SampleLevel(LinearSampler, upUv, 0).rgb * 0.5f;
+        wSum += 0.5f;
+    }
+
+    float2 dnUv = saturate(bestUv + float2(0.0f, stepY));
+    float dnZ = LinearizeDepthMeters(GameDepth.SampleLevel(DEPTH_SAMPLER, dnUv, 0).r, IsReversedZ, nearP, farP);
+    if (abs(dnZ - bestZ) <= zTol)
+    {
+        accum += GameColor.SampleLevel(LinearSampler, dnUv, 0).rgb * 0.5f;
+        wSum += 0.5f;
+    }
+
+    return float4(accum / wSum, 1.0f);
+}
+
+// Fast 4-tap epipolar background-side fill for coarse sub-res depth buffers.
+// Searches strictly in the exposed background direction (+eyeSign) so foreground silhouettes never smear into holes.
+float4 InpaintDisocclusionCoarse(float2 centerUV, float refDepth, float4 fallbackColor, uint w, float eyeSign)
+{
+    float4 sumColor = float4(0, 0, 0, 0);
+    float totalWeight = 0.0001f;
+    float stepX = (1.5f / max((float)(ColorWidth > 0u ? ColorWidth : w), 1.0f)) * eyeSign;
+    const float offsetsX[4] = { 0.5f, 1.5f, 2.5f, 3.5f };
+
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        float2 neighborUV = saturate(centerUV + float2(offsetsX[i] * stepX, 0.0f));
         float neighborDepth = GameDepth.SampleLevel(DEPTH_SAMPLER, neighborUV, 0).r;
         float4 neighborColor = GameColor.SampleLevel(LinearSampler, neighborUV, 0);
-        
-        // Prefer deeper background pixels to fill disocclusions cleanly (respects Reverse-Z vs Standard-Z)
         bool neighborIsDeeper = (IsReversedZ != 0) ? (neighborDepth <= refDepth) : (neighborDepth >= refDepth);
-        float depthWeight = neighborIsDeeper ? 2.0f : 0.5f;
+        float depthWeight = neighborIsDeeper ? 6.0f : 0.02f;
         sumColor += neighborColor * depthWeight;
         totalWeight += depthWeight;
     }
-    
+
     if (totalWeight < 0.01f)
     {
         return fallbackColor;
@@ -265,12 +368,65 @@ float2 ApplyHorizonLock(float2 uv, float rollCorr, float strength)
     return rotated * 0.5f + 0.5f;
 }
 
+// Fix E: Edge-safe 5-tap Catmull-Rom resampling built from hardware bilinear fetches,
+// strictly clamped to the 5-tap neighborhood [max(min,0), max] for zero ringing and SDR/FP16 safety.
+float4 SampleGameColorCatmullRom5Tap(float2 uv)
+{
+    if ((DebugFlags & 16u) != 0u) // debugBypassCatmullRom
+    {
+        return GameColor.SampleLevel(LinearSampler, uv, 0);
+    }
+    uint srcW = 0u, srcH = 0u;
+    GameColor.GetDimensions(srcW, srcH);
+    if (srcW < 4u || srcH < 4u)
+    {
+        return GameColor.SampleLevel(LinearSampler, uv, 0);
+    }
+
+    float2 texSize = float2((float)srcW, (float)srcH);
+    float2 invTexSize = 1.0f / texSize;
+    float2 samplePos = uv * texSize;
+    float2 texPos1 = floor(samplePos - 0.5f) + 0.5f;
+    float2 f = samplePos - texPos1;
+
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, 0.00001f);
+
+    float2 texPos0  = (texPos1 - 1.0f) * invTexSize;
+    float2 texPos3  = (texPos1 + 2.0f) * invTexSize;
+    float2 texPos12 = (texPos1 + offset12) * invTexSize;
+
+    float4 s0 = GameColor.SampleLevel(LinearSampler, saturate(float2(texPos12.x, texPos0.y)),  0);
+    float4 s1 = GameColor.SampleLevel(LinearSampler, saturate(float2(texPos0.x,  texPos12.y)), 0);
+    float4 s2 = GameColor.SampleLevel(LinearSampler, saturate(float2(texPos12.x, texPos12.y)), 0);
+    float4 s3 = GameColor.SampleLevel(LinearSampler, saturate(float2(texPos3.x,  texPos12.y)), 0);
+    float4 s4 = GameColor.SampleLevel(LinearSampler, saturate(float2(texPos12.x, texPos3.y)),  0);
+
+    float wt0 = w12.x * w0.y;
+    float wt1 = w0.x  * w12.y;
+    float wt2 = w12.x * w12.y;
+    float wt3 = w3.x  * w12.y;
+    float wt4 = w12.x * w3.y;
+    float totalWeight = wt0 + wt1 + wt2 + wt3 + wt4;
+
+    float3 rgb = (s0.rgb * wt0 + s1.rgb * wt1 + s2.rgb * wt2 + s3.rgb * wt3 + s4.rgb * wt4) / max(totalWeight, 0.00001f);
+    float3 minRgb = min(s2.rgb, min(min(s0.rgb, s4.rgb), min(s1.rgb, s3.rgb)));
+    float3 maxRgb = max(s2.rgb, max(max(s0.rgb, s4.rgb), max(s1.rgb, s3.rgb)));
+    rgb = clamp(rgb, max(minRgb, 0.0f), maxRgb);
+    return float4(rgb, s2.a);
+}
+
 // Neighborhood-Clamped Contrast Adaptive Sharpening (CAS)
 // Clamping strictly against the 4-neighbor min/max bounding box mathematically guarantees
 // zero haloing, zero ringing, and zero stereo disparity noise between the eyes.
 float3 ApplyCasSharpening(Texture2D<float4> tex, SamplerState s, float2 centerUv, float2 texelSize, float3 currentColor, float sharpness)
 {
-    if (sharpness < 0.01f) return currentColor;
+    if (sharpness < 0.01f || (DebugFlags & 1u) != 0u) return currentColor; // debugBypassCAS
     
     float3 n = tex.SampleLevel(s, centerUv + float2(0.0f, -texelSize.y), 0).rgb;
     float3 s_ = tex.SampleLevel(s, centerUv + float2(0.0f, texelSize.y), 0).rgb;
@@ -279,13 +435,33 @@ float3 ApplyCasSharpening(Texture2D<float4> tex, SamplerState s, float2 centerUv
     
     float3 minClr = min(currentColor, min(min(n, s_), min(w, e)));
     float3 maxClr = max(currentColor, max(max(n, s_), max(w, e)));
+    float contrastGate = 1.0f;
+    if ((DebugFlags & 2u) == 0u) // debugBypassCASGate off -> H1 contrast gate active
+    {
+        float3 diffClr = maxClr - minClr;
+        float localContrast = max(diffClr.r, max(diffClr.g, diffClr.b));
+        contrastGate = smoothstep(0.015f, 0.065f, localContrast);
+        if (contrastGate <= 0.001f) return currentColor;
+    }
     
-    // Contrast adaptive weight (stronger in flat areas, softer near edges)
+    // Neighborhood-clamped 5-tap cross sharpen (prevents inter-eye stereo halo noise)
     float3 amp = saturate(min(minClr, 1.0f - maxClr) / (maxClr + 0.0001f));
-    float3 weight = -sqrt(amp) * (sharpness * 0.35f);
+    float3 weight = -(0.06f + 0.10f * sqrt(amp)) * (saturate(sharpness) * contrastGate);
     
-    float3 sharp = (currentColor + (n + s_ + w + e) * weight) / (1.0f + 4.0f * weight);
+    float3 sharp = (currentColor + (n + s_ + w + e) * weight) / max(1.0f + 4.0f * weight, 0.0001f);
     return clamp(sharp, minClr, maxClr);
+}
+
+// Triangular Probability Density Function (TPDF) spatial dither for UNORM fallback targets.
+// Zero-op on FP16 swapchains (ditherScale <= 0).
+float3 ApplyOutputTpdfDither(float3 rgb, int2 pixelPos, float ditherScale)
+{
+    if (ditherScale <= 0.0f)
+        return rgb;
+    float2 p = float2((float)pixelPos.x, (float)pixelPos.y);
+    float n0 = frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+    float n1 = frac(52.9829189f * frac(dot(p + float2(17.0f, 31.0f), float2(0.06711056f, 0.00583715f))));
+    return saturate(rgb + (n0 - n1) * ditherScale);
 }
 
 // Map OpenXR per-eye output UV [0,1]^2 to exact viewing ray tangent (x/z, y/z)
@@ -320,25 +496,6 @@ float2 RayToGameUV(float2 rayTan, float gameTanX, float gameTanY)
     );
 }
 
-// Linearize hardware depth [0,1] to camera-space distance in meters
-float LinearizeDepthMeters(float d, uint isReversedZ, float zn, float zf)
-{
-    float n = max(zn, 0.01f);
-    float f = max(zf, n + 1.0f);
-    float z;
-    if (isReversedZ != 0)
-    {
-        float denom = max(d * (f - n) + n, 0.0001f);
-        z = (n * f) / denom;
-    }
-    else
-    {
-        float denom = max(f - d * (f - n), 0.0001f);
-        z = (n * f) / denom;
-    }
-    return clamp(z, n, f);
-}
-
 // Aspect-matched full-immersion VR framing:
 // In normal VR mode (TheaterModeWeight == 0), fills 100% of the headset's vertical lens FOV
 // with exact 1:1 unstretched game aspect ratio (eliminating small 2D letterbox black bars while
@@ -357,8 +514,11 @@ void ComputeEffectiveGameTan(
         : (baseGameTanX / max(baseGameTanY, 0.25f));
     gameAspect = clamp(gameAspect, 0.5f, 3.5f);
 
+    // Use max(|tanUp|, |tanDown|) so asymmetric vertical FOV headsets (e.g. Meta Quest 2:
+    // tanUp=+1.1106, tanDown=-1.1918) map both top and bottom eye edges inside [0, 1] with
+    // zero bottom black bar while preserving exact optical horizon at v = 0.5.
     float eyeHalfTanY = ((eyeFovTan.w - eyeFovTan.z) > 0.01f)
-        ? (0.5f * (eyeFovTan.w - eyeFovTan.z))
+        ? max(abs(eyeFovTan.w), abs(eyeFovTan.z))
         : baseGameTanY;
 
     // Full-FOV VR gameplay framing: fills 100% of vertical lens height at 1:1 unstretched aspect
@@ -373,6 +533,91 @@ void ComputeEffectiveGameTan(
     float w = saturate(theaterWeight);
     outTanX = lerp(immersiveTanX, theaterTanX, w);
     outTanY = lerp(immersiveTanY, theaterTanY, w);
+}
+
+// Fix A: Color-Guided Joint-Bilateral Depth Upsampling with Hard Depth-Edge Snap & Flat-Surface Fast Path.
+// Skips all 5 GameColor fetches on smooth surfaces (~92% of pixels); on depth edges snaps discretely to
+// the perceptual color match so foreground/background depths never blend into phantom halo depths.
+// Bypassed for live A/B when (DebugFlags & 4u) != 0u (debugBypassBilateral).
+float SampleSmoothBilateralDepth(float2 uv, float depthDownscaleRatio, float nearP, float farP)
+{
+    float2 satUv = saturate(uv);
+    if ((DebugFlags & 4u) != 0u || depthDownscaleRatio <= 1.15f || DepthWidth == 0u || DepthHeight == 0u)
+    {
+        return GameDepth.SampleLevel(DEPTH_SAMPLER, satUv, 0).r;
+    }
+
+    float2 depthDims = float2((float)DepthWidth, (float)DepthHeight);
+    float2 texCoord = satUv * depthDims - 0.5f;
+    float2 baseTex = floor(texCoord);
+    float2 f = frac(texCoord);
+    float2 invDims = 1.0f / depthDims;
+
+    float2 t00 = saturate((baseTex + float2(0.5f, 0.5f)) * invDims);
+    float2 t10 = saturate((baseTex + float2(1.5f, 0.5f)) * invDims);
+    float2 t01 = saturate((baseTex + float2(0.5f, 1.5f)) * invDims);
+    float2 t11 = saturate((baseTex + float2(1.5f, 1.5f)) * invDims);
+
+    float d00 = GameDepth.SampleLevel(DEPTH_SAMPLER, t00, 0).r;
+    float d10 = GameDepth.SampleLevel(DEPTH_SAMPLER, t10, 0).r;
+    float d01 = GameDepth.SampleLevel(DEPTH_SAMPLER, t01, 0).r;
+    float d11 = GameDepth.SampleLevel(DEPTH_SAMPLER, t11, 0).r;
+
+    float minD = min(min(d00, d10), min(d01, d11));
+    float maxD = max(max(d00, d10), max(d01, d11));
+    float zA = LinearizeDepthMeters(minD, IsReversedZ, nearP, farP);
+    float zB = LinearizeDepthMeters(maxD, IsReversedZ, nearP, farP);
+    float zNear = min(zA, zB);
+    float zFar  = max(zA, zB);
+
+    float resultDepth = lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
+    if (zFar > zNear * 1.02f + 0.01f)
+    {
+        bool isDepthEdge = (zFar > zNear * 1.06f + 0.03f);
+
+        float3 pCenter = sqrt(max(GameColor.SampleLevel(LinearSampler, satUv, 0).rgb, 0.0f));
+        float3 p00 = sqrt(max(GameColor.SampleLevel(LinearSampler, t00, 0).rgb, 0.0f));
+        float3 p10 = sqrt(max(GameColor.SampleLevel(LinearSampler, t10, 0).rgb, 0.0f));
+        float3 p01 = sqrt(max(GameColor.SampleLevel(LinearSampler, t01, 0).rgb, 0.0f));
+        float3 p11 = sqrt(max(GameColor.SampleLevel(LinearSampler, t11, 0).rgb, 0.0f));
+
+        float e00 = dot(pCenter - p00, pCenter - p00);
+        float e10 = dot(pCenter - p10, pCenter - p10);
+        float e01 = dot(pCenter - p01, pCenter - p01);
+        float e11 = dot(pCenter - p11, pCenter - p11);
+
+        float b00 = (1.0f - f.x) * (1.0f - f.y);
+        float b10 = f.x * (1.0f - f.y);
+        float b01 = (1.0f - f.x) * f.y;
+        float b11 = f.x * f.y;
+
+        if (isDepthEdge)
+        {
+            float s00 = exp(-e00 * 64.0f) * (0.82f + 0.18f * b00);
+            float s10 = exp(-e10 * 64.0f) * (0.82f + 0.18f * b10);
+            float s01 = exp(-e01 * 64.0f) * (0.82f + 0.18f * b01);
+            float s11 = exp(-e11 * 64.0f) * (0.82f + 0.18f * b11);
+
+            float bestScore = s00;
+            resultDepth = d00;
+            if (s10 > bestScore) { bestScore = s10; resultDepth = d10; }
+            if (s01 > bestScore) { bestScore = s01; resultDepth = d01; }
+            if (s11 > bestScore) { bestScore = s11; resultDepth = d11; }
+        }
+        else
+        {
+            float w00 = b00 * (exp(-e00 * 32.0f) + 1e-4f);
+            float w10 = b10 * (exp(-e10 * 32.0f) + 1e-4f);
+            float w01 = b01 * (exp(-e01 * 32.0f) + 1e-4f);
+            float w11 = b11 * (exp(-e11 * 32.0f) + 1e-4f);
+            float wSum = w00 + w10 + w01 + w11;
+            if (wSum > 1e-5f)
+            {
+                resultDepth = (w00 * d00 + w10 * d10 + w01 * d01 + w11 * d11) / wSum;
+            }
+        }
+    }
+    return resultDepth;
 }
 
 // Exact orthoscopic backward-gather 3D stereo reprojection for a single OpenXR eye.
@@ -405,48 +650,148 @@ float4 ReprojectEye3D(
         return ambientVoid;
     }
 
-    float2 estUV = saturate(baseMonoUV);
-    float baseDepthRaw = GameDepth.SampleLevel(DEPTH_SAMPLER, estUV, 0).r;
-    float baseZ = LinearizeDepthMeters(baseDepthRaw, IsReversedZ, nearP, farP);
-    float finalZ = baseZ;
+    float colorW = (float)(ColorWidth > 0u ? ColorWidth : Width);
+    float colorH = (float)(ColorHeight > 0u ? ColorHeight : Height);
+    float ratioW = (DepthWidth > 0u) ? (colorW / (float)DepthWidth) : 1.0f;
+    float ratioH = (DepthHeight > 0u) ? (colorH / (float)DepthHeight) : 1.0f;
+    float depthDownscaleRatio = max(ratioW, ratioH);
+    float coarseT = saturate((depthDownscaleRatio - 1.5f) / 2.5f);
+    float maxShiftTan = lerp(0.082f, 0.068f, coarseT);
+    float zSoftPad = lerp(0.30f, 0.36f, coarseT);
     float hudDist = max(HudDistance, 1.8f);
 
-    // 4-step damped epipolar backward-gather refinement (orthoscopic: close objects shift nasally;
-    // infinity has 0 disparity — mathematically incapable of wall-eyed divergence).
-    [unroll]
-    for (int iter = 0; iter < 4; ++iter)
+    // 16-tap Quadratic Foreground-Consistent Epipolar Search along candRayX = eyeRay.x + eyeSign * t_k:
+    // Dense spacing near optical zero disparity for thin swords/twigs with 33% fewer depth fetches.
+    static const int kSearchSteps = 16;
+    float stepT = maxShiftTan / (float)(kSearchSteps - 1);
+
+    bool foundValid = false;
+    float bestShiftT = 0.0f;
+    float bestDisp = -1.0f;
+    float bestRawDepth = GameDepth.SampleLevel(DEPTH_SAMPLER, saturate(baseMonoUV), 0).r;
+    float bestZ = LinearizeDepthMeters(bestRawDepth, IsReversedZ, nearP, farP);
+    float baseZ = bestZ;
+
+    float deepestBgShiftT = 0.0f;
+    float deepestBgZ = 0.0f;
+    float deepestBgDepth = bestRawDepth;
+
+    [loop]
+    for (int k = 0; k < kSearchSteps; ++k)
     {
-        float2 clampedUV = saturate(estUV);
-        float d = GameDepth.SampleLevel(DEPTH_SAMPLER, clampedUV, 0).r;
+        float uStep = (float)k / (float)(kSearchSteps - 1);
+        float tK = maxShiftTan * (0.65f * uStep + 0.35f * uStep * uStep);
+        float localStep = stepT * (0.65f + 0.70f * uStep);
+        float matchTol = localStep * 0.78f;
 
-        bool isNearHud = (IsReversedZ != 0) ? (d >= 0.9995f) : (d <= 0.0001f);
-        bool isFarSky  = (IsReversedZ != 0) ? (d <= 0.0001f) : (d >= 0.9995f);
+        float2 candUV = saturate(RayToGameUV(float2(eyeRay.x + eyeSign * tK, eyeRay.y), effTanX, effTanY));
+        float dK = (k == 0)
+            ? bestRawDepth
+            : GameDepth.SampleLevel(DEPTH_SAMPLER, candUV, 0).r;
 
-        float z;
-        float shiftTan;
-        if (isFarSky)
+        bool isNearHudK = (IsReversedZ != 0) ? (dK >= 0.9995f) : (dK <= 0.0001f);
+        bool isFarSkyK  = (IsReversedZ != 0) ? (dK <= 0.0001f) : (dK >= 0.9995f);
+
+        float zK;
+        float dispK;
+        if (isFarSkyK)
         {
-            z = farP;
-            shiftTan = 0.0f; // Optical infinity: parallel eyes, zero divergence
+            zK = farP;
+            dispK = 0.0f;
         }
-        else if (isNearHud)
+        else if (isNearHudK)
         {
-            z = hudDist;
-            shiftTan = eyeSign * min(effectiveHalfIpd / hudDist, 0.04f);
+            zK = hudDist;
+            dispK = min(effectiveHalfIpd / hudDist, 0.04f);
         }
         else
         {
-            z = LinearizeDepthMeters(d, IsReversedZ, nearP, farP);
-            shiftTan = eyeSign * min(effectiveHalfIpd / max(z, 0.35f), 0.14f);
+            zK = LinearizeDepthMeters(dK, IsReversedZ, nearP, farP);
+            float zSoft = sqrt(zK * zK + zSoftPad * zSoftPad);
+            dispK = min(effectiveHalfIpd / zSoft, maxShiftTan);
         }
 
-        finalZ = z;
-        float2 targetUV = RayToGameUV(float2(eyeRay.x + shiftTan, eyeRay.y), effTanX, effTanY);
-        estUV = lerp(estUV, targetUV, 0.72f);
+        // Strict > (1.02x margin) keeps deepestBgShiftT anchored to the CLOSEST clean background pixel
+        if (zK > deepestBgZ * 1.02f)
+        {
+            deepestBgZ = zK;
+            deepestBgShiftT = tK;
+            deepestBgDepth = dK;
+        }
+
+        if (abs(dispK - tK) <= matchTol)
+        {
+            // Nearest foreground-consistent hit occludes anything behind it; anchor at tK (never teleport)
+            if (!foundValid || dispK > bestDisp)
+            {
+                foundValid = true;
+                bestDisp = dispK;
+                bestShiftT = tK;
+                bestRawDepth = dK;
+                bestZ = zK;
+            }
+        }
     }
 
-    // Optional cylindrical HUD curvature for near-plane UI elements
-    float finalDepthRaw = GameDepth.SampleLevel(DEPTH_SAMPLER, saturate(estUV), 0).r;
+    float curShiftT = foundValid ? bestShiftT : deepestBgShiftT;
+    float2 estUV = RayToGameUV(float2(eyeRay.x + eyeSign * curShiftT, eyeRay.y), effTanX, effTanY);
+    float finalDepthRaw = foundValid ? bestRawDepth : deepestBgDepth;
+    float finalZ = foundValid ? bestZ : deepestBgZ;
+
+    // Sub-pixel edge-snap refinement steps + final epipolar self-consistency guard
+    if (foundValid)
+    {
+        float lastDispTarget = bestDisp;
+        [loop]
+        for (int iter = 0; iter < 2; ++iter)
+        {
+            float2 clampedUV = saturate(estUV);
+            float d = SampleSmoothBilateralDepth(clampedUV, depthDownscaleRatio, nearP, farP);
+            bool isNearHud = (IsReversedZ != 0) ? (d >= 0.9995f) : (d <= 0.0001f);
+            bool isFarSky  = (IsReversedZ != 0) ? (d <= 0.0001f) : (d >= 0.9995f);
+
+            float z;
+            float dispTarget;
+            if (isFarSky)
+            {
+                z = farP;
+                dispTarget = 0.0f;
+            }
+            else if (isNearHud)
+            {
+                z = hudDist;
+                dispTarget = min(effectiveHalfIpd / hudDist, 0.04f);
+            }
+            else
+            {
+                z = LinearizeDepthMeters(d, IsReversedZ, nearP, farP);
+                float zSoft = sqrt(z * z + zSoftPad * zSoftPad);
+                dispTarget = min(effectiveHalfIpd / zSoft, maxShiftTan);
+            }
+
+            float deltaT = clamp(dispTarget - curShiftT, -stepT, stepT);
+            curShiftT = clamp(curShiftT + deltaT * ((iter == 0) ? 0.75f : 0.65f), 0.0f, maxShiftTan);
+            estUV = RayToGameUV(float2(eyeRay.x + eyeSign * curShiftT, eyeRay.y), effTanX, effTanY);
+            finalDepthRaw = d;
+            finalZ = z;
+            lastDispTarget = dispTarget;
+            if (abs(dispTarget - curShiftT) < stepT * 0.25f)
+            {
+                break;
+            }
+        }
+
+        // Verify final estUV genuinely projects to eyeRay.x; reject false ghost hits near thin silhouettes
+        if (abs(lastDispTarget - curShiftT) > stepT * 1.10f)
+        {
+            foundValid = false;
+            curShiftT = deepestBgShiftT;
+            estUV = RayToGameUV(float2(eyeRay.x + eyeSign * curShiftT, eyeRay.y), effTanX, effTanY);
+            finalDepthRaw = deepestBgDepth;
+            finalZ = deepestBgZ;
+        }
+    }
+
     bool finalIsHud = (IsReversedZ != 0) ? (finalDepthRaw >= 0.9995f) : (finalDepthRaw <= 0.0001f);
     if (finalIsHud && CurvedHudEnabled != 0)
     {
@@ -457,28 +802,47 @@ float4 ReprojectEye3D(
 
     if (estUV.x >= 0.0f && estUV.x <= 1.0f && estUV.y >= 0.0f && estUV.y <= 1.0f)
     {
-        outInBounds = true;
-        float4 col = GameColor.SampleLevel(LinearSampler, estUV, 0);
-        col.a = 1.0f;
+        // Only allow post-CAS sharpening on genuine valid 3D hits (never mix foreground into disoccluded fills)
+        outInBounds = foundValid;
 
-        // Disocclusion edge check: if a background ray landed on a much closer foreground occluder,
-        // synthesize the occluded edge from deeper neighboring background pixels.
-        if (!finalIsHud && finalZ < baseZ * 0.45f && baseZ < farP * 0.95f)
+        // Disocclusion background fill when no foreground-consistent epipolar match existed:
+        // Never emit a single frozen deepestBgShiftT sample (which causes horizontal stripes);
+        // always run background-side epipolar fill with anti-halo clearance.
+        if (!finalIsHud && !foundValid && finalZ < farP * 0.95f)
         {
-            col = InpaintDisocclusion(estUV, finalDepthRaw, col, Width, Height);
+            float4 fallbackCol = SampleGameColorCatmullRom5Tap(estUV);
+            fallbackCol.a = 1.0f;
+            if (depthDownscaleRatio <= 2.2f)
+            {
+                fallbackCol = InpaintDisocclusion(estUV, finalZ, fallbackCol, Width, Height, eyeSign, nearP, farP);
+            }
+            else if (depthDownscaleRatio <= 5.0f)
+            {
+                fallbackCol = InpaintDisocclusionCoarse(estUV, finalDepthRaw, fallbackCol, Width, eyeSign);
+            }
+            return fallbackCol;
         }
+
+        float4 col = SampleGameColorCatmullRom5Tap(estUV);
+        col.a = 1.0f;
         return col;
     }
 
     // If the unshifted ray was inside the frame but stereo shift stepped off the border,
-    // cleanly inpaint from the edge instead of introducing black vertical side-bars inside the screen.
+    // cleanly inpaint from the edge when depth resolution is adequate, else clamp smoothly.
     if (baseMonoUV.x >= 0.0f && baseMonoUV.x <= 1.0f && baseMonoUV.y >= 0.0f && baseMonoUV.y <= 1.0f)
     {
-        outInBounds = true;
+        outInBounds = false;
         float2 edgeUV = saturate(baseMonoUV);
-        float4 edgeFallback = GameColor.SampleLevel(LinearSampler, edgeUV, 0);
+        float4 edgeFallback = SampleGameColorCatmullRom5Tap(edgeUV);
         edgeFallback.a = 1.0f;
-        return InpaintDisocclusion(edgeUV, baseDepthRaw, edgeFallback, Width, Height);
+        if (depthDownscaleRatio <= 2.2f)
+        {
+            float edgeDepthRaw = GameDepth.SampleLevel(DEPTH_SAMPLER, edgeUV, 0).r;
+            float edgeZ = LinearizeDepthMeters(edgeDepthRaw, IsReversedZ, nearP, farP);
+            return InpaintDisocclusion(edgeUV, edgeZ, edgeFallback, Width, Height, eyeSign, nearP, farP);
+        }
+        return edgeFallback;
     }
 
     outInBounds = false;
@@ -524,7 +888,7 @@ float4 SampleFloatingMenuScreen(
 
     float dist = clamp(menuDist, 1.2f, 5.0f);
     float aspect = clamp(gameAspect, 0.5f, 3.5f);
-    float screenW = 2.8f * (dist / 2.0f);
+    float screenW = 2.45f * (dist / 2.35f);
     float screenH = screenW / aspect;
 
     // Natural curved cinema surface without sci-fi border outlines
@@ -549,68 +913,63 @@ float4 SampleFloatingMenuScreen(
     return float4(theaterVoid, 0.0f);
 }
 
-// Pure-transparent Stereo-3D Floating VR HUD & Curved Floating Translucent Pause/Settings Menu
-float3 CompositeTransparentVrHud(
-    float3 sceneRgb,
-    float2 eyeRay,
+#if !defined(VULKAN)
+float3 RotateHudRay(float3 d, float yawDelta, float pitchDelta)
+{
+    if (abs(pitchDelta) > 0.0001f)
+    {
+        float cp = cos(pitchDelta);
+        float sp = sin(pitchDelta);
+        float ny = d.y * cp - d.z * sp;
+        float nz = d.y * sp + d.z * cp;
+        d.y = ny;
+        d.z = nz;
+    }
+    if (abs(yawDelta) > 0.0001f)
+    {
+        float cy = cos(yawDelta);
+        float sy = sin(yawDelta);
+        float nx = d.x * cy + d.z * sy;
+        float nz = -d.x * sy + d.z * cy;
+        d.x = nx;
+        d.z = nz;
+    }
+    return d;
+}
+
+float2 ProjectCurvedVrPanelUv(
+    float3 d,
     float eyeSign,
     float halfIpd,
-    float fallbackAspect)
+    float uiAspect,
+    float dist,
+    float scale,
+    float curv,
+    float hOffsetM,
+    float vOffsetM)
 {
-#if defined(VULKAN)
-    return sceneRgb;
-#else
-    if (UiOverlayMode == 0u || FloatingHudOpacity <= 0.01f)
-        return sceneRgb;
-
-    float uiAspect = (UiOverlayAspect > 0.4f && UiOverlayAspect < 4.0f) ? UiOverlayAspect : fallbackAspect;
-    bool isCurvedMenu = (UiPanelCurvedMenu != 0u);
-
-    float3 d = float3(eyeRay.x, eyeRay.y, -1.0f);
-    if (isCurvedMenu)
-    {
-        sceneRgb *= 0.72f;
-        if (abs(MenuPitchDelta) > 0.0001f)
-        {
-            float cp = cos(MenuPitchDelta);
-            float sp = sin(MenuPitchDelta);
-            float ny = d.y * cp - d.z * sp;
-            float nz = d.y * sp + d.z * cp;
-            d.y = ny;
-            d.z = nz;
-        }
-        if (abs(MenuYawDelta) > 0.0001f)
-        {
-            float cy = cos(MenuYawDelta);
-            float sy = sin(MenuYawDelta);
-            float nx = d.x * cy + d.z * sy;
-            float nz = -d.x * sy + d.z * cy;
-            d.x = nx;
-            d.z = nz;
-        }
-        if (d.z >= -0.05f)
-            return sceneRgb;
-    }
-
-    float baseHudDist = (HudDistance >= 0.8f && HudDistance <= 4.0f) ? HudDistance : (isCurvedMenu ? 1.75f : 1.55f);
-    float hudDist = isCurvedMenu ? clamp(baseHudDist, 1.35f, 2.8f) : clamp(baseHudDist, 0.8f, 4.0f);
-    float rawScale = (FloatingHudScale >= 0.4f && FloatingHudScale <= 2.0f) ? FloatingHudScale : 1.0f;
-    float hudScale = isCurvedMenu ? clamp(rawScale, 0.70f, 1.35f) : clamp(rawScale, 0.50f, 1.50f);
-    float hudW = isCurvedMenu ? (2.85f * (hudDist / 1.75f) * hudScale) : (2.72f * (hudDist / 1.55f) * hudScale);
-    float hudH = hudW / uiAspect;
-
-    float curv = isCurvedMenu ? 0.28f : ((CurvedHudEnabled != 0u) ? clamp(HudCurvature, 0.0f, 0.42f) : 0.0f);
+    if (d.z >= -0.05f)
+        return float2(-1.0f, -1.0f);
+    float panelDist = clamp(dist, 0.8f, 4.0f);
+    float panelScale = clamp(scale, 0.40f, 1.80f);
+    float panelW = 2.72f * (panelDist / 1.55f) * panelScale;
+    float panelH = panelW / uiAspect;
     float raySlopeX = d.x / max(-d.z, 0.05f);
-    float zEff = hudDist * (1.0f - 0.16f * curv * clamp(raySlopeX * raySlopeX, 0.0f, 1.0f));
-
+    float zEff = panelDist * (1.0f - 0.16f * clamp(curv, 0.0f, 0.45f) * clamp(raySlopeX * raySlopeX, 0.0f, 1.0f));
     float t = -zEff / d.z;
-    float hitX = eyeSign * halfIpd + d.x * t;
-    float hitY = d.y * t;
-    float2 hudUv = float2(
-        0.5f + hitX / hudW,
-        0.5f - hitY / hudH);
+    float hitX = (eyeSign * halfIpd + d.x * t) - hOffsetM;
+    float hitY = (d.y * t) - vOffsetM;
+    return float2(0.5f + hitX / panelW, 0.5f - hitY / panelH);
+}
 
-    if (hudUv.x < 0.0f || hudUv.x > 1.0f || hudUv.y < 0.0f || hudUv.y > 1.0f)
+float3 ToneAndCompositeUiSample(
+    float3 sceneRgb,
+    float2 hudUv,
+    float opacityScale,
+    bool hardEdgeMask,
+    float regionMask)
+{
+    if (hudUv.x < 0.0f || hudUv.x > 1.0f || hudUv.y < 0.0f || hudUv.y > 1.0f || regionMask <= 0.001f)
         return sceneRgb;
 
     float4 uiSample = UiOverlay.SampleLevel(LinearSampler, hudUv, 0);
@@ -627,14 +986,136 @@ float3 CompositeTransparentVrHud(
         uiRgb = pow(max(uiRgb, 0.0f), 1.0f / 2.2f);
     }
 
-    float hudOp = isCurvedMenu ? lerp(0.96f, 1.0f, smoothstep(0.85f, 0.99f, uiSample.a)) : saturate(FloatingHudOpacity);
+    float brightCap = (HudBrightnessCap >= 0.25f && HudBrightnessCap <= 1.0f) ? HudBrightnessCap : 0.90f;
+    uiRgb *= brightCap;
+
     float edgeDist = min(min(hudUv.x, 1.0f - hudUv.x), min(hudUv.y, 1.0f - hudUv.y));
-    float borderWeight = isCurvedMenu
+    float borderWeight = hardEdgeMask
         ? smoothstep(0.0f, 0.008f, edgeDist)
         : lerp(1.0f, smoothstep(0.0f, 0.03f, edgeDist), smoothstep(0.65f, 0.35f, uiSample.a));
-    float effOp = hudOp * borderWeight;
+    float effOp = opacityScale * borderWeight * regionMask;
     float effA = saturate(uiSample.a * effOp);
     return saturate(sceneRgb * (1.0f - effA) + uiRgb * effOp);
+}
+#endif
+
+// Pure-transparent Stereo-3D Floating VR HUD & Curved Floating Translucent Pause/Settings Menu
+float3 CompositeTransparentVrHud(
+    float3 sceneRgb,
+    float2 eyeRay,
+    float eyeSign,
+    float halfIpd,
+    float fallbackAspect)
+{
+#if defined(VULKAN)
+    return sceneRgb;
+#else
+    if (UiOverlayMode == 0u || FloatingHudOpacity <= 0.01f)
+        return sceneRgb;
+
+    float uiAspect = (UiOverlayAspect > 0.4f && UiOverlayAspect < 4.0f) ? UiOverlayAspect : fallbackAspect;
+    bool isCurvedMenu = (UiPanelCurvedMenu != 0u);
+    float3 baseDir = float3(eyeRay.x, eyeRay.y, -1.0f);
+
+    if (HudPresentationMode == 2u)
+    {
+        float modalOp = saturate(ModalOpacity);
+        if (modalOp <= 0.01f)
+            return sceneRgb;
+        float3 modalDir = RotateHudRay(baseDir, HudYawDelta, HudPitchDelta);
+        float modalCurv = (CurvedHudEnabled != 0u) ? clamp(HudCurvature, 0.0f, 0.42f) : 0.0f;
+        float2 modalUv = ProjectCurvedVrPanelUv(
+            modalDir, eyeSign, halfIpd, uiAspect,
+            HudDistance, FloatingHudScale, modalCurv,
+            HudHorizontalOffset, HudVerticalOffset);
+        float3 dimmed = sceneRgb * lerp(1.0f, 0.65f, modalOp);
+        return ToneAndCompositeUiSample(dimmed, modalUv, modalOp, true, 1.0f);
+    }
+
+    if (HudPresentationMode == 1u && !isCurvedMenu)
+    {
+        float3 hudDir = RotateHudRay(baseDir, HudYawDelta, HudPitchDelta);
+        float baseCurv = (CurvedHudEnabled != 0u) ? clamp(HudCurvature, 0.0f, 0.42f) : 0.0f;
+
+        // 1. Peripheral Combat / Survival layer (excludes dedicated subtitle & objective bands to prevent duplicates)
+        float2 periphUv = ProjectCurvedVrPanelUv(
+            hudDir, eyeSign, halfIpd, uiAspect,
+            HudDistance, FloatingHudScale, baseCurv,
+            HudHorizontalOffset, HudVerticalOffset);
+        float3 outRgb = sceneRgb;
+        if (periphUv.x >= 0.0f && periphUv.x <= 1.0f && periphUv.y >= 0.0f && periphUv.y <= 1.0f)
+        {
+            float inSubX = smoothstep(0.16f, 0.20f, periphUv.x) * (1.0f - smoothstep(0.80f, 0.84f, periphUv.x));
+            float inSubY = smoothstep(0.74f, 0.78f, periphUv.y) * (1.0f - smoothstep(0.96f, 0.99f, periphUv.y));
+            float inObjX = smoothstep(0.62f, 0.66f, periphUv.x);
+            float inObjY = smoothstep(0.22f, 0.26f, periphUv.y) * (1.0f - smoothstep(0.64f, 0.68f, periphUv.y));
+            float regionMask = saturate(1.0f - max(inSubX * inSubY, inObjX * inObjY));
+            outRgb = ToneAndCompositeUiSample(outRgb, periphUv, saturate(FloatingHudOpacity), false, regionMask);
+        }
+
+        // 2. Compact right-peripheral objective & tutorial instruction panel
+        if (ObjectiveOpacity > 0.01f)
+        {
+            float2 objUv = ProjectCurvedVrPanelUv(
+                hudDir, eyeSign, halfIpd, uiAspect,
+                ObjectiveDistance, ObjectiveScale, baseCurv,
+                ObjectiveHorizontalOffset, ObjectiveVerticalOffset);
+            if (objUv.x >= 0.64f && objUv.x <= 1.0f && objUv.y >= 0.24f && objUv.y <= 0.66f)
+            {
+                float objMask = smoothstep(0.63f, 0.66f, objUv.x) *
+                                smoothstep(0.23f, 0.26f, objUv.y) *
+                                (1.0f - smoothstep(0.63f, 0.67f, objUv.y));
+                outRgb = ToneAndCompositeUiSample(outRgb, objUv, saturate(ObjectiveOpacity), false, objMask);
+            }
+        }
+
+        // 3. Curved dialogue subtitle panel anchored comfortably below primary sightline
+        if (SubtitleOpacity > 0.01f)
+        {
+            float3 subDir = RotateHudRay(baseDir, HudYawDelta, HudPitchDelta * 0.5f);
+            float subCurv = (CurvedHudEnabled != 0u) ? max(baseCurv, 0.24f) : 0.0f;
+            float2 subUv = ProjectCurvedVrPanelUv(
+                subDir, eyeSign, halfIpd, uiAspect,
+                SubtitleDistance, SubtitleScale, subCurv,
+                0.0f, SubtitleVerticalOffset);
+            if (subUv.x >= 0.18f && subUv.x <= 0.82f && subUv.y >= 0.76f && subUv.y <= 0.98f)
+            {
+                float subMask = smoothstep(0.17f, 0.20f, subUv.x) *
+                                (1.0f - smoothstep(0.80f, 0.83f, subUv.x)) *
+                                smoothstep(0.75f, 0.78f, subUv.y) *
+                                (1.0f - smoothstep(0.96f, 0.99f, subUv.y));
+                outRgb = ToneAndCompositeUiSample(outRgb, subUv, saturate(SubtitleOpacity), false, subMask);
+            }
+        }
+
+        return outRgb;
+    }
+
+    float3 d = baseDir;
+    if (isCurvedMenu)
+    {
+        sceneRgb *= 0.72f;
+        d = RotateHudRay(d, MenuYawDelta, MenuPitchDelta);
+        if (d.z >= -0.05f)
+            return sceneRgb;
+    }
+
+    float baseHudDist = (HudDistance >= 0.8f && HudDistance <= 4.0f) ? HudDistance : (isCurvedMenu ? 1.75f : 1.55f);
+    float hudDist = isCurvedMenu ? clamp(baseHudDist, 1.35f, 2.8f) : clamp(baseHudDist, 0.8f, 4.0f);
+    float rawScale = (FloatingHudScale >= 0.4f && FloatingHudScale <= 2.0f) ? FloatingHudScale : 1.0f;
+    float hudScale = isCurvedMenu ? clamp(rawScale, 0.70f, 1.35f) : clamp(rawScale, 0.50f, 1.50f);
+    float curv = isCurvedMenu ? 0.28f : ((CurvedHudEnabled != 0u) ? clamp(HudCurvature, 0.0f, 0.42f) : 0.0f);
+
+    float panelScaleFactor = isCurvedMenu ? (2.85f / 2.72f) * (1.55f / 1.75f) : 1.0f;
+    float2 hudUv = ProjectCurvedVrPanelUv(
+        d, eyeSign, halfIpd, uiAspect,
+        hudDist, hudScale * panelScaleFactor, curv, 0.0f, 0.0f);
+    if (hudUv.x < 0.0f || hudUv.x > 1.0f || hudUv.y < 0.0f || hudUv.y > 1.0f)
+        return sceneRgb;
+
+    float4 uiSample = UiOverlay.SampleLevel(LinearSampler, hudUv, 0);
+    float hudOp = isCurvedMenu ? lerp(0.96f, 1.0f, smoothstep(0.85f, 0.99f, uiSample.a)) : saturate(FloatingHudOpacity);
+    return ToneAndCompositeUiSample(sceneRgb, hudUv, hudOp, isCurvedMenu, 1.0f);
 #endif
 }
 
@@ -723,7 +1204,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     // Menu screens are always crisp, uncropped, and immune to runtime XrCompositionLayerQuad failures.
     if (menuW >= 0.50f)
     {
-        float menuDist = (TheaterDistance >= 1.2f && TheaterDistance <= 5.0f) ? TheaterDistance : 2.0f;
+        float menuDist = (TheaterDistance >= 1.2f && TheaterDistance <= 5.0f) ? TheaterDistance : 2.35f;
         float2 leftMenuRay  = EyeUvToTanRay(uv, LeftEyeFovTan,  gameTanX, gameTanY);
         float2 rightMenuRay = EyeUvToTanRay(uv, RightEyeFovTan, gameTanX, gameTanY);
 
@@ -742,6 +1223,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             leftRgb  = CompositeVrLaserPointer(leftRgb,  leftMenuRay,  -1.0f, halfIpd);
             rightRgb = CompositeVrLaserPointer(rightRgb, rightMenuRay, +1.0f, halfIpd);
         }
+        leftRgb  = ApplyOutputTpdfDither(leftRgb,  pixelPos, OutputDitherScale);
+        rightRgb = ApplyOutputTpdfDither(rightRgb, pixelPos, OutputDitherScale);
         OutLeftEye[pixelPos]  = float4(leftRgb,  1.0f);
         OutRightEye[pixelPos] = float4(rightRgb, 1.0f);
         return;
@@ -771,12 +1254,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (leftUV.x >= 0.0f && leftUV.x <= 1.0f && leftUV.y >= 0.0f && leftUV.y <= 1.0f)
         {
-            leftColor = GameColor.SampleLevel(LinearSampler, leftUV, 0);
+            leftColor = SampleGameColorCatmullRom5Tap(leftUV);
             leftColor.a = 1.0f;
         }
         if (rightUV.x >= 0.0f && rightUV.x <= 1.0f && rightUV.y >= 0.0f && rightUV.y <= 1.0f)
         {
-            rightColor = GameColor.SampleLevel(LinearSampler, rightUV, 0);
+            rightColor = SampleGameColorCatmullRom5Tap(rightUV);
             rightColor.a = 1.0f;
         }
 
@@ -807,6 +1290,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             rightColor.rgb = CompositeVrLaserPointer(rightColor.rgb, rightRay, +1.0f, halfIpd);
         }
 
+        leftColor.rgb  = ApplyOutputTpdfDither(leftColor.rgb,  pixelPos, OutputDitherScale);
+        rightColor.rgb = ApplyOutputTpdfDither(rightColor.rgb, pixelPos, OutputDitherScale);
         leftColor.a = 1.0f;
         rightColor.a = 1.0f;
 
@@ -834,15 +1319,24 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         sampleUV, RightEyeFovTan, +1.0f, gameTanX, gameTanY,
         effectiveHalfIpd, nearP, farP, rightFinalUV, rightInBounds);
 
-    // Apply neighborhood-clamped Contrast Adaptive Sharpening (0.65 intensity) at each eye's exact source UV
-    float2 texelSize = float2(1.0f / (float)Width, 1.0f / (float)Height);
-    if (leftInBounds)
+    // Apply neighborhood-clamped pre-compositor sharpen ONLY on genuine valid 3D hits
+    // (never on disocclusion fills) so details stay sharp with zero inter-eye haloing.
     {
-        leftColor.rgb = ApplyCasSharpening(GameColor, LinearSampler, saturate(leftFinalUV), texelSize, leftColor.rgb, 0.65f);
-    }
-    if (rightInBounds)
-    {
-        rightColor.rgb = ApplyCasSharpening(GameColor, LinearSampler, saturate(rightFinalUV), texelSize, rightColor.rgb, 0.65f);
+        float casColorW = (float)(ColorWidth > 0u ? ColorWidth : Width);
+        float casColorH = (float)(ColorHeight > 0u ? ColorHeight : Height);
+        float2 colorTexelSize = float2(1.0f / casColorW, 1.0f / casColorH);
+        float casDepthRatio = (DepthWidth > 0u && DepthHeight > 0u)
+            ? max(casColorW / (float)DepthWidth, casColorH / (float)DepthHeight)
+            : 1.0f;
+        float casStrength = (casDepthRatio > 1.35f) ? 0.35f : 0.45f;
+        if (leftInBounds)
+        {
+            leftColor.rgb = ApplyCasSharpening(GameColor, LinearSampler, saturate(leftFinalUV), colorTexelSize, leftColor.rgb, casStrength);
+        }
+        if (rightInBounds)
+        {
+            rightColor.rgb = ApplyCasSharpening(GameColor, LinearSampler, saturate(rightFinalUV), colorTexelSize, rightColor.rgb, casStrength);
+        }
     }
 
     // Apply perceptual filmic harmonization (pure 1:1 identity at default Contrast 1.0, Saturation 1.0, Brightness 1.0)
@@ -879,6 +1373,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
 
+    leftColor.rgb  = ApplyOutputTpdfDither(leftColor.rgb,  pixelPos, OutputDitherScale);
+    rightColor.rgb = ApplyOutputTpdfDither(rightColor.rgb, pixelPos, OutputDitherScale);
     leftColor.a = 1.0f;
     rightColor.a = 1.0f;
 

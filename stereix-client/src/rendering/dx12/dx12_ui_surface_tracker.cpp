@@ -439,7 +439,8 @@ public:
                 m_activeUiWidth = static_cast<uint32_t>(desc.Width);
                 m_activeUiHeight = desc.Height;
                 m_activeUiResFormat = desc.Format;
-                m_prevFrameRtToSrvHits = 0;
+                m_expectedRtToSrvHits = 1u;
+                m_highRtToSrvHitStreak = 0u;
             }
         }
         bool alreadyTracked = false;
@@ -588,7 +589,7 @@ public:
         // 2. On the FINAL RT->SRV transition of the frame, clear the game's UI RT to transparent (0,0,0,0)
         //    so the game's own composite pass leaves the full-res 3D backbuffer 100% HUD-free!
         if (m_suppressGameComposite && origClearRtv != nullptr &&
-            m_prevFrameRtToSrvHits > 0u && hitIdx >= m_prevFrameRtToSrvHits) {
+            hitIdx >= m_expectedRtToSrvHits) {
             if (!m_clearRtvHeap) {
                 D3D12_DESCRIPTOR_HEAP_DESC hd{};
                 hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -623,7 +624,17 @@ public:
         outState = {};
         std::lock_guard<std::mutex> capLock(m_captureMutex);
         if (m_curFrameRtToSrvHits > 0u) {
-            m_prevFrameRtToSrvHits = m_curFrameRtToSrvHits;
+            if (m_curFrameRtToSrvHits < m_expectedRtToSrvHits) {
+                m_expectedRtToSrvHits = (std::max)(1u, m_curFrameRtToSrvHits);
+                m_highRtToSrvHitStreak = 0u;
+            } else if (m_curFrameRtToSrvHits > m_expectedRtToSrvHits) {
+                if (++m_highRtToSrvHitStreak >= 8u) {
+                    m_expectedRtToSrvHits = (std::min)(4u, m_curFrameRtToSrvHits);
+                    m_highRtToSrvHitStreak = 0u;
+                }
+            } else {
+                m_highRtToSrvHitStreak = 0u;
+            }
         }
         outState.snapshotResource = m_snapshotTex.Get();
         outState.format = m_snapshotFormat;
@@ -632,12 +643,26 @@ public:
         outState.capturedThisFrame = m_capturedThisFrame;
         outState.clearedGameUiThisFrame = m_clearedGameUiThisFrame;
         outState.rtToSrvHitsThisFrame = m_curFrameRtToSrvHits;
-        outState.rtToSrvTargetCount = m_prevFrameRtToSrvHits;
+        outState.rtToSrvTargetCount = m_expectedRtToSrvHits;
 
         m_capturedThisFrame = false;
         m_clearedGameUiThisFrame = false;
         m_curFrameRtToSrvHits = 0u;
         return (outState.snapshotResource != nullptr && outState.capturedThisFrame);
+    }
+
+    void ResetPerFrameCounters() {
+        {
+            std::lock_guard<std::mutex> capLock(m_captureMutex);
+            m_capturedThisFrame = false;
+            m_clearedGameUiThisFrame = false;
+            m_curFrameRtToSrvHits = 0u;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_frameActivity.clear();
+            m_frameBindOrder = 0;
+        }
     }
 
     bool IsOwnedUiSnapshotResource(ID3D12Resource* res) {
@@ -733,7 +758,8 @@ private:
         m_capturedThisFrame = false;
         m_clearedGameUiThisFrame = false;
         m_curFrameRtToSrvHits = 0;
-        m_prevFrameRtToSrvHits = 0;
+        m_expectedRtToSrvHits = 1u;
+        m_highRtToSrvHitStreak = 0u;
     }
 
     FrameUiActivity& TouchActivityLocked(const RtvRecord& rec) {
@@ -790,7 +816,8 @@ private:
     bool m_capturedThisFrame = false;
     bool m_clearedGameUiThisFrame = false;
     uint32_t m_curFrameRtToSrvHits = 0;
-    uint32_t m_prevFrameRtToSrvHits = 0;
+    uint32_t m_expectedRtToSrvHits = 1u;
+    uint32_t m_highRtToSrvHitStreak = 0u;
 };
 
 UiSurfaceState g_uiSurfaceState;
@@ -859,6 +886,10 @@ bool IsOwnedUiSnapshotResource(ID3D12Resource* res) {
 
 void ReleaseOwnedGpuResources() {
     g_uiSurfaceState.ReleaseOwnedGpuResources();
+}
+
+void ResetPerFrameCounters() {
+    g_uiSurfaceState.ResetPerFrameCounters();
 }
 
 bool ConsumeFrameUiSurface(

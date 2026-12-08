@@ -12,6 +12,9 @@ namespace DX11Hook {
 
     // Invalidates cached swapchain probe states on swapchain recreation
     void InvalidateCachedSwapchain();
+
+    // Safely releases coordinator/backend swapchain and backbuffer references (SEH-isolated)
+    void ReleaseCoordinatorGraphicsResources();
 }
 
 } // namespace vrinject

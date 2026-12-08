@@ -14,6 +14,8 @@
 #include "rendering/dx12/dx12_gpu_profiler.h"
 #include "rendering/dx12/dx12_upscaler_observer.h"
 #include "rendering/dx12/dx12_osr_reconstructor.h"
+#include "vr/hud_layer_controller.h"
+#include "vr/vr_hud_presentation_manager.h"
 
 namespace vrinject {
 
@@ -95,6 +97,9 @@ private:
     ID3D12Resource* m_oxrHudDest = nullptr;
     bool m_lastDepthVerifiedForStereo = false;
     bool m_lastOsrExecuted = false;
+    uint64_t m_lastPoseAgeFrames = 0;
+    bool m_lastPoseLedgerPaired = false;
+    bool m_lastStereoExecuted = false;
     float m_menuModeWeight = 0.0f;
     bool m_menuWeightPrepared = false;
     bool m_manualMenuPeek = false;
@@ -106,6 +111,10 @@ private:
     uint32_t m_stereoLostStreak = 0;
     uint32_t m_stereoReadyStreak = 0;
     bool m_stereoLostLatched = true;
+    bool m_osrVramAllowed = true;
+    uint32_t m_osrVramHighStreak = 0;
+    uint32_t m_osrVramLowStreak = 0;
+    uint32_t m_osrIdleFrames = 0;
     uint32_t m_uiMenuHighStreak = 0;
     uint32_t m_uiMenuLowStreak = 0;
     uint32_t m_uiMissingStreak = 0;
@@ -135,6 +144,22 @@ private:
     long m_lastCursorX = -1;
     long m_lastCursorY = -1;
     uint32_t m_cursorMoveFrames = 0;
+    uint32_t m_handUntrackedFrames = 0;
+    float m_lastTrackedLaserOrig[3] = { 0.16f, -0.24f, -0.35f };
+    float m_lastTrackedLaserDir[3] = { 0.0f, 0.0f, -1.0f };
+    bool m_hasLastTrackedLaser = false;
+    uint32_t m_leftHandUntrackedFrames = 0;
+    float m_lastTrackedLeftLaserOrig[3] = { -0.16f, -0.24f, -0.35f };
+    float m_lastTrackedLeftLaserDir[3] = { 0.0f, 0.0f, -1.0f };
+    bool m_hasLastTrackedLeftLaser = false;
+    MenuHandBeams m_menuHandBeams{};
+
+    VrHudPresentationManager m_hudPresentation;
+    HudLayerController m_oxrFallbackHudController;
+    VrHudShaderParams m_activeHudShaderParams{};
+    VrHudFrameOutput m_lastHudOutput{};
+    HudGameplayContext m_lastLoggedHudContext = HudGameplayContext::Exploration;
+    uint32_t m_lastLoggedHudMode = 0;
 };
 
 } // namespace vrinject

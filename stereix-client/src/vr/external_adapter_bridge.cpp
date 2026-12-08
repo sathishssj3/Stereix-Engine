@@ -1,5 +1,6 @@
 #include "vr/external_adapter_bridge.h"
 #include "core/logger.h"
+#include <atomic>
 #include <cstring>
 
 namespace vrinject {
@@ -103,6 +104,7 @@ int ExternalAdapterBridge::OnFrameUpdateImpl(const StereixAdapterFrameInput* inp
     if (!input || !output || !m_shared || !m_connected) return 0;
 
     m_shared->frameInput = *input;
+    std::atomic_thread_fence(std::memory_order_release);
     m_shared->hostHeartbeat = static_cast<uint32_t>(input->frameIndex);
 
     const uint32_t hb = m_shared->pluginHeartbeat;
