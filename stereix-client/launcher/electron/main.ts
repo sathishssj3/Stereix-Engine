@@ -238,6 +238,8 @@ app.whenReady().then(() => {
   protocol.handle('nexvr', handleAppAsset);
 
   createWindow();
+  registerSupervisorIpcHandlers();
+  recoverLeftoverSessionOnStartup().catch(() => {});
 
   // Background check for instant engine hotfix on startup
   setTimeout(() => {
@@ -264,6 +266,7 @@ import { flushAndStopLogsOnShutdown } from './injectionManager';
 import './diagnosticsManager';
 import './systemDoctor';
 import './aiProfileService';
+import { registerSupervisorIpcHandlers, recoverLeftoverSessionOnStartup } from './supervisor';
 import { checkForEngineHotfix } from './updateManager';
 
 // Native Window Controls Handler

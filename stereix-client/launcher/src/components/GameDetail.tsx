@@ -1,7 +1,7 @@
 import { SettingsPanel } from './SettingsPanel';
 import { SessionLog } from './SessionLog';
 
-export function GameDetail({ game, config, onConfigChange, logLines, onRemoveGame, onUninstallMod }: any) {
+export function GameDetail({ game, config, onConfigChange, logLines, onRemoveGame, onUninstallMod, safeModeStatus, onResetSafeMode }: any) {
   const apiColors: Record<string, string> = {
     DX11: 'var(--ag-accent)',
     DX12: 'var(--ag-accent-success)',
@@ -166,6 +166,49 @@ export function GameDetail({ game, config, onConfigChange, logLines, onRemoveGam
                 Injection is locked to preserve online account safety and prevent multiplayer bans.
               </div>
             </div>
+          </div>
+        )}
+
+        {/* 2-Strike Crash Safe Mode Banner (M2.3) */}
+        {safeModeStatus?.safeModeActive && (
+          <div style={{
+            marginTop: 14,
+            padding: '14px 18px',
+            borderRadius: 6,
+            background: '#171106',
+            border: '1px solid #5E4312',
+            borderLeft: '3px solid var(--ag-accent-warn)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 14,
+            flexWrap: 'wrap'
+          }}>
+            <div style={{ flex: 1, minWidth: 260 }}>
+              <div style={{ color: 'var(--ag-accent-warn)', fontWeight: 700, fontSize: 12.5, fontFamily: 'var(--ag-font-display)', letterSpacing: '0.05em' }}>
+                SAFE MODE ACTIVE // {safeModeStatus.maxStrikeCount} STRIKE CRASH GUARD
+              </div>
+              <div style={{ color: '#C9BFB0', fontSize: 11.5, marginTop: 3, fontFamily: 'var(--ag-font-ui)' }}>
+                {safeModeStatus.safeModeReason || 'Stereo is temporarily locked to T3/T4 OSR with Layer 2, AI inpainting, and hand interaction disabled. Auto-resets after a game patch or 3 clean sessions.'}
+              </div>
+            </div>
+            {onResetSafeMode && (
+              <button
+                onClick={onResetSafeMode}
+                className="btn-outline-laser"
+                style={{
+                  padding: '8px 16px',
+                  fontSize: 10.5,
+                  color: '#F5C469',
+                  borderColor: 'rgba(245, 196, 105, 0.45)',
+                  background: 'rgba(245, 196, 105, 0.08)',
+                  fontWeight: 700,
+                  letterSpacing: '0.06em',
+                }}
+              >
+                RESET STRIKES & RE-ENABLE
+              </button>
+            )}
           </div>
         )}
       </div>

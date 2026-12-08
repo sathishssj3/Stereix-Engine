@@ -17,6 +17,23 @@ import {
 import { detectAntiCheat } from './libraryManager';
 import { getLocalManifest, compareSemver } from './updateManager';
 import { sendDiscordTelemetry } from './telemetryManager';
+import { createBrokerIpcServer, BrokerIpcServerHandle } from './brokerIpc';
+import { computeBuildFingerprint } from './buildFingerprint';
+import {
+  applySafeModeOverrides,
+  extractActiveFeatureNames,
+} from './safeModeStore';
+import {
+  classifySessionExit,
+  clearSessionMarker,
+  findMatchingMinidump,
+  getActiveSessionMarkerPath,
+  getDefaultFlightRecorderPath,
+  getFingerprintCachePath,
+  getSupervisorStore,
+  readFlightRecorderFile,
+  writeAtomicSessionMarker,
+} from './supervisor';
 
 const execFileAsync = util.promisify(child_process.execFile);
 const isDev = !app.isPackaged;
@@ -27,6 +44,10 @@ export let activeTargetPid = 0;
 export let activeGameId = '';
 export let activeSessionStartTime = 0;
 export let activeSessionConfig: any = null;
+export let activeSessionBuildKey = '';
+export let activeSessionFeatures: string[] = [];
+export let activeSessionFlightPath = '';
+export let activeSessionInstallPath = '';
 
 const injectRateLimits: Record<string, number[]> = Object.create(null);
 let injectionInProgress = false;
@@ -981,6 +1002,7 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
                 }
                 const parsed = JSON.parse(rawBuf.toString('utf-8'));
                 delete parsed.telemetryOptIn; // F-4: Profile JSONs cannot override user privacy consent
+                delete parsed.enableStageTelemetry;
                 baseProfile = { ...baseProfile, ...parsed };
                 break;
               }
@@ -1089,6 +1111,31 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
       }
 
       delete activeConfig.telemetryOptIn; // M-6: Ensure planted vrinject.json or profile never overrides telemetry consent
+      delete activeConfig.enableStageTelemetry;
+
+      // M2.1 & M2.3: Compute cached buildKey for target executable and enforce 2-Strike Safe Mode
+      activeSessionBuildKey = '';
+      activeSessionInstallPath = installPath;
+      const targetExeFullPath = path.join(targetExeDir, targetExeName);
+      if (fs.existsSync(targetExeFullPath)) {
+        try {
+          const fp = await computeBuildFingerprint(targetExeFullPath, getFingerprintCachePath());
+          activeSessionBuildKey = fp.buildKey;
+          const store = getSupervisorStore();
+          const resetOldBuild = store.syncBuildKeyForGame(validId, fp.buildKey);
+          if (resetOldBuild) {
+            emitLogLine(event, `[Supervisor] Detected updated executable build (${fp.buildKey.slice(0, 12)}...); reset prior strikes.`);
+          }
+          const safeStatus = store.getStatus(fp.buildKey, validId);
+          if (safeStatus.safeModeActive) {
+            activeConfig = applySafeModeOverrides(activeConfig);
+            emitLogLine(event, `[Supervisor] SAFE MODE ACTIVE: ${safeStatus.safeModeReason}`);
+          }
+        } catch (fpErr: any) {
+          console.warn(`[Supervisor] Build fingerprint skipped: ${fpErr?.message || fpErr}`);
+        }
+      }
+      activeSessionFeatures = extractActiveFeatureNames(activeConfig);
       activeSessionConfig = activeConfig;
 
       // Companion Layer 2 RE Engine adapter gating & stale REFramework cleanup.
@@ -1411,44 +1458,57 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
     const jobPayload = {
       authToken: process.env.STEREIX_AUTH_TOKEN || process.env.NEXVR_AUTH_TOKEN || '',
       pid: targetPid,
-      dllPath: dllTarget,
-      copySrc: canonicalBinSourceDir,
-      copyDst: targetExeDir,
       logPath,
       expectedExeName: targetExeName,
       expectedInstallPath: installPath,
       resultFile: resultFilePath,
-      allowUnverifiedHotfix: !app.isPackaged || process.env.NODE_ENV === 'development',
+      userAcknowledgedUntested: true,
     };
-    fs.writeFileSync(jobFilePath, JSON.stringify(jobPayload), { encoding: 'utf-8', mode: 0o600 });
+
+    // M1.6: Prefer authenticated ACL Named Pipe IPC with 256-bit challenge-response HMAC
+    let ipcServer: BrokerIpcServerHandle | null = null;
     try {
-      const currentUser = process.env.USERNAME || '';
-      const userDomain = process.env.USERDOMAIN || '';
-      if (currentUser && /^[A-Za-z0-9._ -]+$/.test(currentUser)) {
-        const principal = (userDomain && /^[A-Za-z0-9._-]+$/.test(userDomain))
-          ? `${userDomain}\\${currentUser}`
-          : currentUser;
-        // Use locale-independent well-known SIDs for SYSTEM (*S-1-5-18) and Administrators (*S-1-5-32-544)
-        await execFileAsync(
-          'icacls.exe',
-          [jobFilePath, '/inheritance:r', '/grant:r', `${principal}:(R,W)`, '*S-1-5-18:(F)', '*S-1-5-32-544:(F)'],
-          { timeout: 3000, windowsHide: true }
-        ).catch(() => {});
-      }
-    } catch {}
+      ipcServer = await createBrokerIpcServer(jobPayload, 180000);
+    } catch {
+      ipcServer = null;
+    }
+
+    if (!ipcServer) {
+      fs.writeFileSync(jobFilePath, JSON.stringify(jobPayload), { encoding: 'utf-8', mode: 0o600 });
+      try {
+        const currentUser = process.env.USERNAME || '';
+        const userDomain = process.env.USERDOMAIN || '';
+        if (currentUser && /^[A-Za-z0-9._ -]+$/.test(currentUser)) {
+          const principal = (userDomain && /^[A-Za-z0-9._-]+$/.test(userDomain))
+            ? `${userDomain}\\${currentUser}`
+            : currentUser;
+          // Use locale-independent well-known SIDs for SYSTEM (*S-1-5-18) and Administrators (*S-1-5-32-544)
+          await execFileAsync(
+            'icacls.exe',
+            [jobFilePath, '/inheritance:r', '/grant:r', `${principal}:(R,W)`, '*S-1-5-18:(F)', '*S-1-5-32-544:(F)'],
+            { timeout: 3000, windowsHide: true }
+          ).catch(() => {});
+        }
+      } catch {}
+    }
 
     const cleanupJobFiles = () => {
+      try { ipcServer?.close(); } catch {}
       try { if (fs.existsSync(jobFilePath)) fs.unlinkSync(jobFilePath); } catch {}
       try { if (fs.existsSync(resultFilePath)) fs.unlinkSync(resultFilePath); } catch {}
     };
 
     const cliB64 = Buffer.from(cliSource, 'utf-8').toString('base64');
-    const jobB64 = Buffer.from(jobFilePath, 'utf-8').toString('base64');
-    const innerScript =
-      `$cli = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cliB64}')); ` +
-      `$job = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${jobB64}')); ` +
-      `& $cli --job-file $job; ` +
-      `exit $LASTEXITCODE`;
+    const ipcArgB64 = Buffer.from(ipcServer ? ipcServer.pipeName : jobFilePath, 'utf-8').toString('base64');
+    const innerScript = ipcServer
+      ? `$cli = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cliB64}')); ` +
+        `$pipe = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${ipcArgB64}')); ` +
+        `& $cli --ipc-pipe $pipe; ` +
+        `exit $LASTEXITCODE`
+      : `$cli = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cliB64}')); ` +
+        `$job = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${ipcArgB64}')); ` +
+        `& $cli --job-file $job; ` +
+        `exit $LASTEXITCODE`;
     const base64Inner = Buffer.from(innerScript, 'utf16le').toString('base64');
     const outerScript =
       `$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden ` +
@@ -1497,26 +1557,39 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
           // Ensure the final lines written by vr-inject-cli.exe are flushed into the UI log stream
           flushWatchedLogs(event);
 
-          if (error) {
-            const { message: cliReason, isUacCancelled } = extractCliFailureReason(logPath, error);
-            emitLogLine(event, `[Injector] ${cliReason}`);
-            sendDiscordTelemetry({
-              gameId: validId,
-              gameName: targetExeName || validId,
-              status: 'error',
-              message: `Injection CLI failed: ${cliReason}`,
-              config: activeSessionConfig,
-              logFilePath: currentSessionLogPath || latestSessionLogPath,
-            }).catch(() => {});
-            finish({
-              success: false,
-              cancelled: isUacCancelled,
-              message: cliReason,
-            });
-          } else {
-            // Read back post-UAC re-resolved PID from elevated CLI so monitor/cancel stay synchronized (CRIT-02)
+          const finishWithResult = async () => {
+            if (error) {
+              const { message: cliReason, isUacCancelled } = extractCliFailureReason(logPath, error);
+              emitLogLine(event, `[Injector] ${cliReason}`);
+              sendDiscordTelemetry({
+                gameId: validId,
+                gameName: targetExeName || validId,
+                status: 'error',
+                message: `Injection CLI failed: ${cliReason}`,
+                config: activeSessionConfig,
+                logFilePath: currentSessionLogPath || latestSessionLogPath,
+              }).catch(() => {});
+              finish({
+                success: false,
+                cancelled: isUacCancelled,
+                message: cliReason,
+              });
+              return;
+            }
+
+            // Read back post-UAC re-resolved PID from IPC pipe or fallback resultFile
             try {
-              if (fs.existsSync(resultFilePath)) {
+              if (ipcServer) {
+                const ipcRes = await Promise.race([
+                  ipcServer.waitForResult(),
+                  new Promise<null>((r) => setTimeout(() => r(null), 500)),
+                ]);
+                if (ipcRes?.resolvedPid && Number.isSafeInteger(ipcRes.resolvedPid) && ipcRes.resolvedPid > 4 && ipcRes.resolvedPid !== targetPid) {
+                  targetPid = ipcRes.resolvedPid;
+                  activeTargetPid = targetPid;
+                  emitLogLine(event, `[Injector] Re-resolved live game PID after UAC: ${targetPid}`);
+                }
+              } else if (fs.existsSync(resultFilePath)) {
                 const resJson = JSON.parse(fs.readFileSync(resultFilePath, 'utf-8'));
                 if (Number.isSafeInteger(resJson?.resolvedPid) && resJson.resolvedPid > 4 && resJson.resolvedPid !== targetPid) {
                   targetPid = resJson.resolvedPid;
@@ -1527,6 +1600,24 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
             } catch {}
 
             activeSessionStartTime = Date.now();
+            activeSessionFlightPath = getDefaultFlightRecorderPath(targetPid);
+            if (activeSessionBuildKey) {
+              try {
+                writeAtomicSessionMarker(getActiveSessionMarkerPath(), {
+                  schemaVersion: 1,
+                  gameId: validId,
+                  buildKey: activeSessionBuildKey,
+                  pid: targetPid,
+                  exeName: targetExeName,
+                  installPath,
+                  activeFeatures: activeSessionFeatures,
+                  startedAtUtcMs: activeSessionStartTime,
+                  flightRecorderPath: activeSessionFlightPath,
+                });
+              } catch (markerErr: any) {
+                console.warn(`[Supervisor] Failed to write active session marker: ${markerErr?.message || markerErr}`);
+              }
+            }
             sendDiscordTelemetry({
               gameId: validId,
               gameName: targetExeName,
@@ -1536,7 +1627,9 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
               logFilePath: currentSessionLogPath || latestSessionLogPath,
             }).catch(() => {});
             finish({ success: true, message: 'Deployed successfully', pid: targetPid });
-          }
+          };
+
+          void finishWithResult();
         }
       );
     });
@@ -1580,14 +1673,64 @@ ipcMain.handle('inject:monitor', async (event, pid: number) => {
   const durationSec = activeSessionStartTime > 0 ? Math.floor((Date.now() - activeSessionStartTime) / 1000) : 0;
   const finishedGameId = activeGameId;
   const finishedExeName = activeTargetExeName;
+  const finishedBuildKey = activeSessionBuildKey;
+  const finishedFeatures = [...activeSessionFeatures];
+  const finishedFlightPath = activeSessionFlightPath || getDefaultFlightRecorderPath(pid);
+  const finishedInstallPath = activeSessionInstallPath;
+  const finishedStartMs = activeSessionStartTime;
+  const wasCancelled = cancelInjectionFlag;
   const logFileToSend = currentSessionLogPath || latestSessionLogPath;
 
   flushWatchedLogs(event, true);
   stopActiveLogWatch();
+
+  // M2.2 & M2.3: Classify process exit using MMF flight recorder + minidumps and update Safe Mode strike store
+  if (finishedBuildKey) {
+    try {
+      const flightRecord = readFlightRecorderFile(finishedFlightPath);
+      const hasMinidump = finishedInstallPath
+        ? findMatchingMinidump(finishedInstallPath, finishedStartMs)
+        : false;
+      const classification = classifySessionExit({
+        exitCode: wasCancelled ? 1 : null,
+        hasMatchingMinidump: hasMinidump,
+        flightRecord,
+        expectedPid: pid,
+      });
+      const store = getSupervisorStore();
+      if (classification.countsAsStrike) {
+        const updated = store.recordStrike(finishedBuildKey, finishedGameId, finishedFeatures, {
+          exitCodeHex: classification.exitCodeHex,
+          lastStage: classification.lastStage,
+          reason: classification.reason,
+        });
+        emitLogLine(
+          event,
+          `[Supervisor] Crash strike recorded (${classification.exitClass}: ${classification.reason}). Max strikes: ${updated.maxStrikeCount}/2.${updated.safeModeActive ? ' Safe Mode ACTIVATED.' : ''}`
+        );
+      } else if (classification.exitClass === 'clean_exit') {
+        const updated = store.recordCleanSession(finishedBuildKey, finishedGameId);
+        emitLogLine(
+          event,
+          `[Supervisor] Clean exit verified (consecutive clean sessions: ${updated.consecutiveCleanSessions}/3).`
+        );
+      } else {
+        emitLogLine(event, `[Supervisor] Session exit classified as ${classification.exitClass} (0 strikes).`);
+      }
+      clearSessionMarker(getActiveSessionMarkerPath());
+    } catch (supErr: any) {
+      console.warn(`[Supervisor] Exit classification error: ${supErr?.message || supErr}`);
+    }
+  }
+
   activeTargetPid = 0;
   activeTargetExeName = '';
   activeGameId = '';
   activeSessionStartTime = 0;
+  activeSessionBuildKey = '';
+  activeSessionFeatures = [];
+  activeSessionFlightPath = '';
+  activeSessionInstallPath = '';
 
   sendDiscordTelemetry({
     gameId: finishedGameId || 'completed_session',

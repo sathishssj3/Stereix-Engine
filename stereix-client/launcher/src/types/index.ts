@@ -20,6 +20,8 @@ export interface UpdateStatus {
   hasUpdate: boolean;
   updated: boolean;
   version: string;
+  previousVersion?: string | null;
+  canRollback?: boolean;
   changelog?: string;
   features?: string[];
   fixes?: string[];
@@ -57,12 +59,49 @@ export interface VRConfig {
   hudOpacity?:             number;
   hudYawDeadzoneDeg?:      number;
   autoTheaterMode?:        boolean;
+  vrRenderWidth?:            number;
+  vrRenderHeight?:           number;
+  blockAltEnterFullscreen?:  boolean;
+  fppHeadBobScale?:          number;
+  autoDisableHostilePostFx?: boolean;
+  sharpenStrength?:          number;
+  enableHandInteraction?:                   boolean;
+  handInteractionControllerFallback?:       boolean;
+  handInteractionAllowInputActivateFallback?: boolean;
+  fallbackToOriginalHud?:      boolean;
+  peripheralHudAdaptation?:    boolean;
+  hudVerticalOffset?:          number;
+  hudHorizontalOffset?:        number;
+  hudBrightnessCap?:           number;
+  hudFadeInSec?:               number;
+  hudFadeOutSec?:              number;
+  combatHudEnabled?:           boolean;
+  survivalHudEnabled?:         boolean;
+  currencyHudEnabled?:         boolean;
+  subtitlesEnabled?:           boolean;
+  subtitleDistance?:           number;
+  subtitleScale?:              number;
+  subtitleVerticalOffset?:     number;
+  subtitleCurvature?:          number;
+  subtitlePersistenceSec?:     number;
+  objectivesEnabled?:          boolean;
+  objectiveDistance?:          number;
+  objectiveScale?:             number;
+  objectiveHorizontalOffset?:  number;
+  objectiveVerticalOffset?:    number;
+  objectivePersistenceSec?:    number;
+  tutorialModalEnabled?:       boolean;
+  tutorialModalDistance?:      number;
+  tutorialModalScale?:         number;
+  tutorialModalVerticalOffset?: number;
+  tutorialModalCurvature?:     number;
   seatedMode?:                    boolean;
   enableDredDiagnostics?:         boolean;
   enableLayer2Adapter?:           boolean;
   allowSyntheticFppViewmodel?:    boolean;
   thirdPersonObstructionCleared?: boolean;
   readOnlyCameraDiscovery?:       boolean;
+  enableStageTelemetry?:          boolean;
   aiNotes?:                       string;
 }
 
@@ -110,5 +149,40 @@ export interface AIProfileResponse {
   profile: VRConfig & { id: string; name: string; aiNotes?: string };
   source: 'local_ai' | 'cloud' | 'local_fallback';
   reasoning?: string;
+}
+
+export interface SafeModeSummary {
+  buildKey: string;
+  gameId: string;
+  safeModeActive: boolean;
+  safeModeReason: string;
+  maxStrikeCount: number;
+  strikesByFeature: Record<string, number>;
+  consecutiveCleanSessions: number;
+  recoveredFromCorruption?: boolean;
+}
+
+export interface OpenXrApiLayerInfo {
+  name: string;
+  apiVersion: string;
+  implementationVersion: string;
+  enabled: boolean;
+  layerType: 'Implicit' | 'Explicit';
+  manifestBasename: string;
+}
+
+export interface OpenXrProbeReport {
+  schemaVersion: number;
+  probedAtUtc: string;
+  activeRuntimeSource: 'XR_RUNTIME_JSON' | 'Registry' | 'None';
+  runtimeManifestBasename: string;
+  runtime: {
+    fileFormatVersion: string;
+    runtimeName: string;
+    libraryBasename: string;
+    vendor: 'Oculus' | 'SteamVR' | 'VirtualDesktop' | 'WMR' | 'MetaSimulator' | 'Other' | 'Unknown';
+  };
+  apiLayers: OpenXrApiLayerInfo[];
+  warnings: string[];
 }
 

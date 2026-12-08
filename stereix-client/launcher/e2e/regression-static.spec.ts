@@ -265,11 +265,14 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
     expect(vkHook).toContain('__try {');
     expect(vkHook).toContain('__except (EXCEPTION_EXECUTE_HANDLER)');
 
-    // 2. Anti-Cheat tripwire detects EAC, BattlEye, and Vanguard
-    expect(mainInjector).toContain('strict_ac_blocklist');
-    expect(mainInjector).toContain('"easyanticheat.exe"');
-    expect(mainInjector).toContain('"beservice.exe"');
-    expect(mainInjector).toContain('"vgc.exe"');
+    // 2. Anti-Cheat tripwire uses SHA-256 verified policy bundle + LaunchGate covering EAC, BattlEye, and Vanguard
+    const acPolicy = readRepoFile('policy', 'anticheat_signatures.json');
+    expect(mainInjector).toContain('LoadPolicyBundleFromDirectory');
+    expect(mainInjector).toContain('EvaluateLaunchGate');
+    expect(mainInjector).toContain('EXPECTED_POLICY_AC_HASH');
+    expect(acPolicy).toContain('"easyanticheat.exe"');
+    expect(acPolicy).toContain('"beservice.exe"');
+    expect(acPolicy).toContain('"vgc.exe"');
 
     // 3. Dynamic custom profiles support
     expect(configMgr).toContain("'custom_profiles'");
@@ -488,8 +491,14 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
       }
     }
 
-    // CRIT-01 / CRIT-02: Elevated injector uses --job-file (no single-quote path interpolation or command-line auth tokens)
+    // CRIT-01 / CRIT-02 / M1.6: Authenticated ACL Named Pipe IPC + Release --job-file fallback + caller trust
+    const ipcChannelCpp = readRepoFile('src', 'injector', 'ipc_channel.cpp');
+    const brokerIpcTs = readRepoFile('launcher', 'electron', 'brokerIpc.ts');
+    expect(injectionMgr).toContain('--ipc-pipe');
     expect(injectionMgr).toContain('--job-file');
+    expect(brokerIpcTs).toContain('stereix_broker_');
+    expect(ipcChannelCpp).toContain('GetNamedPipeServerProcessId');
+    expect(ipcChannelCpp).toContain('WinVerifyTrust');
     expect(injectionMgr).not.toContain("str.replace(/'/g");
     expect(diagnosticsMgr).not.toContain("replace(/'/g");
     expect(injectorMain).toContain('ValidateAuthToken');
@@ -793,6 +802,291 @@ test.describe('Cross-game isolation and profile safety regression tests', () => 
     expect(trackerCpp).toContain('IsLikely2dUiOrthoTransform');
     expect(trackerCpp).toContain('[RAM-CAND-DIAG]');
     expect(dsAdapterCpp).toContain('[L2-CAM-RO-DIAG]');
+  });
+
+  test('Phase B3 DX12 CBV forwarding and R1-R4 lock stabilization invariants', () => {
+    const clientRoot = path.resolve(__dirname, '../..');
+    const dx11HookCpp = fs.readFileSync(path.join(clientRoot, 'src/hooks/dx11_hook.cpp'), 'utf8');
+    const dx12HookH = fs.readFileSync(path.join(clientRoot, 'src/hooks/dx12_hook.h'), 'utf8');
+    const dx12HookCpp = fs.readFileSync(path.join(clientRoot, 'src/hooks/dx12_hook.cpp'), 'utf8');
+    const deltaTrackerCpp = fs.readFileSync(path.join(clientRoot, 'src/memory_scanner/camera_delta_tracker.cpp'), 'utf8');
+    const dsAdapterH = fs.readFileSync(path.join(clientRoot, 'src/vr/data_space_camera_adapter.h'), 'utf8');
+    const dsAdapterCpp = fs.readFileSync(path.join(clientRoot, 'src/vr/data_space_camera_adapter.cpp'), 'utf8');
+    const onimushaProfileRaw = fs.readFileSync(path.join(clientRoot, 'profiles/custom_1794136173946_onimushawots.json'), 'utf8');
+    const onimushaProfile = JSON.parse(onimushaProfileRaw);
+
+    expect(dx12HookH).toContain('void OnPresent(');
+    expect(dx12HookCpp).toContain('void OnPresent(');
+    expect(dx11HookCpp).toContain('DX12Hook::OnPresent(');
+
+    expect(deltaTrackerCpp).toContain('IsLandscapeWidescreenProjection');
+    expect(deltaTrackerCpp).toContain('hasNearbyWidescreenProj');
+
+    expect(dsAdapterH).toContain('handednessFromProj');
+    expect(dsAdapterCpp).toContain('handednessFromProj');
+
+    expect(onimushaProfile.rowMajorMatrices).toBe(true);
+    expect(onimushaProfile.readOnlyCameraDiscovery).toBe(true);
+    expect(onimushaProfile.comfortVignette).toBe(false);
+  });
+
+  test('Phase B4 comfort vignette default OFF, Map/Unmap auto-suspend, and ResizeBuffers SEH isolation', () => {
+    const configMgrH = readRepoFile('src', 'core', 'config_manager.h');
+    const configMgrCpp = readRepoFile('src', 'core', 'config_manager.cpp');
+    const dx12HookCpp = readRepoFile('src', 'hooks', 'dx12_hook.cpp');
+    const dx12BackendCpp = readRepoFile('src', 'rendering', 'dx12', 'dx12_graphics_backend.cpp');
+    const dx11HookCpp = readRepoFile('src', 'hooks', 'dx11_hook.cpp');
+
+    expect(configMgrH).toContain('comfortVignette = false;');
+    expect(configMgrCpp).toContain('j.value("comfortVignette", false)');
+    expect(dx12HookCpp).toContain('g_dx12MapScanSuspended');
+    expect(dx12HookCpp).toContain('Auto-suspending Map/Unmap CPU scan');
+    expect(dx12BackendCpp).toContain('SafeClearRendererResources');
+    expect(dx12BackendCpp).toContain('SafeClearResourceManagerRetained');
+    expect(dx11HookCpp).toContain('SafeReleaseCoordinatorGraphicsResources');
+  });
+
+  test('Phase C1 RE Engine Layer 2 First-Person bridge diagnostics, via.Camera fallback, and smooth anchor invariants', () => {
+    const reBridgeMath = readRepoFile('adapters', 'reengine', 'stereix_re_bridge_math.h');
+    const reBridgeCpp = readRepoFile('adapters', 'reengine', 'stereix_re_bridge.cpp');
+    const vrOrchCpp = readRepoFile('src', 'vr', 'vr_session_orchestrator.cpp');
+
+    expect(reBridgeMath).toContain('StabilizedAnchorState');
+    expect(reBridgeMath).toContain('UpdateStabilizedEyeAnchor');
+    expect(reBridgeMath).toContain('ComputeLookRotationQuat');
+    expect(reBridgeMath).toContain('cameraQuat');
+
+    expect(reBridgeCpp).toContain('g_state.sdk.resolved && g_state.sdk.collisionHooked');
+    expect(reBridgeCpp).toContain('ApplyViaCameraFallback');
+    expect(reBridgeCpp).toContain('set_Rotation');
+    expect(reBridgeCpp).toContain('UpdateCamera');
+    expect(reBridgeCpp).toContain('LogTypeMethodSample');
+
+    expect(vrOrchCpp).toContain('STEREIX_CAP_FIRST_PERSON_ATTACH');
+  });
+
+  test('Phase C1.2 world-space eye midpoint, cutscene/dialogue camera policy, and null-HMD mouse pitch invariants', () => {
+    const reBridgeMath = readRepoFile('adapters', 'reengine', 'stereix_re_bridge_math.h');
+    const reBridgeCpp = readRepoFile('adapters', 'reengine', 'stereix_re_bridge.cpp');
+    const vrOrchCpp = readRepoFile('src', 'vr', 'vr_session_orchestrator.cpp');
+
+    expect(reBridgeMath).toContain('ResolveWorldHeadPosition');
+    expect(reBridgeMath).toContain('EvaluateCameraScenePolicy');
+    expect(reBridgeMath).toContain('ShouldHideJointName');
+    expect(reBridgeMath).toContain('preserveGamePitch');
+
+    expect(reBridgeCpp).toContain('get_InGameCamera');
+    expect(reBridgeCpp).toContain('getActiveCameraType');
+    expect(reBridgeCpp).toContain('checkOverwriteCameraIsInGame');
+    expect(reBridgeCpp).toContain('get_WorldMatrix');
+
+    expect(vrOrchCpp).toContain('!extOrCustomAttached');
+  });
+
+  test('Phase C1.3 removes overwrite-layer gameplay block and enforces authoritative cutscene signals', () => {
+    const reBridgeMath = readRepoFile('adapters', 'reengine', 'stereix_re_bridge_math.h');
+    const reBridgeCpp = readRepoFile('adapters', 'reengine', 'stereix_re_bridge.cpp');
+
+    expect(reBridgeMath).toContain('IsCutsceneControllerTypeName');
+    expect(reBridgeMath).toContain('externalCutsceneOrMovieActive');
+    expect(reBridgeMath).not.toContain('cutscene_overwrite_layer');
+
+    expect(reBridgeCpp).toContain('IsCutsceneControllerTypeName');
+    expect(reBridgeCpp).toContain('externalCutsceneOrMovieActive');
+  });
+
+  test('Phase C1.4 main-thread-only via.Camera restore, spawn/FOV cutscene guards, and unscaled Head joint invariants', () => {
+    const reBridgeMath = readRepoFile('adapters', 'reengine', 'stereix_re_bridge_math.h');
+    const reBridgeCpp = readRepoFile('adapters', 'reengine', 'stereix_re_bridge.cpp');
+
+    expect(reBridgeMath).toContain('IsDefaultSpawnOriginPose');
+    expect(reBridgeMath).toContain('ShouldScaleJointWhenEyeTrackingActive');
+    expect(reBridgeMath).toContain('cam_type_uninitialized');
+    expect(reBridgeMath).toContain('cinematic_narrow_fov');
+
+    expect(reBridgeCpp).toContain('ShouldScaleJointWhenEyeTrackingActive');
+    expect(reBridgeCpp).toContain('pendingMainThreadRestore');
+    expect(reBridgeCpp).toContain('IsPhotographCameraActive');
+    expect(reBridgeCpp).toContain('FormatMethodSig');
+
+    const onPresentStart = reBridgeCpp.indexOf('void OnPresent()');
+    const cleanupStart = reBridgeCpp.indexOf('void CleanupOnDetach()');
+    expect(onPresentStart).toBeGreaterThan(-1);
+    expect(cleanupStart).toBeGreaterThan(onPresentStart);
+    const onPresentBody = reBridgeCpp.slice(onPresentStart, cleanupStart);
+    expect(onPresentBody).not.toContain('RestoreSavedViaCamera(ctx)');
+  });
+
+  test('Phase C1.5 native via.Camera::get_ViewMatrix MinHook override (zero camTf position writes) and origin guard', () => {
+    const reBridgeMath = readRepoFile('adapters', 'reengine', 'stereix_re_bridge_math.h');
+    const reBridgeCpp = readRepoFile('adapters', 'reengine', 'stereix_re_bridge.cpp');
+    const cmakeLists = readRepoFile('CMakeLists.txt');
+
+    expect(reBridgeMath).toContain('BuildViewMatrixFromPose');
+    expect(reBridgeMath).toContain('ExtractPoseFromViewMatrix');
+    expect(reBridgeMath).toContain('FindNativeViewMatrixCallTarget');
+    expect(reBridgeMath).toContain('DecodeX64JumpStub');
+
+    expect(reBridgeCpp).toContain('HookedNativeGetViewMatrix');
+    expect(reBridgeCpp).toContain('PublishFppViewState');
+    expect(reBridgeCpp).toContain('FindNativeViewMatrixCallTarget');
+    expect(reBridgeCpp).toContain('ResolveChainedHookTarget');
+    expect(reBridgeCpp).toContain('MH_CreateHook');
+    expect(reBridgeCpp).toContain('[VIEW-HOOK-DIAG]');
+
+    const reBridgeTargetSection = cmakeLists.slice(cmakeLists.indexOf('add_library(stereix_re_bridge SHARED'));
+    expect(reBridgeTargetSection).toContain('${MINHOOK_SOURCES}');
+  });
+
+  test('Phase C1.6 CreateSwapChainForHwnd releases DX12 backend & command-allocator backbuffer refs (prevents E_ACCESSDENIED 0x80070005)', () => {
+    const dx11HookH = readRepoFile('src', 'hooks', 'dx11_hook.h');
+    const dx11HookCpp = readRepoFile('src', 'hooks', 'dx11_hook.cpp');
+    const dxgiFactoryCpp = readRepoFile('src', 'hooks', 'dxgi_factory_hook.cpp');
+    const dx12RendererCpp = readRepoFile('src', 'rendering', 'dx12', 'dx12_stereo_renderer.cpp');
+
+    expect(dx11HookH).toContain('void ReleaseCoordinatorGraphicsResources();');
+    expect(dx11HookCpp).toContain('void ReleaseCoordinatorGraphicsResources()');
+
+    expect(dxgiFactoryCpp).toContain('ReleaseCoordinatorGraphicsResources()');
+    expect(dxgiFactoryCpp.indexOf('ReleaseCoordinatorGraphicsResources()')).toBeLessThan(
+      dxgiFactoryCpp.indexOf('ResetSwapchain()')
+    );
+
+    const clearFnStart = dx12RendererCpp.indexOf('void DX12StereoRenderer::ClearInFlightGameResources()');
+    const clearFnEnd = dx12RendererCpp.indexOf('DX12StereoRenderer::~DX12StereoRenderer()');
+    expect(clearFnStart).toBeGreaterThan(-1);
+    expect(clearFnEnd).toBeGreaterThan(clearFnStart);
+    expect(dx12RendererCpp.slice(clearFnStart, clearFnEnd)).toContain('SafeCommandAllocatorReset');
+  });
+
+  test('Phase M2 build fingerprint, MMF flight recorder, 2-strike Safe Mode, enum-only telemetry, and redacted diagnostics invariants', () => {
+    const configMgrH = readRepoFile('src', 'core', 'config_manager.h');
+    const configMgrCpp = readRepoFile('src', 'core', 'config_manager.cpp');
+    const runtimeStateCpp = readRepoFile('src', 'core', 'runtime_state.cpp');
+    const frameCoordH = readRepoFile('src', 'core', 'frame_coordinator.h');
+    const frameCoordCpp = readRepoFile('src', 'core', 'frame_coordinator.cpp');
+    const flightRecorderH = readRepoFile('src', 'core', 'flight_recorder.h');
+    const stageTelemetryH = readRepoFile('src', 'core', 'stage_telemetry.h');
+    const configMgrTs = readRepoFile('launcher', 'electron', 'configManager.ts');
+    const safeModeTs = readRepoFile('launcher', 'electron', 'safeModeStore.ts');
+    const diagnosticsTs = readRepoFile('launcher', 'electron', 'diagnosticsManager.ts');
+    const profileSchema = JSON.parse(readRepoFile('profiles', 'schema.json'));
+
+    // M2.4: Opt-in enum-only stage telemetry defaults OFF across C++, TS, and schema.json (BUG-06)
+    expect(configMgrH).toContain('bool enableStageTelemetry = false;');
+    expect(configMgrCpp).toContain('"enableStageTelemetry"');
+    expect(configMgrTs).toContain('enableStageTelemetry: false');
+    expect(profileSchema.properties.enableStageTelemetry.default).toBe(false);
+    expect(stageTelemetryH).toContain('SerializeStageTelemetryJson');
+
+    // M2.2: MMF Flight Recorder wired in RuntimeState with zero FrameCoordinator coupling growth
+    expect(flightRecorderH).toContain('FlightRecorderRecord');
+    expect(runtimeStateCpp).toContain('FlightStage::HooksInstalling');
+    expect(runtimeStateCpp).toContain('MarkCleanDetach');
+    expect(frameCoordH).not.toContain('flight_recorder');
+    expect(frameCoordCpp).not.toContain('flight_recorder');
+
+    // M2.3 & M2.5: 2-strike Safe Mode and redacted diagnostics bundle + OpenXR probe
+    expect(safeModeTs).toContain('SAFE_MODE_STRIKE_THRESHOLD = 2');
+    expect(safeModeTs).toContain('CLEAN_SESSIONS_TO_RESET = 3');
+    expect(diagnosticsTs).toContain('redactDiagnosticText');
+    expect(diagnosticsTs).toContain('probeOpenXrCapabilities');
+  });
+
+  test('Phase M3 TUF-Lite OTA root delegation, anti-rollback, atomic swap, N-1 rollback, and paired binary invariants', () => {
+    const tufOtaTs = readRepoFile('launcher', 'electron', 'tufOta.ts');
+    const updateMgrTs = readRepoFile('launcher', 'electron', 'updateManager.ts');
+    const preloadTs = readRepoFile('launcher', 'electron', 'preload.ts');
+    const keysJson = JSON.parse(readRepoFile('..', 'updates', 'keys.json'));
+    const syncAssetsJs = readRepoFile('..', 'scripts', 'sync_assets.js');
+
+    // M3.1: Root delegation metadata (keys.json) & canonical v2 verification
+    expect(keysJson.schemaVersion).toBe(1);
+    expect(Array.isArray(keysJson.keys)).toBe(true);
+    expect(keysJson.keys.some((k: any) => k.role === 'targets' && k.algorithm === 'ed25519')).toBe(true);
+    expect(tufOtaTs).toContain('verifyKeysBundle');
+    expect(tufOtaTs).toContain('resolveDelegatedPublicKey');
+
+    // M3.2 & M3.3: Persisted anti-rollback, anti-freeze, paired binary check, & N-1 rollback
+    expect(updateMgrTs).toContain('ota_trust_state.json');
+    expect(tufOtaTs).toContain('VERSION_ROLLBACK');
+    expect(tufOtaTs).toContain('MANIFEST_EXPIRED');
+    expect(tufOtaTs).toContain('PAIRED_BINARY_MISMATCH');
+    expect(tufOtaTs).toContain('rollbackToPreviousVersion');
+    expect(updateMgrTs).toContain('update:rollback');
+    expect(preloadTs).toContain('rollback:');
+
+    // sync_assets.js retains CRIT-03 paired check and adds v2 fileSizes/keys delegation support
+    expect(syncAssetsJs).toContain('verifyEmbeddedDllHash');
+    expect(syncAssetsJs).toContain('FATAL CRIT-03');
+    expect(syncAssetsJs).toContain('getCanonicalKeysBundleData');
+    expect(syncAssetsJs).toContain('fileSizes');
+  });
+
+  test('Phase M4 two-clock presenter, VRS quality loop, OpenXR Depth+SpaceWarp, ABI v2 breaker, Diagnostics tab, and soak invariants', () => {
+    const oxrSubH = readRepoFile('src', 'openxr', 'openxr_frame_submitter.h');
+    const oxrMgrH = readRepoFile('src', 'openxr', 'openxr_runtime_manager.h');
+    const pacerH = readRepoFile('src', 'rendering', 'dxgi_latency_pacer.h');
+    const qCtrlH = readRepoFile('src', 'rendering', 'adaptive_quality_controller.h');
+    const vrsH = readRepoFile('src', 'rendering', 'dx12', 'dx12_vrs_foveation.h');
+    const aswH = readRepoFile('src', 'rendering', 'asw_manager.h');
+    const depthH = readRepoFile('src', 'rendering', 'dx12', 'dx12_depth_heuristics.h');
+    const abiH = readRepoFile('include', 'stereix', 'engine_adapter_abi.h');
+    const breakerH = readRepoFile('src', 'vr', 'adapter_circuit_breaker.h');
+    const orchH = readRepoFile('src', 'vr', 'vr_session_orchestrator.h');
+    const overlayCpp = readRepoFile('src', 'core', 'overlay_manager.cpp');
+    const frameCoordH = readRepoFile('src', 'core', 'frame_coordinator.h');
+    const frameCoordCpp = readRepoFile('src', 'core', 'frame_coordinator.cpp');
+    const workspaceRoot = path.resolve(__dirname, '..', '..', '..');
+    const nightlyYaml = fs.readFileSync(path.join(workspaceRoot, '.github', 'workflows', 'nightly-gpu-fuzz.yml'), 'utf-8');
+
+    // M4.1 Two-clock presenter mailbox + Waitable Flip-Model DXGI pacer
+    expect(oxrSubH).toContain('PresenterFrameMailbox');
+    expect(oxrSubH).toContain('PresenterFrameSnapshot');
+    expect(pacerH).toContain('DxgiLatencyPacer');
+    expect(pacerH).toContain('UpgradeSwapChainDescForLowLatency');
+
+    // M4.2 VRS-first closed-loop quality controller & DX12 Tier-2 VRS FFR
+    expect(qCtrlH).toContain('ClosedLoopQualityController');
+    expect(qCtrlH).toContain('VrsFoveationPreset');
+    expect(vrsH).toContain('DX12VrsFoveation');
+    expect(vrsH).toContain('BuildFoveatedShadingRatePattern');
+
+    // M4.3 OpenXR Depth + SpaceWarp layers & ASW anti-double-warp guard
+    expect(oxrSubH).toContain('BuildProjectionViewNextChains');
+    expect(oxrMgrH).toContain('IsSpaceWarpSupported');
+    expect(oxrMgrH).toContain('IsExternalAswRuntimeActive');
+    expect(aswH).toContain('IsSuppressedByExternalWarp');
+
+    // M4.4 Depth copy-before-clear heuristics, ABI v2, 3-fault SEH breaker
+    expect(depthH).toContain('ShouldCopyDepthBeforeClear');
+    expect(depthH).toContain('SelectBestDepthCandidate');
+    expect(abiH).toContain('STEREIX_ADAPTER_ABI_MAJOR');
+    expect(abiH).toContain('IStereixEngineAdapterV2');
+    expect(breakerH).toContain('AdapterCircuitBreaker');
+    expect(breakerH).toContain('kMaxFaultsBeforeTrip');
+    expect(orchH).toContain('RegisterAdapterV2');
+    expect(orchH).toContain('RegisterAdapterFromQuery');
+
+    // M4.5 Read-only In-VR Diagnostics tab
+    expect(overlayCpp).toContain('Diagnostics');
+
+    // M4.6 Soak, LibFuzzer harnesses, nightly workflow, and FrameCoordinator coupling firewall
+    expect(fs.existsSync(path.join(repoRoot, 'tests', 'test_m4_two_clock_and_vrs.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, 'tests', 'test_m4_abi_v2_and_depth.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, 'tests', 'test_m4_soak_and_pipeline.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, 'tests', 'fuzz', 'fuzz_flight_recorder.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, 'tests', 'fuzz', 'fuzz_stage_telemetry.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, 'tests', 'fuzz', 'fuzz_abi_v2_loader.cpp'))).toBe(true);
+    expect(nightlyYaml).toContain('test_m4_soak_and_pipeline');
+    expect(nightlyYaml).toContain('ota-tuf.test.mjs');
+
+    // Preserve FrameCoordinator coupling ratchet (<= 50)
+    expect(frameCoordH).not.toContain('PresenterFrameMailbox');
+    expect(frameCoordH).not.toContain('ClosedLoopQualityController');
+    expect(frameCoordH).not.toContain('AdapterCircuitBreaker');
+    expect(frameCoordCpp).not.toContain('AdapterCircuitBreaker');
+    expect(frameCoordCpp).not.toContain('ClosedLoopQualityController');
   });
 });
 

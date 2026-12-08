@@ -46,6 +46,29 @@ export function SessionLog({ logLines }: { logLines: string[] }) {
     }
   };
 
+  const [bundling, setBundling] = useState(false);
+  const [bundleResult, setBundleResult] = useState<'idle'|'success'|'error'>('idle');
+
+  const handleExportBundle = async () => {
+    if (!window.ag?.diagnostics?.exportBundle) return;
+    setBundling(true);
+    try {
+      const res = await window.ag.diagnostics.exportBundle(logLines);
+      if (res && res.success) {
+        setBundleResult('success');
+        setTimeout(() => setBundleResult('idle'), 3000);
+      } else {
+        setBundleResult('error');
+        setTimeout(() => setBundleResult('idle'), 3000);
+      }
+    } catch {
+      setBundleResult('error');
+      setTimeout(() => setBundleResult('idle'), 3000);
+    } finally {
+      setBundling(false);
+    }
+  };
+
   const [sendingDev, setSendingDev] = useState(false);
   const [sendDevResult, setSendDevResult] = useState<'idle'|'success'|'error'>('idle');
 
@@ -201,6 +224,32 @@ export function SessionLog({ logLines }: { logLines: string[] }) {
              : exportResult === 'success' ? 'SAVED'
              : exportResult === 'error'   ? 'FAILED'
              :                              'EXPORT'}
+          </button>
+          <button
+            onClick={handleExportBundle}
+            disabled={bundling}
+            className="btn-outline-laser"
+            title="Export redacted diagnostics bundle (OpenXR probe, Flight Recorder breadcrumb, Safe Mode status, and redacted log)"
+            style={{
+              color: bundleResult === 'success'
+                       ? 'var(--ag-accent-success)'
+                       : bundleResult === 'error'
+                         ? 'var(--ag-accent-danger)'
+                         : '#D5D7E2',
+              borderColor: bundleResult === 'success'
+                       ? 'var(--ag-accent-success)'
+                       : bundleResult === 'error'
+                         ? 'var(--ag-accent-danger)'
+                         : '#383A44',
+              fontSize: '10px',
+              padding: '6px 12px',
+              cursor: bundling ? 'wait' : 'pointer',
+            }}
+          >
+            {bundling          ? 'BUNDLING...'
+             : bundleResult === 'success' ? 'BUNDLE SAVED'
+             : bundleResult === 'error'   ? 'BUNDLE ERR'
+             :                              'DIAG BUNDLE'}
           </button>
         </div>
       </div>
