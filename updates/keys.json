@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "rootVersion": 1,
+  "issuedAt": "2026-12-08T00:00:00.000Z",
+  "expiresAt": "2027-12-08T00:00:00.000Z",
+  "keys": [
+    {
+      "keyId": "targets-2026-default",
+      "role": "targets",
+      "algorithm": "ed25519",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAeSfbx4ROSXaiiYejnxCdmI0A6eRd8/EK0CBAVqGapL0=\n-----END PUBLIC KEY-----",
+      "notBefore": "2026-01-01T00:00:00.000Z",
+      "expiresAt": "2027-06-08T00:00:00.000Z",
+      "revoked": false
+    }
+  ],
+  "signature": ""
+}

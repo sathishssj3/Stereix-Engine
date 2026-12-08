@@ -1,7 +1,7 @@
 {
-  "engineVersion": "0.1.150",
-  "buildDate": "2026-11-30",
-  "timestamp": 1796062987977,
+  "engineVersion": "0.1.169",
+  "buildDate": "2026-12-08",
+  "timestamp": 1796751551914,
   "changelog": "Stereix Engine v0.1.110 � Universal IEC 61966-2-1 Display Calibration for Bit-Exact Monitor Color Fidelity, DX11 Compute State Initialization, Dynamic Flip-Model Swapchain Backbuffer Synchronization, and Guaranteed Monoscopic Fallback Protection",
   "features": [
     "P0 Direct3D 12 Monoscopic Menu Fallback: Guaranteed 2D blit of game backbuffer directly to OpenXR swapchains during title screens, loading screens, and cinematics, eliminating black headset display",
@@ -70,8 +70,8 @@
   ],
   "date": "2026-09-18T19:46:38.921Z",
   "hashes": {
-    "vrinject.dll": "1409f1a85ff8ffe1c8ca3be345392d3644b62780a2f52c0069b931ada642d437",
-    "vr-inject-cli.exe": "3f8d23bfffd02cc4acb8a13b34cacedb61bb707f4fb814b91bfbbd01b61bcb3a",
+    "vrinject.dll": "903bd4ec999b272b5a6635ee79553a7b875b268ac615e39aee1ec8e866f0a61b",
+    "vr-inject-cli.exe": "e0d70b355f8e23e5ca4ca4f99e1a972991e9633cc11ede15ae11a556993caf30",
     "profiles/814380_sekiro.json": "f8f81939c85c4bc1ed85e95f4f2e167f2615e72fb2a1ec63e29fab8c75b92efa",
     "profiles/990080_hogwarts_legacy.json": "af2035a15ce90d00050f8e8f577e4e6b6235be5e93d334040715c63f8e8b7144",
     "profiles/1091500_cyberpunk_2077.json": "08043689cbdacc9b7add01c05b2af17186a02739d20b50dfb0c42434860d7a05",
@@ -84,8 +84,8 @@
     "profiles/377160_fallout_4.json": "d544001d52f9e3fc4cb8be4eefe5f210aa176485e23d96fefeb22cab06e8dce4",
     "profiles/892970_valheim.json": "43b3d0d793c92367fd0e8d4557649869554a3cc9d4578f153ee89871330cbcac",
     "profiles/582010_monster_hunter_world.json": "44b8106f599426de679050be70d9002da7288ec9dd9bf44dcbf8677bc4b1e3d1",
-    "profiles/schema.json": "b8725d3fed969d41414906f1197c59035c1c933c7b9b4e342c8ad3195be2114a",
-    "shaders/stereo_reprojection.hlsl": "abbb89518402a58ac261090aeb4917fbfd5dc785c64986a7029a9883a1a6bb10",
+    "profiles/schema.json": "3f078051ff57fc7eacebf0732b05457e57aad6801e79fdb6d378cdf42108ae7b",
+    "shaders/stereo_reprojection.hlsl": "ba0a46c2ba95ce9612366d41297c69bca5827bc750862ae3eefbc3e06c5f9fc8",
     "shaders/tonemap.hlsl": "a886e9369ac38e15171a03f6d55681897a2c2580e573fd5fa7d5552344a1cd5f",
     "shaders/stereo_resolve.hlsl": "b9787aa73933055a08e6ed372c7a83c0626462bb4a0f0bba9c734309b53b9dcf",
     "shaders/stereo_warp.hlsl": "0575ea5d393ac74782409acba603a8c687f271489935622de0392daa072a6c74",
@@ -95,7 +95,7 @@
     "shaders/comfort_guard_analysis.hlsl": "8089dd179cae077aae72a4db31e79a0339c8ef801dc0dc56da962bc9aedab4f6",
     "shaders/asw_shader.hlsl": "ae77436c5869e5dcd5175bc0050f3e55f1f9abebd3aed49336867954fcee461c",
     "shaders/depth_reprojection.hlsl": "eb0e672fdaebaea0e1afa542990770b5d7d5044a18156f983623478c9e0541f5",
-    "shaders/osr_stereo.hlsl": "8181c3367c20c1032a714561c82f667ecf6de100aa9a757bed17635307ca1765"
+    "shaders/osr_stereo.hlsl": "5de4c5832204f7757edbb9586970d2f610d32ca6fb2d4c4fc41faccb2ef18772"
   },
-  "signature": "a87be19c6973aa5d286c46d7efc411777ae2ce8269c47b444c3b6032c4bb6ddf0ebe886ce8ccc2c6277b87a0bc80c77b1bd6d785e485272ed1a8cb9f1e953a09"
+  "signature": "fad105c0029ea7eec14a24f3ce3b86236a52b495271bbd93db34cc344cf5e232ec38aba7b694cf1953b629b6b44d5178625f6644204f232096f0f881fb63e501"
 }
