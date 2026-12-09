@@ -353,20 +353,20 @@ function performReverseEngineeringReasoning(req: AIProfileRequest, scan: LocalGa
     case 'CapcomRE':
       engineSetting = 'Generic'; // Uses Stereix Universal RE Engine subsystem profile
       reverseZ = true;
-      rowMajor = false; // RE Engine uses Column-Major matrices
+      rowMajor = true; // RE Engine camera structs are Row-Major in memory
       precision = 'Float32';
-      convergence = 3.2; // Third-person katana & sword action
+      convergence = 5.0; // Balanced orthoscopic VR convergence for FPP & sword action
       depthSubmission = false; // Protected against D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE device removal
       srgbCorrection = true;
-      technicalNotes = 'Capcom RE Engine: Configured Column-Major matrices, Reverse-Z, 3.2m third-person convergence, and protected depth fallback (prevents 0x887a002b device removal).';
+      technicalNotes = 'Capcom RE Engine: Configured Row-Major matrices, Reverse-Z, 5.0m VR convergence, and protected depth fallback (prevents 0x887a002b device removal).';
       reasoning.push(
-        `[PASS 3: COORDINATE & MATRIX CONVENTION] Column-Major matrix layout confirmed. Reverse-Z floating point depth.`
+        `[PASS 3: COORDINATE & MATRIX CONVENTION] Row-Major matrix layout confirmed. Reverse-Z floating point depth.`
       );
       reasoning.push(
         `[PASS 4: HARDWARE RESOURCE SAFETY] Primary DSV has D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE. Enforcing safe depth reprojection fallback to eliminate GPU hardware fault 0x887a002b.`
       );
       reasoning.push(
-        `[PASS 5: SPATIAL ERGONOMICS] Third-person action perspective. Calibrated zero-parallax convergence to 3.2m.`
+        `[PASS 5: SPATIAL ERGONOMICS] Calibrated zero-parallax convergence to 5.0m for balanced FPP & melee depth.`
       );
       break;
 

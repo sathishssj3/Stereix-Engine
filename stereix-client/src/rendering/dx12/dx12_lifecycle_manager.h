@@ -54,11 +54,13 @@ public:
     GraphicsResourceEpoch GetEpoch() const { return m_epoch; }
     
     ID3D12CommandQueue* GetMainQueue() const { return m_deviceResources.commandQueue.Get(); }
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> GetMainQueueComPtr();
     ID3D12Device* GetDevice() const { return m_deviceResources.device.Get(); }
     ID3D12Resource* GetBackBuffer() const { return m_swapchainResources.backBuffer.Get(); }
     DXGI_FORMAT GetFormat() const { return m_swapchainResources.format; }
     UINT GetWidth() const { return m_swapchainResources.width; }
     UINT GetHeight() const { return m_swapchainResources.height; }
+    HWND GetOutputWindow() const { return m_swapchainResources.outputWindow; }
     
     void SetDeviceResourcesForTest(ID3D12Device* device, ID3D12CommandQueue* queue) {
         m_deviceResources.device = device;

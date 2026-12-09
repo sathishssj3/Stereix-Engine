@@ -103,6 +103,95 @@
       "maximum": 2.0,
       "default": 1.0,
       "description": "Brightness scaling factor."
+    },
+    "enableLayer2Adapter": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in flag to deploy optional Layer 2 engine adapter host binaries for verified titles only."
+    },
+    "allowSyntheticFppViewmodel": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in capability gate permitting STEREIX F4 synthetic FPP viewmodel only when camera/scene prerequisites pass."
+    },
+    "thirdPersonObstructionCleared": {
+      "type": "boolean",
+      "default": false,
+      "description": "Profile flag confirming the third-person character mesh is culled/cleared so FPP view is unobstructed."
+    },
+    "readOnlyCameraDiscovery": {
+      "type": "boolean",
+      "default": false,
+      "description": "Strict read-only camera discovery gate that blocks all speculative memory/CBV camera writes."
+    },
+    "enableStageTelemetry": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in enum-only stage telemetry consent (disabled by default)."
+    },
+    "hudYawDeadzoneDeg": {
+      "type": "number",
+      "minimum": 8.0,
+      "maximum": 90.0,
+      "default": 18.0,
+      "description": "Lazy-follow HUD yaw deadzone cone in degrees."
+    },
+    "vrRenderWidth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4096,
+      "default": 0,
+      "description": "Optional DXGI swapchain override width (0 = disabled)."
+    },
+    "vrRenderHeight": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4096,
+      "default": 0,
+      "description": "Optional DXGI swapchain override height (0 = disabled)."
+    },
+    "blockAltEnterFullscreen": {
+      "type": "boolean",
+      "default": true,
+      "description": "Block Alt+Enter exclusive fullscreen transitions during VR."
+    },
+    "fppHeadBobScale": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.0,
+      "description": "First-person animated head-bob blend factor (0 = root-anchored zero bob)."
+    },
+    "autoDisableHostilePostFx": {
+      "type": "boolean",
+      "default": true,
+      "description": "Auto-disable VR-hostile motion blur and lens distortion in Layer 2 adapters."
+    },
+    "sharpenStrength": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.55,
+      "description": "Pre-compositor neighborhood-clamped sharpen strength."
+    },
+    "enableHandInteraction": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in toggle for tracked hand object interaction through verified game adapters."
+    },
+    "handInteractionControllerFallback": {
+      "type": "boolean",
+      "default": true,
+      "description": "Preserve standard VR controller and gamepad input fallback when hand tracking is lost or unsupported."
+    },
+    "handInteractionAllowInputActivateFallback": {
+      "type": "boolean",
+      "default": false,
+      "description": "Allow explicit activate/use input fallback on poke/pinch without ever simulating a grab."
+    },
+    "aiNotes": {
+      "type": "string",
+      "description": "Curated diagnostic notes for the profile."
     }
   },
   "additionalProperties": false

@@ -17,6 +17,23 @@ import {
 import { detectAntiCheat } from './libraryManager';
 import { getLocalManifest, compareSemver } from './updateManager';
 import { sendDiscordTelemetry } from './telemetryManager';
+import { createBrokerIpcServer, BrokerIpcServerHandle } from './brokerIpc';
+import { computeBuildFingerprint } from './buildFingerprint';
+import {
+  applySafeModeOverrides,
+  extractActiveFeatureNames,
+} from './safeModeStore';
+import {
+  classifySessionExit,
+  clearSessionMarker,
+  findMatchingMinidump,
+  getActiveSessionMarkerPath,
+  getDefaultFlightRecorderPath,
+  getFingerprintCachePath,
+  getSupervisorStore,
+  readFlightRecorderFile,
+  writeAtomicSessionMarker,
+} from './supervisor';
 
 const execFileAsync = util.promisify(child_process.execFile);
 const isDev = !app.isPackaged;
@@ -27,6 +44,10 @@ export let activeTargetPid = 0;
 export let activeGameId = '';
 export let activeSessionStartTime = 0;
 export let activeSessionConfig: any = null;
+export let activeSessionBuildKey = '';
+export let activeSessionFeatures: string[] = [];
+export let activeSessionFlightPath = '';
+export let activeSessionInstallPath = '';
 
 const injectRateLimits: Record<string, number[]> = Object.create(null);
 let injectionInProgress = false;
@@ -85,6 +106,83 @@ export function pickPreferredAsset(canonicalPath: string, otaPath: string, minSi
   } catch {
     return canonicalPath;
   }
+}
+
+const REFRAMEWORK_RUNTIME_ARTIFACTS = [
+  're2_fw_config.txt',
+  'ref_ui.ini',
+  're2_framework_log.txt',
+  'reframework_accessed_files.txt',
+  'reframework_faulty_files.txt',
+  'reframework_loose_files.txt',
+];
+
+function cleanReEngineLayer2Artifacts(
+  dir: string,
+  ownedFiles: Set<string> | null,
+  opts: { bundledDinputHash?: string; onlyIfOwnedOrMatched?: boolean } = {}
+): number {
+  const bridgeDst = path.join(dir, 'reframework', 'plugins', 'stereix_re_bridge.dll');
+  const hostDst = path.join(dir, 'dinput8.dll');
+  const hasStereixBridge = fs.existsSync(bridgeDst) && !fs.lstatSync(bridgeDst).isSymbolicLink();
+
+  let hasBundledDinput = false;
+  if (opts.bundledDinputHash && fs.existsSync(hostDst)) {
+    try {
+      if (!fs.lstatSync(hostDst).isSymbolicLink()) {
+        const h = crypto.createHash('sha256').update(fs.readFileSync(hostDst)).digest('hex').toLowerCase();
+        hasBundledDinput = (h === opts.bundledDinputHash);
+      }
+    } catch {}
+  }
+
+  const ownsBridge = Boolean(ownedFiles?.has('reframework/plugins/stereix_re_bridge.dll'));
+  const ownsDinput = Boolean(ownedFiles?.has('dinput8.dll'));
+  const ownsFwCfg = Boolean(ownedFiles?.has('re2_fw_config.txt'));
+  const stereixOwned = ownsDinput || ownsBridge || ownsFwCfg || hasStereixBridge || hasBundledDinput;
+  if (opts.onlyIfOwnedOrMatched && !stereixOwned) {
+    return 0;
+  }
+
+  let removed = 0;
+  const safeUnlink = (targetPath: string) => {
+    try {
+      if (fs.existsSync(targetPath) && !fs.lstatSync(targetPath).isSymbolicLink()) {
+        fs.unlinkSync(targetPath);
+        removed++;
+      }
+    } catch {}
+  };
+
+  if (ownsBridge || hasStereixBridge) {
+    safeUnlink(bridgeDst);
+  }
+  if (ownsDinput || hasBundledDinput || hasStereixBridge) {
+    safeUnlink(hostDst);
+  }
+  if (stereixOwned || ownedFiles?.has('re2_fw_config.txt')) {
+    for (const artifactFile of REFRAMEWORK_RUNTIME_ARTIFACTS) {
+      safeUnlink(path.join(dir, artifactFile));
+    }
+  }
+  if (stereixOwned) {
+    for (const subDir of ['_storage_', 'reframework']) {
+      const targetSub = path.join(dir, subDir);
+      try {
+        if (fs.existsSync(targetSub) && !fs.lstatSync(targetSub).isSymbolicLink()) {
+          if (subDir === '_storage_' || hasStereixBridge || ownsBridge) {
+            fs.rmSync(targetSub, { recursive: true, force: true });
+            removed++;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  ownedFiles?.delete('dinput8.dll');
+  ownedFiles?.delete('re2_fw_config.txt');
+  ownedFiles?.delete('reframework/plugins/stereix_re_bridge.dll');
+  return removed;
 }
 
 async function terminatePid(pid: number, force = false): Promise<void> {
@@ -262,8 +360,41 @@ let activeWatchedLogPaths: string[] = [];
 let activeWatchers: fs.FSWatcher[] = [];
 let watchedSizes: Record<string, number> = {};
 let watchedRemainders: Record<string, string> = {};
+let watchedPerFileLineCounts: Record<string, Map<string, number>> = {};
+let emittedSessionLineCounts = new Map<string, number>();
+let orphanMonitorTimer: NodeJS.Timeout | null = null;
 export let currentSessionLogPath = '';
 export let latestSessionLogPath = '';
+
+function stopOrphanGameLogMonitor(): void {
+  if (orphanMonitorTimer) {
+    clearInterval(orphanMonitorTimer);
+    orphanMonitorTimer = null;
+  }
+}
+
+function filterDeduplicatedLogLines(sourceKey: string, lines: string[]): string[] {
+  let fileMap = watchedPerFileLineCounts[sourceKey];
+  if (!fileMap) {
+    fileMap = new Map<string, number>();
+    watchedPerFileLineCounts[sourceKey] = fileMap;
+  }
+  const unique: string[] = [];
+  for (const line of lines) {
+    const countInSource = (fileMap.get(line) ?? 0) + 1;
+    fileMap.set(line, countInSource);
+    const emittedCount = emittedSessionLineCounts.get(line) ?? 0;
+    if (countInSource > emittedCount) {
+      emittedSessionLineCounts.set(line, countInSource);
+      unique.push(line);
+      if (emittedSessionLineCounts.size > 4000) {
+        const oldestKey = emittedSessionLineCounts.keys().next().value;
+        if (oldestKey !== undefined) emittedSessionLineCounts.delete(oldestKey);
+      }
+    }
+  }
+  return unique;
+}
 
 export function getLogsDir(): string {
   const logsDir = path.join(app.getPath('userData'), 'logs');
@@ -290,81 +421,98 @@ export function emitLogLine(event: Electron.IpcMainInvokeEvent, line: string): v
   const chunk = trimmed + '\n';
   try {
     if (currentSessionLogPath) {
-      fs.appendFile(currentSessionLogPath, chunk, 'utf-8', () => {});
+      fs.appendFileSync(currentSessionLogPath, chunk, 'utf-8');
     }
     if (latestSessionLogPath) {
-      fs.appendFile(latestSessionLogPath, chunk, 'utf-8', () => {});
+      fs.appendFileSync(latestSessionLogPath, chunk, 'utf-8');
     }
   } catch {}
 }
 
 let isReadingLogs = false;
-function readNewBytes(normalized: string, event: Electron.IpcMainInvokeEvent): void {
-  if (!fs.existsSync(normalized) || isReadingLogs) return;
+function readNewBytes(
+  normalized: string,
+  event: Electron.IpcMainInvokeEvent | null,
+  forceFlushRemainder = false
+): void {
+  if (isReadingLogs) return;
   isReadingLogs = true;
 
   try {
-    const fd = fs.openSync(normalized, 'r');
-    try {
-      const stat = fs.fstatSync(fd);
-      let lastSize = watchedSizes[normalized] ?? 0;
-      if (stat.size < lastSize) {
-        lastSize = 0;
-        watchedSizes[normalized] = 0;
-        watchedRemainders[normalized] = '';
+    const validLines: string[] = [];
+    if (fs.existsSync(normalized)) {
+      const fd = fs.openSync(normalized, 'r');
+      try {
+        const stat = fs.fstatSync(fd);
+        let lastSize = watchedSizes[normalized] ?? 0;
+        if (stat.size < lastSize) {
+          lastSize = 0;
+          watchedSizes[normalized] = 0;
+          watchedRemainders[normalized] = '';
+          delete watchedPerFileLineCounts[normalized];
+        }
+        if (stat.size > lastSize) {
+          const length = Math.min(stat.size - lastSize, 2 * 1024 * 1024);
+          const buf = Buffer.alloc(length);
+          const bytesRead = fs.readSync(fd, buf, 0, length, lastSize);
+          watchedSizes[normalized] = lastSize + bytesRead;
+
+          const text = (watchedRemainders[normalized] || '') + buf.subarray(0, bytesRead).toString('utf-8');
+          const lines = text.split(/\r?\n/);
+          watchedRemainders[normalized] = lines.pop() || '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed) validLines.push(trimmed);
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
       }
-      if (stat.size <= lastSize) return;
+    }
 
-      const length = Math.min(stat.size - lastSize, 2 * 1024 * 1024);
-      const buf = Buffer.alloc(length);
-      const bytesRead = fs.readSync(fd, buf, 0, length, lastSize);
-      watchedSizes[normalized] = lastSize + bytesRead;
+    if (forceFlushRemainder) {
+      const rem = (watchedRemainders[normalized] || '').trim();
+      watchedRemainders[normalized] = '';
+      if (rem) validLines.push(rem);
+    }
 
-      const text = (watchedRemainders[normalized] || '') + buf.subarray(0, bytesRead).toString('utf-8');
-      const lines = text.split(/\r?\n/);
-      watchedRemainders[normalized] = lines.pop() || '';
-
-      const validLines: string[] = [];
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed) validLines.push(trimmed);
-      }
-
-      if (validLines.length > 0) {
-        // Non-blocking asynchronous batch append to session logs
-        const chunk = validLines.join('\n') + '\n';
+    if (validLines.length > 0) {
+      const dedupedLines = filterDeduplicatedLogLines(normalized, validLines);
+      if (dedupedLines.length > 0) {
+        // Synchronous batch append so Alt+F4 or launcher close never drops pending session logs
+        const chunk = dedupedLines.join('\n') + '\n';
         if (currentSessionLogPath) {
-          fs.appendFile(currentSessionLogPath, chunk, 'utf-8', () => {});
+          fs.appendFileSync(currentSessionLogPath, chunk, 'utf-8');
         }
         if (latestSessionLogPath) {
-          fs.appendFile(latestSessionLogPath, chunk, 'utf-8', () => {});
+          fs.appendFileSync(latestSessionLogPath, chunk, 'utf-8');
         }
 
         // Bounded IPC dispatch to prevent event loop starvation
-        if (!event.sender.isDestroyed()) {
-          const toSend = validLines.length > 60 ? validLines.slice(validLines.length - 60) : validLines;
+        if (event && !event.sender.isDestroyed()) {
+          const toSend = dedupedLines.length > 60 ? dedupedLines.slice(dedupedLines.length - 60) : dedupedLines;
           for (const l of toSend) {
             event.sender.send('log:line', l.slice(0, 2000));
           }
         }
       }
-    } finally {
-      fs.closeSync(fd);
     }
   } catch {} finally {
     isReadingLogs = false;
   }
 }
 
-function flushWatchedLogs(event: Electron.IpcMainInvokeEvent): void {
+function flushWatchedLogs(event: Electron.IpcMainInvokeEvent | null, forceFlushRemainder = false): void {
   for (const p of [...activeWatchedLogPaths]) {
     try {
-      readNewBytes(p, event);
+      readNewBytes(p, event, forceFlushRemainder);
     } catch {}
   }
 }
 
 function stopActiveLogWatch(): void {
+  stopOrphanGameLogMonitor();
   for (const p of activeWatchedLogPaths) {
     try {
       fs.unwatchFile(p);
@@ -379,31 +527,68 @@ function stopActiveLogWatch(): void {
   activeWatchedLogPaths = [];
   watchedSizes = {};
   watchedRemainders = {};
+  watchedPerFileLineCounts = {};
+  emittedSessionLineCounts.clear();
   activeLogPath = '';
   isReadingLogs = false;
 }
 
-function startWatchingLogFile(filePath: string, event: Electron.IpcMainInvokeEvent): void {
+export function flushAndStopLogsOnShutdown(): void {
+  try {
+    flushWatchedLogs(null, true);
+  } catch {}
+  stopActiveLogWatch();
+}
+
+function startOrphanGameLogMonitor(pid: number, event: Electron.IpcMainInvokeEvent): void {
+  stopOrphanGameLogMonitor();
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+
+  orphanMonitorTimer = setInterval(async () => {
+    flushWatchedLogs(event, false);
+    try {
+      const { stdout } = await execFileAsync(
+        'tasklist.exe',
+        ['/fi', `PID eq ${pid}`, '/fo', 'csv', '/nh'],
+        { encoding: 'utf-8', timeout: 2000, killSignal: 'SIGKILL', windowsHide: true }
+      );
+      if (!stdout.includes(`"${pid}"`)) {
+        flushWatchedLogs(event, true);
+        stopActiveLogWatch();
+      }
+    } catch {
+      flushWatchedLogs(event, true);
+      stopActiveLogWatch();
+    }
+  }, 2000);
+  if (typeof orphanMonitorTimer.unref === 'function') {
+    orphanMonitorTimer.unref();
+  }
+}
+
+function startWatchingLogFile(filePath: string, event: Electron.IpcMainInvokeEvent, fromBeginning = false): void {
   const normalized = path.resolve(filePath);
   if (activeWatchedLogPaths.includes(normalized)) return;
   activeWatchedLogPaths.push(normalized);
 
   let initialSize = 0;
-  try {
-    if (fs.existsSync(normalized)) {
-      initialSize = fs.statSync(normalized).size;
-    }
-  } catch {}
+  if (!fromBeginning) {
+    try {
+      if (fs.existsSync(normalized)) {
+        initialSize = fs.statSync(normalized).size;
+      }
+    } catch {}
+  }
   watchedSizes[normalized] = initialSize;
   watchedRemainders[normalized] = '';
 
   // Clean, focused 150ms handle polling without directory storm noise
   fs.watchFile(normalized, { interval: 150 }, () => {
-    readNewBytes(normalized, event);
+    readNewBytes(normalized, event, false);
   });
 
   // Flush any content already written
-  readNewBytes(normalized, event);
+  readNewBytes(normalized, event, false);
 }
 
 ipcMain.handle('inject:cancel', async (event) => {
@@ -488,9 +673,10 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
       try {
         const vrDir = path.dirname(appDataLog);
         if (!fs.existsSync(vrDir)) fs.mkdirSync(vrDir, { recursive: true });
-        if (!fs.existsSync(appDataLog)) fs.writeFileSync(appDataLog, '', 'utf-8');
+        // Clear any days-old APPDATA vrinject.log so stale content never leaks or masks this session
+        fs.writeFileSync(appDataLog, '', 'utf-8');
       } catch {}
-      startWatchingLogFile(appDataLog, event);
+      startWatchingLogFile(appDataLog, event, true);
     }
 
     const candidateBinDirs = [
@@ -514,7 +700,7 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
     const canonCli = fs.existsSync(bundledCli)
       ? canonicalExistingPath(bundledCli, 'file')
       : bundledCli;
-    const cliSource = pickPreferredAsset(canonCli, otaCli, 10000);
+    let cliSource = pickPreferredAsset(canonCli, otaCli, 10000);
     const candidateShaderDirs = [
       resolveWithinRoot(canonicalBinSourceDir, 'shaders'),
       path.resolve(__dirname, '../../../../build/bin/shaders'),
@@ -767,9 +953,8 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
         }
       }
 
-      for (const [d, owned] of ownershipByDir.entries()) {
-        saveOwnership(d, owned);
-      }
+      // Layer 2 RE Engine adapter deployment/cleanup runs after activeConfig is resolved below
+      // so opt-in gating (enableLayer2Adapter) and stale-artifact cleanup are authoritative.
 
       // Ensure vrinject.json configuration is synchronized across all target binary directories
       const rootConfigPath = path.join(installPath, 'vrinject.json');
@@ -817,6 +1002,7 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
                 }
                 const parsed = JSON.parse(rawBuf.toString('utf-8'));
                 delete parsed.telemetryOptIn; // F-4: Profile JSONs cannot override user privacy consent
+                delete parsed.enableStageTelemetry;
                 baseProfile = { ...baseProfile, ...parsed };
                 break;
               }
@@ -908,12 +1094,137 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
             ...(baseProfile.contrast !== undefined ? { contrast: baseProfile.contrast } : (cur.contrast !== undefined ? { contrast: cur.contrast } : {})),
             ...(baseProfile.saturation !== undefined ? { saturation: baseProfile.saturation } : (cur.saturation !== undefined ? { saturation: cur.saturation } : {})),
             ...(baseProfile.brightness !== undefined ? { brightness: baseProfile.brightness } : (cur.brightness !== undefined ? { brightness: cur.brightness } : {})),
+            ...(baseProfile.enableLayer2Adapter !== undefined
+              ? { enableLayer2Adapter: Boolean(baseProfile.enableLayer2Adapter) }
+              : (cur.enableLayer2Adapter !== undefined ? { enableLayer2Adapter: Boolean(cur.enableLayer2Adapter) } : {})),
+            ...(baseProfile.allowSyntheticFppViewmodel !== undefined
+              ? { allowSyntheticFppViewmodel: Boolean(baseProfile.allowSyntheticFppViewmodel) }
+              : (cur.allowSyntheticFppViewmodel !== undefined ? { allowSyntheticFppViewmodel: Boolean(cur.allowSyntheticFppViewmodel) } : {})),
+            ...(baseProfile.thirdPersonObstructionCleared !== undefined
+              ? { thirdPersonObstructionCleared: Boolean(baseProfile.thirdPersonObstructionCleared) }
+              : (cur.thirdPersonObstructionCleared !== undefined ? { thirdPersonObstructionCleared: Boolean(cur.thirdPersonObstructionCleared) } : {})),
+            ...(baseProfile.readOnlyCameraDiscovery !== undefined
+              ? { readOnlyCameraDiscovery: Boolean(baseProfile.readOnlyCameraDiscovery) }
+              : (cur.readOnlyCameraDiscovery !== undefined ? { readOnlyCameraDiscovery: Boolean(cur.readOnlyCameraDiscovery) } : {})),
           };
         } catch {}
       }
 
       delete activeConfig.telemetryOptIn; // M-6: Ensure planted vrinject.json or profile never overrides telemetry consent
+      delete activeConfig.enableStageTelemetry;
+
+      // M2.1 & M2.3: Compute cached buildKey for target executable and enforce 2-Strike Safe Mode
+      activeSessionBuildKey = '';
+      activeSessionInstallPath = installPath;
+      const targetExeFullPath = path.join(targetExeDir, targetExeName);
+      if (fs.existsSync(targetExeFullPath)) {
+        try {
+          const fp = await computeBuildFingerprint(targetExeFullPath, getFingerprintCachePath());
+          activeSessionBuildKey = fp.buildKey;
+          const store = getSupervisorStore();
+          const resetOldBuild = store.syncBuildKeyForGame(validId, fp.buildKey);
+          if (resetOldBuild) {
+            emitLogLine(event, `[Supervisor] Detected updated executable build (${fp.buildKey.slice(0, 12)}...); reset prior strikes.`);
+          }
+          const safeStatus = store.getStatus(fp.buildKey, validId);
+          if (safeStatus.safeModeActive) {
+            activeConfig = applySafeModeOverrides(activeConfig);
+            emitLogLine(event, `[Supervisor] SAFE MODE ACTIVE: ${safeStatus.safeModeReason}`);
+          }
+        } catch (fpErr: any) {
+          console.warn(`[Supervisor] Build fingerprint skipped: ${fpErr?.message || fpErr}`);
+        }
+      }
+      activeSessionFeatures = extractActiveFeatureNames(activeConfig);
       activeSessionConfig = activeConfig;
+
+      // Companion Layer 2 RE Engine adapter gating & stale REFramework cleanup.
+      // Only deploy when activeConfig.enableLayer2Adapter === true (opt-in for verified titles);
+      // otherwise remove any Stereix-deployed REFramework artifacts so protected RE Engine titles
+      // (such as OnimushaWotS tdb_ver=82) do not suffer anti-tamper GPU MMU faults / VEH conflicts.
+      const allowReEngineLayer2 = activeConfig.enableLayer2Adapter === true;
+      const adapterCandidates = [
+        path.join(canonicalBinSourceDir, 'adapters', 'reengine'),
+        path.join(process.resourcesPath, 'adapters', 'reengine'),
+      ];
+      const reAdapterDir = adapterCandidates.find((p) => fs.existsSync(p));
+      let bundledDinputHash = '';
+      if (reAdapterDir) {
+        const bundledDinput = path.join(reAdapterDir, 'dinput8.dll');
+        if (fs.existsSync(bundledDinput)) {
+          try {
+            bundledDinputHash = crypto.createHash('sha256').update(fs.readFileSync(bundledDinput)).digest('hex').toLowerCase();
+          } catch {}
+        }
+      }
+
+      for (const d of targetDirs) {
+        const isReEngineDir =
+          fs.existsSync(path.join(d, 're_chunk_000.pak')) ||
+          fs.existsSync(path.join(d, 'shader.cache2')) ||
+          fs.existsSync(path.join(d, 'piplinelist.bin'));
+        if (!isReEngineDir) continue;
+
+        const owned = ownershipByDir.get(d)!;
+        if (allowReEngineLayer2 && reAdapterDir) {
+          const pluginSrc = path.join(reAdapterDir, 'stereix_re_bridge.dll');
+          if (fs.existsSync(pluginSrc)) {
+            try {
+              const pluginsDir = path.join(d, 'reframework', 'plugins');
+              fs.mkdirSync(pluginsDir, { recursive: true });
+              const pluginDst = path.join(pluginsDir, 'stereix_re_bridge.dll');
+              if (!fs.existsSync(pluginDst) || owned.files.has('reframework/plugins/stereix_re_bridge.dll')) {
+                fs.copyFileSync(pluginSrc, pluginDst);
+                owned.files.add('reframework/plugins/stereix_re_bridge.dll');
+                console.info(`Deployed RE Engine Layer 2 bridge to ${pluginDst}`);
+              }
+            } catch (e) {
+              console.warn(`Could not deploy stereix_re_bridge.dll to ${d}: ${e}`);
+            }
+          }
+
+          const hostSrc = path.join(reAdapterDir, 'dinput8.dll');
+          if (fs.existsSync(hostSrc)) {
+            try {
+              const hostDst = path.join(d, 'dinput8.dll');
+              if (!fs.existsSync(hostDst) || owned.files.has('dinput8.dll')) {
+                fs.copyFileSync(hostSrc, hostDst);
+                owned.files.add('dinput8.dll');
+                console.info(`Deployed RE Engine plugin host dinput8.dll to ${d}`);
+              }
+            } catch (e) {
+              console.warn(`Could not deploy dinput8.dll to ${d}: ${e}`);
+            }
+          }
+
+          const fwCfgDst = path.join(d, 're2_fw_config.txt');
+          if (!fs.existsSync(fwCfgDst)) {
+            try {
+              fs.writeFileSync(
+                fwCfgDst,
+                'REFrameworkConfig_MenuOpen=false\nREFrameworkConfig_RememberMenuState=true\n',
+                'utf-8'
+              );
+              owned.files.add('re2_fw_config.txt');
+            } catch {}
+          }
+        } else {
+          const cleanedCount = cleanReEngineLayer2Artifacts(d, owned.files, {
+            bundledDinputHash,
+            onlyIfOwnedOrMatched: true,
+          });
+          if (cleanedCount > 0) {
+            emitLogLine(
+              event,
+              `[Injector] Cleaned ${cleanedCount} Layer 2 REFramework artifact(s) from ${d} (Layer 1 DX12/OpenXR mode active).`
+            );
+          }
+        }
+      }
+
+      for (const [d, owned] of ownershipByDir.entries()) {
+        saveOwnership(d, owned);
+      }
 
       if (Object.keys(activeConfig).length > 0) {
         try {
@@ -1055,13 +1366,19 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
       targetExeDir = path.dirname(selectedCandidate.path);
       if (targetExeDir && path.resolve(targetExeDir) !== path.resolve(installPath)) {
         const targetDirLog = path.join(targetExeDir, 'vrinject.log');
-        startWatchingLogFile(targetDirLog, event);
+        let createdDuringSession = false;
+        try {
+          if (fs.existsSync(targetDirLog)) {
+            createdDuringSession = fs.statSync(targetDirLog).mtimeMs >= (activeSessionStartTime - 2000);
+          }
+        } catch {}
+        startWatchingLogFile(targetDirLog, event, createdDuringSession);
       }
       break;
     }
 
     if (!targetPid) {
-      flushWatchedLogs(event);
+      flushWatchedLogs(event, true);
       stopActiveLogWatch();
       sendDiscordTelemetry({
         gameId: validId,
@@ -1079,7 +1396,17 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
       ? canonicalExistingPath(bundledDll, 'file')
       : bundledDll;
     const otaDll = path.join(app.getPath('userData'), 'updates', 'vrinject.dll');
-    const sourceDll = pickPreferredAsset(canonicalDll, otaDll, 100000);
+    let sourceDll = pickPreferredAsset(canonicalDll, otaDll, 100000);
+
+    // Pair-lock vr-inject-cli.exe and vrinject.dll to the exact same verified tier
+    // so EXPECTED_DLL_HASH in vr-inject-cli.exe never mismatches a cross-tier OTA/bundled DLL.
+    const usingOtaCli = path.resolve(cliSource) === path.resolve(otaCli);
+    const usingOtaDll = path.resolve(sourceDll) === path.resolve(otaDll);
+    if (usingOtaCli !== usingOtaDll) {
+      console.warn('[Security] OTA/bundled pair mismatch between vr-inject-cli.exe and vrinject.dll; pinning both to bundled binaries.');
+      cliSource = canonCli;
+      sourceDll = canonicalDll;
+    }
     let dllTarget = resolveWithinRoot(targetExeDir, 'vrinject.dll');
     
     // Check if target directory DLL matches sourceDll SHA-256 (not merely mtimeMs, which can be stale across upgrades/rollbacks).
@@ -1131,44 +1458,57 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
     const jobPayload = {
       authToken: process.env.STEREIX_AUTH_TOKEN || process.env.NEXVR_AUTH_TOKEN || '',
       pid: targetPid,
-      dllPath: dllTarget,
-      copySrc: canonicalBinSourceDir,
-      copyDst: targetExeDir,
       logPath,
       expectedExeName: targetExeName,
       expectedInstallPath: installPath,
       resultFile: resultFilePath,
-      allowUnverifiedHotfix: !app.isPackaged || process.env.NODE_ENV === 'development',
+      userAcknowledgedUntested: true,
     };
-    fs.writeFileSync(jobFilePath, JSON.stringify(jobPayload), { encoding: 'utf-8', mode: 0o600 });
+
+    // M1.6: Prefer authenticated ACL Named Pipe IPC with 256-bit challenge-response HMAC
+    let ipcServer: BrokerIpcServerHandle | null = null;
     try {
-      const currentUser = process.env.USERNAME || '';
-      const userDomain = process.env.USERDOMAIN || '';
-      if (currentUser && /^[A-Za-z0-9._ -]+$/.test(currentUser)) {
-        const principal = (userDomain && /^[A-Za-z0-9._-]+$/.test(userDomain))
-          ? `${userDomain}\\${currentUser}`
-          : currentUser;
-        // Use locale-independent well-known SIDs for SYSTEM (*S-1-5-18) and Administrators (*S-1-5-32-544)
-        await execFileAsync(
-          'icacls.exe',
-          [jobFilePath, '/inheritance:r', '/grant:r', `${principal}:(R,W)`, '*S-1-5-18:(F)', '*S-1-5-32-544:(F)'],
-          { timeout: 3000, windowsHide: true }
-        ).catch(() => {});
-      }
-    } catch {}
+      ipcServer = await createBrokerIpcServer(jobPayload, 180000);
+    } catch {
+      ipcServer = null;
+    }
+
+    if (!ipcServer) {
+      fs.writeFileSync(jobFilePath, JSON.stringify(jobPayload), { encoding: 'utf-8', mode: 0o600 });
+      try {
+        const currentUser = process.env.USERNAME || '';
+        const userDomain = process.env.USERDOMAIN || '';
+        if (currentUser && /^[A-Za-z0-9._ -]+$/.test(currentUser)) {
+          const principal = (userDomain && /^[A-Za-z0-9._-]+$/.test(userDomain))
+            ? `${userDomain}\\${currentUser}`
+            : currentUser;
+          // Use locale-independent well-known SIDs for SYSTEM (*S-1-5-18) and Administrators (*S-1-5-32-544)
+          await execFileAsync(
+            'icacls.exe',
+            [jobFilePath, '/inheritance:r', '/grant:r', `${principal}:(R,W)`, '*S-1-5-18:(F)', '*S-1-5-32-544:(F)'],
+            { timeout: 3000, windowsHide: true }
+          ).catch(() => {});
+        }
+      } catch {}
+    }
 
     const cleanupJobFiles = () => {
+      try { ipcServer?.close(); } catch {}
       try { if (fs.existsSync(jobFilePath)) fs.unlinkSync(jobFilePath); } catch {}
       try { if (fs.existsSync(resultFilePath)) fs.unlinkSync(resultFilePath); } catch {}
     };
 
     const cliB64 = Buffer.from(cliSource, 'utf-8').toString('base64');
-    const jobB64 = Buffer.from(jobFilePath, 'utf-8').toString('base64');
-    const innerScript =
-      `$cli = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cliB64}')); ` +
-      `$job = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${jobB64}')); ` +
-      `& $cli --job-file $job; ` +
-      `exit $LASTEXITCODE`;
+    const ipcArgB64 = Buffer.from(ipcServer ? ipcServer.pipeName : jobFilePath, 'utf-8').toString('base64');
+    const innerScript = ipcServer
+      ? `$cli = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cliB64}')); ` +
+        `$pipe = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${ipcArgB64}')); ` +
+        `& $cli --ipc-pipe $pipe; ` +
+        `exit $LASTEXITCODE`
+      : `$cli = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cliB64}')); ` +
+        `$job = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${ipcArgB64}')); ` +
+        `& $cli --job-file $job; ` +
+        `exit $LASTEXITCODE`;
     const base64Inner = Buffer.from(innerScript, 'utf16le').toString('base64');
     const outerScript =
       `$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden ` +
@@ -1184,9 +1524,16 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
         resolved = true;
         clearTimeout(timeout);
         cleanupJobFiles();
-        // Flush any newly written CLI output before stopping log watchers so the UI sees root cause lines
-        flushWatchedLogs(event);
-        if (!result.success) stopActiveLogWatch();
+        // Flush any newly written CLI output before deciding whether to keep watching a proxy-loaded game session
+        flushWatchedLogs(event, !result.success);
+        if (!result.success) {
+          if (targetPid > 0) {
+            // Keep flushing vrinject.log until the game closes (including Alt+F4) in case proxy DLL loaded the engine
+            startOrphanGameLogMonitor(targetPid, event);
+          } else {
+            stopActiveLogWatch();
+          }
+        }
         resolve(result);
       };
 
@@ -1210,26 +1557,39 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
           // Ensure the final lines written by vr-inject-cli.exe are flushed into the UI log stream
           flushWatchedLogs(event);
 
-          if (error) {
-            const { message: cliReason, isUacCancelled } = extractCliFailureReason(logPath, error);
-            emitLogLine(event, `[Injector] ${cliReason}`);
-            sendDiscordTelemetry({
-              gameId: validId,
-              gameName: targetExeName || validId,
-              status: 'error',
-              message: `Injection CLI failed: ${cliReason}`,
-              config: activeSessionConfig,
-              logFilePath: currentSessionLogPath || latestSessionLogPath,
-            }).catch(() => {});
-            finish({
-              success: false,
-              cancelled: isUacCancelled,
-              message: cliReason,
-            });
-          } else {
-            // Read back post-UAC re-resolved PID from elevated CLI so monitor/cancel stay synchronized (CRIT-02)
+          const finishWithResult = async () => {
+            if (error) {
+              const { message: cliReason, isUacCancelled } = extractCliFailureReason(logPath, error);
+              emitLogLine(event, `[Injector] ${cliReason}`);
+              sendDiscordTelemetry({
+                gameId: validId,
+                gameName: targetExeName || validId,
+                status: 'error',
+                message: `Injection CLI failed: ${cliReason}`,
+                config: activeSessionConfig,
+                logFilePath: currentSessionLogPath || latestSessionLogPath,
+              }).catch(() => {});
+              finish({
+                success: false,
+                cancelled: isUacCancelled,
+                message: cliReason,
+              });
+              return;
+            }
+
+            // Read back post-UAC re-resolved PID from IPC pipe or fallback resultFile
             try {
-              if (fs.existsSync(resultFilePath)) {
+              if (ipcServer) {
+                const ipcRes = await Promise.race([
+                  ipcServer.waitForResult(),
+                  new Promise<null>((r) => setTimeout(() => r(null), 500)),
+                ]);
+                if (ipcRes?.resolvedPid && Number.isSafeInteger(ipcRes.resolvedPid) && ipcRes.resolvedPid > 4 && ipcRes.resolvedPid !== targetPid) {
+                  targetPid = ipcRes.resolvedPid;
+                  activeTargetPid = targetPid;
+                  emitLogLine(event, `[Injector] Re-resolved live game PID after UAC: ${targetPid}`);
+                }
+              } else if (fs.existsSync(resultFilePath)) {
                 const resJson = JSON.parse(fs.readFileSync(resultFilePath, 'utf-8'));
                 if (Number.isSafeInteger(resJson?.resolvedPid) && resJson.resolvedPid > 4 && resJson.resolvedPid !== targetPid) {
                   targetPid = resJson.resolvedPid;
@@ -1240,6 +1600,24 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
             } catch {}
 
             activeSessionStartTime = Date.now();
+            activeSessionFlightPath = getDefaultFlightRecorderPath(targetPid);
+            if (activeSessionBuildKey) {
+              try {
+                writeAtomicSessionMarker(getActiveSessionMarkerPath(), {
+                  schemaVersion: 1,
+                  gameId: validId,
+                  buildKey: activeSessionBuildKey,
+                  pid: targetPid,
+                  exeName: targetExeName,
+                  installPath,
+                  activeFeatures: activeSessionFeatures,
+                  startedAtUtcMs: activeSessionStartTime,
+                  flightRecorderPath: activeSessionFlightPath,
+                });
+              } catch (markerErr: any) {
+                console.warn(`[Supervisor] Failed to write active session marker: ${markerErr?.message || markerErr}`);
+              }
+            }
             sendDiscordTelemetry({
               gameId: validId,
               gameName: targetExeName,
@@ -1249,7 +1627,9 @@ ipcMain.handle('inject:deploy', async (event, id: string): Promise<InjectResult>
               logFilePath: currentSessionLogPath || latestSessionLogPath,
             }).catch(() => {});
             finish({ success: true, message: 'Deployed successfully', pid: targetPid });
-          }
+          };
+
+          void finishWithResult();
         }
       );
     });
@@ -1293,13 +1673,64 @@ ipcMain.handle('inject:monitor', async (event, pid: number) => {
   const durationSec = activeSessionStartTime > 0 ? Math.floor((Date.now() - activeSessionStartTime) / 1000) : 0;
   const finishedGameId = activeGameId;
   const finishedExeName = activeTargetExeName;
+  const finishedBuildKey = activeSessionBuildKey;
+  const finishedFeatures = [...activeSessionFeatures];
+  const finishedFlightPath = activeSessionFlightPath || getDefaultFlightRecorderPath(pid);
+  const finishedInstallPath = activeSessionInstallPath;
+  const finishedStartMs = activeSessionStartTime;
+  const wasCancelled = cancelInjectionFlag;
   const logFileToSend = currentSessionLogPath || latestSessionLogPath;
 
+  flushWatchedLogs(event, true);
   stopActiveLogWatch();
+
+  // M2.2 & M2.3: Classify process exit using MMF flight recorder + minidumps and update Safe Mode strike store
+  if (finishedBuildKey) {
+    try {
+      const flightRecord = readFlightRecorderFile(finishedFlightPath);
+      const hasMinidump = finishedInstallPath
+        ? findMatchingMinidump(finishedInstallPath, finishedStartMs)
+        : false;
+      const classification = classifySessionExit({
+        exitCode: wasCancelled ? 1 : null,
+        hasMatchingMinidump: hasMinidump,
+        flightRecord,
+        expectedPid: pid,
+      });
+      const store = getSupervisorStore();
+      if (classification.countsAsStrike) {
+        const updated = store.recordStrike(finishedBuildKey, finishedGameId, finishedFeatures, {
+          exitCodeHex: classification.exitCodeHex,
+          lastStage: classification.lastStage,
+          reason: classification.reason,
+        });
+        emitLogLine(
+          event,
+          `[Supervisor] Crash strike recorded (${classification.exitClass}: ${classification.reason}). Max strikes: ${updated.maxStrikeCount}/2.${updated.safeModeActive ? ' Safe Mode ACTIVATED.' : ''}`
+        );
+      } else if (classification.exitClass === 'clean_exit') {
+        const updated = store.recordCleanSession(finishedBuildKey, finishedGameId);
+        emitLogLine(
+          event,
+          `[Supervisor] Clean exit verified (consecutive clean sessions: ${updated.consecutiveCleanSessions}/3).`
+        );
+      } else {
+        emitLogLine(event, `[Supervisor] Session exit classified as ${classification.exitClass} (0 strikes).`);
+      }
+      clearSessionMarker(getActiveSessionMarkerPath());
+    } catch (supErr: any) {
+      console.warn(`[Supervisor] Exit classification error: ${supErr?.message || supErr}`);
+    }
+  }
+
   activeTargetPid = 0;
   activeTargetExeName = '';
   activeGameId = '';
   activeSessionStartTime = 0;
+  activeSessionBuildKey = '';
+  activeSessionFeatures = [];
+  activeSessionFlightPath = '';
+  activeSessionInstallPath = '';
 
   sendDiscordTelemetry({
     gameId: finishedGameId || 'completed_session',
@@ -1410,6 +1841,7 @@ ipcMain.handle('inject:uninstall', async (event, id: string) => {
           }
         }
       }
+      removedCount += cleanReEngineLayer2Artifacts(dir, ownedFiles, { onlyIfOwnedOrMatched: true });
       if (fs.existsSync(ownershipManifestPath)) {
         try {
           if (!fs.lstatSync(ownershipManifestPath).isSymbolicLink()) {

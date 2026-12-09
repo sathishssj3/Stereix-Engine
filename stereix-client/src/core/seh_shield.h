@@ -7,6 +7,7 @@
 #include <psapi.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include "core/logger.h"
 
@@ -43,6 +44,78 @@ inline std::atomic<DWORD>& GetVehLastCode() {
 inline std::atomic<ULONG_PTR>& GetVehLastAddress() {
     static std::atomic<ULONG_PTR> s_lastAddress{0};
     return s_lastAddress;
+}
+
+// Per-render-thread hardware fault capture (covers both vrinject.dll and called runtime/driver DLLs).
+inline std::atomic<DWORD>& GetVehWatchThreadId() {
+    static std::atomic<DWORD> s_tid{0};
+    return s_tid;
+}
+inline std::atomic<DWORD>& GetVehLastHardwareCode() {
+    static std::atomic<DWORD> s_hwCode{0};
+    return s_hwCode;
+}
+inline std::atomic<ULONG_PTR>& GetVehLastHardwareAddress() {
+    static std::atomic<ULONG_PTR> s_hwAddr{0};
+    return s_hwAddr;
+}
+
+inline bool IsSevereHardwareException(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:
+        case EXCEPTION_IN_PAGE_ERROR:
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+        case EXCEPTION_PRIV_INSTRUCTION:
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        case EXCEPTION_FLT_DIVIDE_BY_ZERO:
+        case EXCEPTION_STACK_OVERFLOW:
+        case 0xC0000409: // STATUS_STACK_BUFFER_OVERRUN
+        case 0xC0000374: // STATUS_HEAP_CORRUPTION
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Clear the last observed hardware fault for the active Present/render thread before entering a guarded frame.
+inline void ResetLastHardwareFaultForCurrentThread() {
+    GetVehWatchThreadId().store(::GetCurrentThreadId(), std::memory_order_release);
+    GetVehLastHardwareCode().store(0, std::memory_order_release);
+    GetVehLastHardwareAddress().store(0, std::memory_order_release);
+}
+
+/// Format the last hardware exception observed on the active render thread (safe to call outside VEH).
+inline bool FormatLastHardwareFault(char* outBuf, size_t outBufSize) {
+    if (!outBuf || outBufSize == 0) return false;
+    outBuf[0] = '\0';
+    const DWORD code = GetVehLastHardwareCode().load(std::memory_order_acquire);
+    const ULONG_PTR addr = GetVehLastHardwareAddress().load(std::memory_order_acquire);
+    if (code == 0 && addr == 0) {
+        std::snprintf(outBuf, outBufSize, "none");
+        return false;
+    }
+
+    const char* modName = "unknown";
+    char pathBuf[MAX_PATH]{};
+    ULONG_PTR rva = 0;
+    HMODULE hMod = nullptr;
+    if (addr != 0 &&
+        ::GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(addr),
+            &hMod) &&
+        hMod != nullptr &&
+        ::GetModuleFileNameA(hMod, pathBuf, MAX_PATH) > 0) {
+        const char* base = std::strrchr(pathBuf, '\\');
+        modName = base ? (base + 1) : pathBuf;
+        rva = addr - reinterpret_cast<ULONG_PTR>(hMod);
+    }
+    std::snprintf(outBuf, outBufSize, "code=0x%08lX addr=0x%p (%s+0x%llX)",
+                  static_cast<unsigned long>(code),
+                  reinterpret_cast<void*>(addr),
+                  modName,
+                  static_cast<unsigned long long>(rva));
+    return true;
 }
 
 /// Check if a pointer is a valid memory address for safe COM / vtable dereferencing.
@@ -101,14 +174,21 @@ inline LONG WINAPI VrinjectVehHandler(PEXCEPTION_POINTERS pExceptionInfo) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    const DWORD code = pExceptionInfo->ExceptionRecord->ExceptionCode;
     const ULONG_PTR crashAddr = reinterpret_cast<ULONG_PTR>(pExceptionInfo->ExceptionRecord->ExceptionAddress);
     const ULONG_PTR base = GetVrinjectBase().load(std::memory_order_acquire);
     const ULONG_PTR end = GetVrinjectEnd().load(std::memory_order_acquire);
 
     if (base != 0 && end != 0 && crashAddr >= base && crashAddr < end) {
-        GetVehLastCode().store(pExceptionInfo->ExceptionRecord->ExceptionCode, std::memory_order_relaxed);
+        GetVehLastCode().store(code, std::memory_order_relaxed);
         GetVehLastAddress().store(crashAddr, std::memory_order_relaxed);
         GetVehObservedCount().fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const DWORD watchTid = GetVehWatchThreadId().load(std::memory_order_acquire);
+    if (watchTid != 0 && watchTid == ::GetCurrentThreadId() && IsSevereHardwareException(code)) {
+        GetVehLastHardwareCode().store(code, std::memory_order_release);
+        GetVehLastHardwareAddress().store(crashAddr, std::memory_order_release);
     }
 
     return EXCEPTION_CONTINUE_SEARCH;

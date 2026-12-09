@@ -76,3 +76,45 @@ TEST(OpenXRPacingLifecycleTest, HudAndCinemaQuadConfigurationRoundTrip) {
     EXPECT_TRUE(submitter.GetCinemaQuadConfig().enabled);
     EXPECT_FLOAT_EQ(submitter.GetCinemaQuadConfig().distance, 3.0f);
 }
+
+TEST(OpenXRPacingLifecycleTest, ScopedSubmissionGuardAbortsUncommittedAndRespectsCommit) {
+    OpenXRHealthMonitor health;
+    OpenXRFrameSubmitter submitter(&health);
+    OpenXRSwapchainManager swapchainMgr(&health);
+
+    EXPECT_FALSE(submitter.IsFrameBegun());
+    EXPECT_FALSE(swapchainMgr.HasAcquiredImages());
+    EXPECT_FALSE(swapchainMgr.HasAcquiredHudImage());
+
+    {
+        OpenXRFrameSubmitter::ScopedSubmissionGuard guard(&submitter, XR_NULL_HANDLE, &swapchainMgr);
+        // Uncommitted scope exit invokes AbortFrame safely without leaking state
+    }
+    EXPECT_EQ(submitter.GetState(), SubmitterState::WAIT_FRAME);
+
+    {
+        OpenXRFrameSubmitter::ScopedSubmissionGuard guard(&submitter, XR_NULL_HANDLE, &swapchainMgr);
+        guard.Commit();
+    }
+    EXPECT_EQ(submitter.GetState(), SubmitterState::WAIT_FRAME);
+
+    // Idempotent release helpers when nothing is acquired
+    swapchainMgr.ReleaseHudImageIfAcquired();
+    swapchainMgr.ReleaseImagesIfAcquired();
+    EXPECT_FALSE(swapchainMgr.HasAcquiredImages());
+    EXPECT_FALSE(swapchainMgr.HasAcquiredHudImage());
+}
+
+TEST(OpenXRPacingLifecycleTest, LastKnownEyePosesUnsetBeforeValidLocate) {
+    OpenXRHealthMonitor health;
+    OpenXRFrameSubmitter submitter(&health);
+
+    XrPosef leftPose{{0.1f, 0.2f, 0.3f, 0.9f}, {1.0f, 2.0f, 3.0f}};
+    XrPosef rightPose{{0.1f, 0.2f, 0.3f, 0.9f}, {1.5f, 2.0f, 3.0f}};
+    XrFovf leftFov{-0.5f, 0.5f, -0.5f, 0.5f};
+    XrFovf rightFov{-0.5f, 0.5f, -0.5f, 0.5f};
+
+    EXPECT_FALSE(submitter.GetLastKnownEyePoses(leftPose, leftFov, rightPose, rightFov));
+    EXPECT_FLOAT_EQ(leftPose.position.x, 1.0f);
+    EXPECT_FLOAT_EQ(rightPose.position.x, 1.5f);
+}

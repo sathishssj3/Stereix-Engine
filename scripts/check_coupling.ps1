@@ -54,22 +54,27 @@ if ($test_sources -lt $budget["test_sources"]) {
     Write-Host "PASS: Test sources: $test_sources (Budget: $($budget['test_sources']))" -ForegroundColor Green
 }
 
-$ctest_out = (ctest --test-dir build -N 2>$null | Select-Object -Last 1)
-if ($ctest_out -notmatch 'Total Tests:\s*([1-9]\d*)' -and (Test-Path "build\stereix-client")) {
-    $ctest_out = (ctest --test-dir "build\stereix-client" -N 2>$null | Select-Object -Last 1)
-} elseif ($ctest_out -notmatch 'Total Tests:\s*([1-9]\d*)' -and (Test-Path "build\nexvr-client")) {
-    $ctest_out = (ctest --test-dir "build\nexvr-client" -N 2>$null | Select-Object -Last 1)
-}
-if ($ctest_out -match 'Total Tests:\s*(\d+)') {
-    $test_registered = [int]$matches[1]
-    if ($test_registered -lt $budget["test_registered"]) {
-        Write-Host "FAIL: Registered tests dropped below budget. Expected >= $($budget['test_registered']), got $test_registered" -ForegroundColor Red
-        $failed = $true
+if (Test-Path "build") {
+    $ctest_out = (ctest --test-dir build -N 2>$null | Select-Object -Last 1)
+    if ($ctest_out -notmatch 'Total Tests:\s*([1-9]\d*)' -and (Test-Path "build\stereix-client")) {
+        $ctest_out = (ctest --test-dir "build\stereix-client" -N 2>$null | Select-Object -Last 1)
+    } elseif ($ctest_out -notmatch 'Total Tests:\s*([1-9]\d*)' -and (Test-Path "build\nexvr-client")) {
+        $ctest_out = (ctest --test-dir "build\nexvr-client" -N 2>$null | Select-Object -Last 1)
+    }
+    $global:LASTEXITCODE = 0
+    if ($ctest_out -match 'Total Tests:\s*(\d+)') {
+        $test_registered = [int]$matches[1]
+        if ($test_registered -lt $budget["test_registered"]) {
+            Write-Host "FAIL: Registered tests dropped below budget. Expected >= $($budget['test_registered']), got $test_registered" -ForegroundColor Red
+            $failed = $true
+        } else {
+            Write-Host "PASS: Registered tests: $test_registered (Budget: $($budget['test_registered']))" -ForegroundColor Green
+        }
     } else {
-        Write-Host "PASS: Registered tests: $test_registered (Budget: $($budget['test_registered']))" -ForegroundColor Green
+        Write-Host "WARN: Could not parse ctest output." -ForegroundColor Yellow
     }
 } else {
-    Write-Host "WARN: Could not parse ctest output." -ForegroundColor Yellow
+    Write-Host "SKIP: build/ directory not present; skipping registered CTest count." -ForegroundColor Yellow
 }
 
 # 5. FrameCoordinator Degree
@@ -77,6 +82,7 @@ $graphifyCmd = Get-Command graphify -ErrorAction SilentlyContinue
 if ($graphifyCmd) {
     try {
         $graphify_out = (& graphify explain "FrameCoordinator" 2>$null | Select-String "Degree")
+        $global:LASTEXITCODE = 0
         if ($graphify_out -match 'Degree:\s*(\d+)') {
             $degree = [int]$matches[1]
             if ($degree -gt $budget["framecoordinator_degree"]) {
@@ -89,6 +95,7 @@ if ($graphifyCmd) {
             Write-Host "WARN: Could not parse graphify output." -ForegroundColor Yellow
         }
     } catch {
+        $global:LASTEXITCODE = 0
         Write-Host "WARN: graphify execution failed: $_" -ForegroundColor Yellow
     }
 } else {
@@ -101,3 +108,5 @@ if ($failed) {
 }
 
 Write-Host "All ratchets passed!" -ForegroundColor Green
+$global:LASTEXITCODE = 0
+exit 0

@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 language: "en-US"
 early_access: false
-tone_instructions: "You are reviewing Stereix Engine, an autonomous real-time 6DOF VR injection engine and spatial AI platform. Focus on C++ memory safety, graphics API hook stability (Direct3D 11/12 and Vulkan), OpenXR frame synchronization, security barriers (preventing anti-cheat bans and unauthorized IPC), and clean TypeScript practices. Avoid nitpicking trivial styling."
+tone_instructions: "Review Stereix Engine (C++/DX11/DX12/Vulkan/OpenXR, Electron/TS): focus on memory safety, GPU hook stability, OpenXR sync, IPC/anti-cheat security boundaries, and TypeScript rigor. Avoid minor style nitpicks."
 
 reviews:
   profile: "chill"
@@ -17,6 +17,10 @@ reviews:
       - "main"
 
   path_filters:
+    - "!.agents/**"
+    - "!docs/**"
+    - "!skills-lock.json"
+    - "!stereix-docs/landing-page/public/**"
     - "!build/**"
     - "!stereix-client/build/**"
     - "!stereix-client/launcher/dist-electron/**"

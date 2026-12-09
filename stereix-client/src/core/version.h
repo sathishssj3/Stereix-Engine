@@ -5,7 +5,7 @@
 // ============================================================================
 
 #ifndef NEXVR_ENGINE_VERSION
-#define NEXVR_ENGINE_VERSION "0.1.122"
+#define NEXVR_ENGINE_VERSION "0.1.169"
 #endif
 
 #ifndef NEXVR_ENGINE_NAME

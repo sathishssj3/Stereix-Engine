@@ -160,6 +160,37 @@ export function SettingsView({
     }
   };
 
+  const handleRollbackUpdate = async () => {
+    if (checking || !window.ag?.update?.rollback) return;
+    setChecking(true);
+    setFeedbackMsg('Rolling back to previous verified OTA engine snapshot (N-1)...');
+    try {
+      const rb = await window.ag.update.rollback();
+      if (rb?.ok && rb.restoredVersion) {
+        const st = await window.ag.update.getStatus();
+        onUpdateStatusChange({
+          checking: false,
+          hasUpdate: false,
+          updated: st.timestamp > 0,
+          version: st.version,
+          previousVersion: st.previousVersion,
+          canRollback: st.canRollback,
+          changelog: st.changelog,
+          features: st.features,
+          fixes: st.fixes,
+        });
+        setFeedbackMsg(`Rolled back cleanly to verified v${rb.restoredVersion}.`);
+      } else {
+        setFeedbackMsg(`Rollback unavailable: ${rb?.error || 'No verified backup'}`);
+      }
+    } catch (e: any) {
+      setFeedbackMsg(`Rollback failed: ${e?.message || 'Error restoring backup'}`);
+    } finally {
+      setChecking(false);
+      setTimeout(() => setFeedbackMsg(null), 6000);
+    }
+  };
+
   const Toggle = ({ value, onToggle }: { value: boolean; onToggle: () => void }) => (
     <div className={`ag-toggle ${value ? 'on' : 'off'}`} onClick={onToggle} />
   );
@@ -336,6 +367,28 @@ export function SettingsView({
               </div>
 
               <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                {updateStatus?.canRollback && (
+                  <button
+                    onClick={handleRollbackUpdate}
+                    disabled={checking}
+                    title={`Restore verified N-1 build (${updateStatus.previousVersion || 'previous'})`}
+                    style={{
+                      background: 'rgba(245, 196, 105, 0.08)',
+                      border: '1px solid rgba(245, 196, 105, 0.45)',
+                      color: '#F5C469',
+                      borderRadius: 4,
+                      padding: '7px 14px',
+                      fontFamily: 'var(--ag-font-display)',
+                      fontSize: 11,
+                      letterSpacing: '0.06em',
+                      fontWeight: 700,
+                      cursor: checking ? 'wait' : 'pointer',
+                      transition: 'all 0.2s ease',
+                    }}
+                  >
+                    ROLLBACK ({updateStatus.previousVersion || 'N-1'})
+                  </button>
+                )}
                 <button
                   onClick={handleOpenUpdatesFolder}
                   style={{

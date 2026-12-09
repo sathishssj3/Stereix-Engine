@@ -19,6 +19,7 @@
 #include "core/engine_detector.h"
 #include "core/engine_scanners/universal_scanner.h"
 #include "core/frame_coordinator.h"
+#include "vr/vr_session_orchestrator.h"
 
 namespace vrinject {
 
@@ -49,11 +50,13 @@ public:
         
         m_engineDetector = std::make_unique<EngineDetector>();
         m_universalScanner = std::make_unique<engine_scanners::UniversalScanner>();
+        m_vrOrchestrator = std::make_unique<VrSessionOrchestrator>();
         m_frameCoordinator = std::make_unique<FrameCoordinator>();
     }
 
     void Shutdown() {
         m_frameCoordinator.reset();
+        m_vrOrchestrator.reset();
         m_universalScanner.reset();
         m_engineDetector.reset();
 
@@ -94,6 +97,7 @@ public:
     
     EngineDetector* GetEngineDetector() const { return m_engineDetector.get(); }
     engine_scanners::UniversalScanner* GetUniversalScanner() const { return m_universalScanner.get(); }
+    VrSessionOrchestrator* GetVrOrchestrator() const { return m_vrOrchestrator.get(); }
     FrameCoordinator* GetFrameCoordinator() const { return m_frameCoordinator.get(); }
 
 private:
@@ -119,6 +123,7 @@ private:
 
     std::unique_ptr<EngineDetector> m_engineDetector;
     std::unique_ptr<engine_scanners::UniversalScanner> m_universalScanner;
+    std::unique_ptr<VrSessionOrchestrator> m_vrOrchestrator;
     std::unique_ptr<FrameCoordinator> m_frameCoordinator;
 };
 

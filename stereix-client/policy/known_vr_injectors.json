@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "expiresAt": 1893456000,
+  "hard_refuse_modules": [
+    "uevrbackend.dll",
+    "uevrinjector.dll",
+    "uuvr.dll",
+    "uuvr_mono.dll",
+    "uuvr_il2cpp.dll",
+    "portxr.dll",
+    "portxr_openxr.dll",
+    "vorpxcontrol64.dll",
+    "vorpxhook64.dll",
+    "realvr_dx12.dll",
+    "realvr_dx11.dll"
+  ],
+  "coexist_openxr_layers": {
+    "ofxr_bridge": [
+      "ofxr_bridge",
+      "ofxrbridgetray.exe",
+      "xr_apilayer_ofxr_bridge"
+    ],
+    "openxr_toolkit": [
+      "xr_apilayer_novendor_toolkit",
+      "openxr_toolkit"
+    ]
+  },
+  "coexist_hookchain_warnings": [
+    "specialk64.dll",
+    "specialk32.dll",
+    "reshade64.dll",
+    "cyber_engine_tweaks.asi"
+  ],
+  "idle_loaders_allowed": [
+    "openxr_loader.dll",
+    "openvr_api.dll"
+  ],
+  "runtime_client_modules": [
+    "libovrplatform64_1.dll",
+    "oculus_openxr_64.dll",
+    "vrclient_x64.dll",
+    "virtualdesktop.xr.dll"
+  ]
+}

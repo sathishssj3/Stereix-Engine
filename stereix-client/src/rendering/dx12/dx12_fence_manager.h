@@ -20,11 +20,16 @@ public:
     void Shutdown();
 
     // Emits a signal to the command queue and increments the internal fence value.
-    // Returns the fence value that was just queued for signaling.
+    // Returns the fence value that was just queued for signaling, or 0 on failure.
     uint64_t Signal(ID3D12CommandQueue* commandQueue);
+
+    // Queues a GPU-side wait on commandQueue for fenceValue (cross-queue synchronization).
+    bool WaitOnQueue(ID3D12CommandQueue* commandQueue, uint64_t fenceValue);
 
     // Blocks the CPU until the given fence value has been completed by the GPU.
     void WaitForFenceValue(uint64_t fenceValue);
+
+    ID3D12Fence* GetFence() const { return m_fence.Get(); }
 
     // Queues a COM object for release once the specified fence value is completed.
     void DeferRelease(Microsoft::WRL::ComPtr<IUnknown> resource, uint64_t fenceValue);

@@ -34,7 +34,15 @@ public:
     const std::vector<D3D12_RESOURCE_BARRIER>& GetPendingBarriers() const;
 
     // Emits pending barriers to the command list and clears the pending list.
-    void FlushBarriers(ID3D12GraphicsCommandList* commandList);
+    // Returns false if any barrier faulted under SEH (e.g., freed game resource).
+    bool FlushBarriers(ID3D12GraphicsCommandList* commandList, ID3D12Resource** outFirstFaultResource = nullptr);
+
+    // Discards pending un-flushed barriers cleanly on command list abort/error.
+    void ClearPendingBarriers();
+
+    // Captures / restores tracked state map across a discarded command list retry.
+    std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> CaptureStatesSnapshot() const;
+    void RestoreStatesSnapshot(const std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES>& snapshot);
 
     // Clears all tracking data
     void Clear();

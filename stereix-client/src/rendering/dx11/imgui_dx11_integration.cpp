@@ -131,29 +131,44 @@ void ImGuiDX11Integration::Render(ID3D11Device* device, ID3D11DeviceContext* con
     vp.TopLeftY = 0.0f;
     context->RSSetViewports(1, &vp);
 
-    // Generate ImGui DrawData EXACTLY ONCE per frame
+    // Generate ImGui DrawData EXACTLY ONCE per frame at exact eye render-target dimensions
+    OverlayManager::GetInstance().SetRenderTargetSize(
+        static_cast<float>(texDesc.Width),
+        static_cast<float>(texDesc.Height));
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
 
     OverlayManager::GetInstance().Render();
+    OverlayManager::GetInstance().ClearRenderTargetSize();
 
     // Stereoscopic Convergence (direct eye-buffer fallback when HUD Quad layer is unavailable):
     // Note: ImGui_ImplDX11_RenderDrawData overwrites RSSetViewports to TopLeftX=0 internally,
     // so horizontal stereo shift MUST be applied via drawData->DisplayPos.x (not vp.TopLeftX).
-    float stereoOffset = texDesc.Width * 0.022f; // ~2.2% horizontal nasal convergence
-
     ImDrawData* drawData = ImGui::GetDrawData();
     if (drawData && drawData->TotalVtxCount > 0) {
         const ImVec2 origDisplayPos = drawData->DisplayPos;
+        float leftShiftX = 0.0f, leftShiftY = 0.0f;
+        OverlayManager::GetInstance().GetEyeConvergenceOffsetPixels(
+            0, static_cast<float>(texDesc.Width), static_cast<float>(texDesc.Height), leftShiftX, leftShiftY);
 
-        // 1. Draw into Left Eye (shift menu rightward toward nose => DisplayPos.x -= stereoOffset)
-        drawData->DisplayPos.x = origDisplayPos.x - stereoOffset;
+        // 1. Draw into Left Eye (converged through Left Eye OpenXR asymmetric FOV + IPD)
+        drawData->DisplayPos.x = origDisplayPos.x - leftShiftX;
+        drawData->DisplayPos.y = origDisplayPos.y - leftShiftY;
         context->OMSetRenderTargets(1, &rtvLeft, nullptr);
         ImGui_ImplDX11_RenderDrawData(drawData);
 
-        // 2. Draw into Right Eye (shift menu leftward toward nose => DisplayPos.x += stereoOffset)
+        // 2. Draw into Right Eye (converged through Right Eye OpenXR asymmetric FOV + IPD)
         if (rtvRight) {
-            drawData->DisplayPos.x = origDisplayPos.x + stereoOffset;
+            D3D11_TEXTURE2D_DESC rightDesc = texDesc;
+            if (rightDest && rightDest != leftDest) {
+                rightDest->GetDesc(&rightDesc);
+            }
+            float rightShiftX = 0.0f, rightShiftY = 0.0f;
+            OverlayManager::GetInstance().GetEyeConvergenceOffsetPixels(
+                1, static_cast<float>(rightDesc.Width), static_cast<float>(rightDesc.Height), rightShiftX, rightShiftY);
+
+            drawData->DisplayPos.x = origDisplayPos.x - rightShiftX;
+            drawData->DisplayPos.y = origDisplayPos.y - rightShiftY;
             context->OMSetRenderTargets(1, &rtvRight, nullptr);
             ImGui_ImplDX11_RenderDrawData(drawData);
         }

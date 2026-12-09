@@ -34,7 +34,7 @@ bool OpenXRSwapchainManager::CreateSwapchain(XrSession session, int64_t format, 
     createInfo.mipCount = 1;
     createInfo.faceCount = 1;
     createInfo.sampleCount = 1;
-    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
 
     XrResult res = xrCreateSwapchain(session, &createInfo, &outSwapchain);
     if (XR_FAILED(res)) {
@@ -83,6 +83,9 @@ bool OpenXRSwapchainManager::CreateSwapchain(XrSession session, int64_t format, 
 }
 
 void OpenXRSwapchainManager::Shutdown() {
+    leftAcquired_ = false;
+    rightAcquired_ = false;
+    hudAcquired_ = false;
     if (leftSwapchain_ != XR_NULL_HANDLE) {
         xrDestroySwapchain(leftSwapchain_);
         leftSwapchain_ = XR_NULL_HANDLE;
@@ -109,6 +112,7 @@ void OpenXRSwapchainManager::Shutdown() {
 }
 
 bool OpenXRSwapchainManager::CreateHudSwapchain(XrSession session, int64_t format, uint32_t width, uint32_t height, GraphicsBackend backendAPI) {
+    hudAcquired_ = false;
     if (hudSwapchain_ != XR_NULL_HANDLE) {
         xrDestroySwapchain(hudSwapchain_);
         hudSwapchain_ = XR_NULL_HANDLE;
@@ -164,7 +168,11 @@ bool OpenXRSwapchainManager::CreateHudSwapchain(XrSession session, int64_t forma
 bool OpenXRSwapchainManager::AcquireHudImage(uint32_t& outIndex) {
     if (hudSwapchain_ == XR_NULL_HANDLE) return false;
     XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    return XR_SUCCEEDED(xrAcquireSwapchainImage(hudSwapchain_, &acquireInfo, &outIndex));
+    if (XR_SUCCEEDED(xrAcquireSwapchainImage(hudSwapchain_, &acquireInfo, &outIndex))) {
+        hudAcquired_ = true;
+        return true;
+    }
+    return false;
 }
 
 bool OpenXRSwapchainManager::WaitHudImage() {
@@ -175,12 +183,26 @@ bool OpenXRSwapchainManager::WaitHudImage() {
 }
 
 bool OpenXRSwapchainManager::ReleaseHudImage() {
-    if (hudSwapchain_ == XR_NULL_HANDLE) return false;
+    if (hudSwapchain_ == XR_NULL_HANDLE) {
+        hudAcquired_ = false;
+        return false;
+    }
     XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    return XR_SUCCEEDED(xrReleaseSwapchainImage(hudSwapchain_, &releaseInfo));
+    const XrResult res = xrReleaseSwapchainImage(hudSwapchain_, &releaseInfo);
+    hudAcquired_ = false;
+    return XR_SUCCEEDED(res);
+}
+
+void OpenXRSwapchainManager::ReleaseHudImageIfAcquired() {
+    if (hudAcquired_) {
+        ReleaseHudImage();
+    }
 }
 
 bool OpenXRSwapchainManager::AcquireImages(uint32_t& outLeftIndex, uint32_t& outRightIndex) {
+    if (leftSwapchain_ == XR_NULL_HANDLE || rightSwapchain_ == XR_NULL_HANDLE) {
+        return false;
+    }
     XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     
     XrResult resL = xrAcquireSwapchainImage(leftSwapchain_, &acquireInfo, &outLeftIndex);
@@ -188,12 +210,18 @@ bool OpenXRSwapchainManager::AcquireImages(uint32_t& outLeftIndex, uint32_t& out
         if (healthMonitor_) healthMonitor_->RecordAcquireTimeout();
         return false;
     }
+    leftAcquired_ = true;
 
     XrResult resR = xrAcquireSwapchainImage(rightSwapchain_, &acquireInfo, &outRightIndex);
     if (XR_FAILED(resR)) {
+        // Never leak the already-acquired left swapchain image if right acquire fails.
+        XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo);
+        leftAcquired_ = false;
         if (healthMonitor_) healthMonitor_->RecordAcquireTimeout();
         return false;
     }
+    rightAcquired_ = true;
     return true;
 }
 
@@ -214,13 +242,34 @@ bool OpenXRSwapchainManager::WaitImages() {
 bool OpenXRSwapchainManager::ReleaseImages() {
     XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
-    XrResult resL = xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo);
-    if (XR_FAILED(resL)) return false;
+    bool okL = true;
+    if (leftSwapchain_ != XR_NULL_HANDLE) {
+        okL = XR_SUCCEEDED(xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo));
+    }
+    leftAcquired_ = false;
 
-    XrResult resR = xrReleaseSwapchainImage(rightSwapchain_, &releaseInfo);
-    if (XR_FAILED(resR)) return false;
+    bool okR = true;
+    if (rightSwapchain_ != XR_NULL_HANDLE) {
+        okR = XR_SUCCEEDED(xrReleaseSwapchainImage(rightSwapchain_, &releaseInfo));
+    }
+    rightAcquired_ = false;
 
-    return true;
+    return okL && okR;
+}
+
+void OpenXRSwapchainManager::ReleaseImagesIfAcquired() {
+    if (!leftAcquired_ && !rightAcquired_) {
+        return;
+    }
+    XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (leftAcquired_ && leftSwapchain_ != XR_NULL_HANDLE) {
+        xrReleaseSwapchainImage(leftSwapchain_, &releaseInfo);
+    }
+    leftAcquired_ = false;
+    if (rightAcquired_ && rightSwapchain_ != XR_NULL_HANDLE) {
+        xrReleaseSwapchainImage(rightSwapchain_, &releaseInfo);
+    }
+    rightAcquired_ = false;
 }
 
 ID3D11Texture2D* OpenXRSwapchainManager::GetLeftSwapchainImage(uint32_t index) const {
@@ -268,7 +317,7 @@ VkImage OpenXRSwapchainManager::GetHudSwapchainImageVulkan(uint32_t index) const
     return hudImagesVulkan_[index].image;
 }
 
-int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsBackend backendAPI, int64_t gameFormat) {
+int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsBackend backendAPI, int64_t gameFormat, bool preferHighPrecision) {
     uint32_t fmtCount = 0;
     if (XR_FAILED(xrEnumerateSwapchainFormats(session, 0, &fmtCount, nullptr)) || fmtCount == 0) {
         return (backendAPI == GraphicsBackend::Vulkan) ? 43 : 28;
@@ -295,28 +344,37 @@ int64_t OpenXRSwapchainManager::SelectOptimalFormat(XrSession session, GraphicsB
         return 43; // fallback: VK_FORMAT_R8G8B8A8_SRGB
     } else {
         std::vector<int64_t> familyPreference;
-        if (gameFormat == 28 || gameFormat == 29) {
+        if (preferHighPrecision) {
+            // H1: Prefer FP16 linear (10) to avoid dark-gradient quantization in linear UNORM,
+            // falling back to hardware _SRGB (29/91) before linear UNORM (24/28/87).
+            familyPreference = {10, 29, 91, 24, 28, 87};
+        } else if (gameFormat == 29) {
+            familyPreference = {29, 28};
+        } else if (gameFormat == 28) {
             familyPreference = {28, 29};
-        } else if (gameFormat == 87 || gameFormat == 91) {
+        } else if (gameFormat == 91) {
+            familyPreference = {91, 87};
+        } else if (gameFormat == 87) {
             familyPreference = {87, 91};
         } else if (gameFormat == 24) {
-            familyPreference = {24};
+            familyPreference = {10, 29, 91, 24};
         } else if (gameFormat == 10) {
             familyPreference = {10};
         } else {
-            familyPreference = {gameFormat, 28, 87, 24, 29, 91, 10};
+            familyPreference = {gameFormat, 10, 29, 91, 24, 28, 87};
         }
 
         for (int64_t pref : familyPreference) {
             for (int64_t supported : fmts) {
                 if (supported == pref) {
-                    LOG_DEBUG("OpenXRSwapchainManager: Selected DXGI swapchain format %lld matching game family", pref);
+                    LOG_INFO("OpenXRSwapchainManager: Selected DXGI swapchain format %lld (gameFmt=%lld, preferFp16=%d)",
+                             pref, gameFormat, preferHighPrecision ? 1 : 0);
                     return pref;
                 }
             }
         }
 
-        const int64_t dxgiPreferred[] = {28, 87, 24, 29, 91, 10, 2};
+        const int64_t dxgiPreferred[] = {29, 91, 24, 28, 87, 10, 2};
         for (int64_t pref : dxgiPreferred) {
             for (int64_t supported : fmts) {
                 if (supported == pref) {

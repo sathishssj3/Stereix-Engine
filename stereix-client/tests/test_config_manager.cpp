@@ -184,6 +184,26 @@ TEST_F(ConfigManagerTest, HierarchicalParentDirectoryDiscovery) {
     EXPECT_TRUE(result);
     EXPECT_FLOAT_EQ(config.GetConfig().ipd, 0.075f);
     EXPECT_FLOAT_EQ(config.GetConfig().convergence, 18.0f);
+    EXPECT_FALSE(config.GetConfig().enableLayer2Adapter);
+}
+
+TEST_F(ConfigManagerTest, Layer2AdapterDefaultsOffAndRoundTrips) {
+    vrinject::ConfigManager& config = (*vrinject::SubsystemContext::Get().GetConfig());
+    ASSERT_TRUE(config.Load(testDir.string()));
+    EXPECT_FALSE(config.GetConfig().enableLayer2Adapter);
+    EXPECT_FALSE(config.GetConfig().allowSyntheticFppViewmodel);
+    EXPECT_FALSE(config.GetConfig().thirdPersonObstructionCleared);
+
+    config.GetConfigMutable().enableLayer2Adapter = true;
+    config.GetConfigMutable().allowSyntheticFppViewmodel = true;
+    config.GetConfigMutable().thirdPersonObstructionCleared = true;
+    ASSERT_TRUE(config.Save());
+
+    vrinject::ConfigManager reloaded;
+    ASSERT_TRUE(reloaded.Load(testDir.string()));
+    EXPECT_TRUE(reloaded.GetConfig().enableLayer2Adapter);
+    EXPECT_TRUE(reloaded.GetConfig().allowSyntheticFppViewmodel);
+    EXPECT_TRUE(reloaded.GetConfig().thirdPersonObstructionCleared);
 }
 
 TEST_F(ConfigManagerTest, PerGameEngineProfileOverrides) {
@@ -259,4 +279,68 @@ TEST_F(ConfigManagerTest, HostExecutableDirectoryFallbackDiscovery) {
     EXPECT_EQ(config.GetConfig().api, "DX12");
     EXPECT_TRUE(config.GetConfig().reverseZ);
     EXPECT_EQ(config.GetConfig().matrixPrecision, "Float32");
+}
+
+TEST_F(ConfigManagerTest, UniversalVrSwapchainAndCameraFieldsRoundTripAndClamp) {
+    vrinject::ConfigManager& config = (*vrinject::SubsystemContext::Get().GetConfig());
+    ASSERT_TRUE(config.Load(testDir.string()));
+
+    const auto& defs = config.GetConfig();
+    EXPECT_FLOAT_EQ(defs.hudYawDeadzoneDeg, 18.0f);
+    EXPECT_EQ(defs.vrRenderWidth, 0u);
+    EXPECT_EQ(defs.vrRenderHeight, 0u);
+    EXPECT_TRUE(defs.blockAltEnterFullscreen);
+    EXPECT_FLOAT_EQ(defs.fppHeadBobScale, 0.0f);
+    EXPECT_TRUE(defs.autoDisableHostilePostFx);
+    EXPECT_FLOAT_EQ(defs.sharpenStrength, 0.55f);
+
+    std::ofstream outFile(configPath);
+    outFile << R"({
+        "hudYawDeadzoneDeg": 12.0,
+        "vrRenderWidth": 2179,
+        "vrRenderHeight": 1666,
+        "blockAltEnterFullscreen": false,
+        "fppHeadBobScale": 1.5,
+        "autoDisableHostilePostFx": false,
+        "sharpenStrength": 0.72
+    })";
+    outFile.close();
+
+    ASSERT_TRUE(config.Load(testDir.string()));
+    const auto& loaded = config.GetConfig();
+    EXPECT_FLOAT_EQ(loaded.hudYawDeadzoneDeg, 12.0f);
+    EXPECT_EQ(loaded.vrRenderWidth, 2176u);  // Floored to 8-px multiple
+    EXPECT_EQ(loaded.vrRenderHeight, 1664u);
+    EXPECT_FALSE(loaded.blockAltEnterFullscreen);
+    EXPECT_FLOAT_EQ(loaded.fppHeadBobScale, 1.0f); // Clamped to [0, 1]
+    EXPECT_FALSE(loaded.autoDisableHostilePostFx);
+    EXPECT_FLOAT_EQ(loaded.sharpenStrength, 0.72f);
+
+    ASSERT_TRUE(config.Save());
+    vrinject::ConfigManager reloaded;
+    ASSERT_TRUE(reloaded.Load(testDir.string()));
+    EXPECT_EQ(reloaded.GetConfig().vrRenderWidth, 2176u);
+    EXPECT_EQ(reloaded.GetConfig().vrRenderHeight, 1664u);
+    EXPECT_FLOAT_EQ(reloaded.GetConfig().sharpenStrength, 0.72f);
+}
+
+TEST_F(ConfigManagerTest, HandInteractionOptInDefaultsAndRoundTrip) {
+    vrinject::ConfigManager& config = (*vrinject::SubsystemContext::Get().GetConfig());
+    ASSERT_TRUE(config.Load(testDir.string()));
+
+    const auto& defs = config.GetConfig();
+    EXPECT_FALSE(defs.enableHandInteraction);
+    EXPECT_TRUE(defs.handInteractionControllerFallback);
+    EXPECT_FALSE(defs.handInteractionAllowInputActivateFallback);
+
+    config.GetConfigMutable().enableHandInteraction = true;
+    config.GetConfigMutable().handInteractionControllerFallback = false;
+    config.GetConfigMutable().handInteractionAllowInputActivateFallback = true;
+    ASSERT_TRUE(config.Save());
+
+    vrinject::ConfigManager reloaded;
+    ASSERT_TRUE(reloaded.Load(testDir.string()));
+    EXPECT_TRUE(reloaded.GetConfig().enableHandInteraction);
+    EXPECT_FALSE(reloaded.GetConfig().handInteractionControllerFallback);
+    EXPECT_TRUE(reloaded.GetConfig().handInteractionAllowInputActivateFallback);
 }

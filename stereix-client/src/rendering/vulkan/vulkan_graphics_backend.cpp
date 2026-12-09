@@ -595,10 +595,16 @@ void VulkanGraphicsBackend::SubmitStereoFrame(
                                                 oxrSwapchain,
                                                 leftDest, rightDest,
                                                 leftPose, leftFov, rightPose, rightFov)) {
+            openxr::OpenXRFrameSubmitter::ScopedSubmissionGuard oxrGuard(
+                oxrSubmitter, xrRuntime->GetSession(), oxrSwapchain);
             currentSnapshot.leftPose = leftPose;
             currentSnapshot.leftFov = leftFov;
             currentSnapshot.rightPose = rightPose;
             currentSnapshot.rightFov = rightFov;
+            OverlayManager::GetInstance().SetEyeStereoCalibrationRadians(
+                leftFov.angleLeft, leftFov.angleRight, leftFov.angleDown, leftFov.angleUp,
+                rightFov.angleLeft, rightFov.angleRight, rightFov.angleDown, rightFov.angleUp,
+                params.ipd);
 
             // Try stereo rendering first if the heuristic found a camera.
             // If stereo is not attempted or fails, fall back to the proven
@@ -713,7 +719,9 @@ void VulkanGraphicsBackend::SubmitStereoFrame(
 
                     // Render In-Headset VR Dashboard if active
                     if (OverlayManager::GetInstance().IsOverlayVisible() && leftDest) {
-                        VkExtent2D ext = { currentSnapshot.width, currentSnapshot.height };
+                        const uint32_t eyeW = (oxrSwapchain && oxrSwapchain->GetWidth() > 0) ? oxrSwapchain->GetWidth() : currentSnapshot.width;
+                        const uint32_t eyeH = (oxrSwapchain && oxrSwapchain->GetHeight() > 0) ? oxrSwapchain->GetHeight() : currentSnapshot.height;
+                        VkExtent2D ext = { eyeW, eyeH };
                         ImGuiVulkanIntegration::GetInstance().Render(cmd, leftDest, rightDest, ext);
                     }
 
@@ -870,6 +878,7 @@ void VulkanGraphicsBackend::SubmitStereoFrame(
                 oxrSwapchain, currentSnapshot.width,
                 currentSnapshot.height, currentSnapshot.width,
                 currentSnapshot.height);
+            oxrGuard.Commit();
 
             stateMonitor.UpdateStereoHealth(stereoOk || (currentSnapshot.backBuffer != nullptr));
             stateMonitor.UpdateOpenXrHealth(true);

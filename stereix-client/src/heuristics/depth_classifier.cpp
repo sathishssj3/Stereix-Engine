@@ -30,6 +30,7 @@ void DepthClassifier::Classify(DepthCandidate& candidate) {
             // Invalid or non-depth format
             candidate.valid = false;
             candidate.classifierScore = 0.0f;
+            candidate.rejectionReason = "non_depth_format";
             return;
     }
     

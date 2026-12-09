@@ -446,6 +446,65 @@ The In-Headset ImGui VR Overlay dashboard is implemented across all supported gr
   7. **Backend & Edge Hardening (`HIGH-02`/`HIGH-03`/`MED-07`/`MED-08`)**: Separate access vs refresh JWTs (`typ`, distinct signing key, `algorithms: ['HS256']`, unique `jti`, SHA-256 hashed refresh tokens in DB, revoke all on password change); default `NODE_ENV` to `'production'`; validate S3 release keys (`releases/` prefix, no traversal); use constant-time secret checks and never store raw client IPs or personal emails in Cloudflare functions.
   8. **Binary Hardening (`MED-01`)**: Keep `/guard:ehcont`, `/sdl`, `/Brepro`, `/CETCOMPAT`, and `VRINJECT_FILE_BASENAME` (`/d1trimfile`) enabled so release binaries expose zero local developer paths.
 
+### FEAT-12 / M1: Universal VR Foundation — Layer 1 Core, DX12 Barrier/DRED/OSR Hardening & Quest 3 VDXR Pipeline (v0.1.123)
+- **Scope**: Layer 1 Universal Core ONLY (zero game-specific offsets, zero REFramework dependency, zero modifications to game directories or Denuvo-protected executables).
+- **Key Deliverables**:
+  1. **Versioned Engine Adapter C ABI v1** (`stereix-client/include/stereix/engine_adapter_abi.h`): Pure C POD contract (`IStereixEngineAdapter`, 5-step `StereixStereoTier`, truthful `StereixCameraControlMode`, independent capability bits, mandatory `RestoreOriginalState`) decoupling Layer 1 Universal Core from future Layer 2 engine adapters.
+  2. **Coherent 6DOF Pose Rig, Multi-Signal Theater Classifier, Lazy-Follow HUD & Orchestrator** (`vr_pose_rig.*`, `scene_mode_classifier.*`, `hud_layer_controller.*`, `vr_session_orchestrator.*`, owned by `SubsystemContext` with zero new singletons and zero `FrameCoordinator` degree increase — held at `48/50`):
+     - Lock-free seqlock `VrFramePosePacket` latching HMD + L/R eyes + L/R controller grip & aim poses at one `predictedDisplayTime`, with gravity-leveled recenter and NaN/tracking-loss preservation.
+     - Multi-signal `SceneModeClassifier` (`150 ms` enter / `300 ms` exit hysteresis, `2.0 s` cut anchor hold, angular velocity capped at `0.25 < 0.65` so combat spins never false-trigger Theater).
+     - `HudLayerController` (`60°` lazy-follow yaw cone, Theater suppression, and strict gating of `requestHideOriginalGameHud` on `selectiveSeparationVerified` so original PC HUD is preserved untouched until selective separation + restoration are verified).
+     - 5-step `ResolveStereoTier` honoring the locked Product Owner 72 Hz stability priority on `<= 6 GB` VRAM GPUs (e.g. RTX 3050 Laptop 6 GB) by preferring AER/OSR over forcing heavy Native Dual-Eye in `Auto` mode.
+  3. **DX12 Hardening, Telemetry & Tier 3 OSR** (`dx12_command_state_tracker.*`, `dx12_dred_diagnostics.*`, `dx12_gpu_profiler.*`, `dx12_upscaler_observer.*`, `dx12_osr_reconstructor.*`, `shaders/osr_stereo.hlsl`):
+     - Command-list-deferred, per-subresource, per-queue DX12 barrier tracking via `DX12BarrierBridge` (strictly `hooks -> rendering` layering, never `rendering -> hooks`) hooking `ResourceBarrier`, `Reset`, `ExecuteCommandLists`, and `ID3D12GraphicsCommandList7::Barrier`. Eliminated blind `ForceResourceState(depthTex, D3D12_RESOURCE_STATE_DEPTH_WRITE)` and non-RTV `camTex -> RENDER_TARGET` invalid barriers caught by `cmdList->Close()` + `GetDeviceRemovedReason()`.
+     - Drained all in-flight GPU fences in `DX12StereoResourceManager::HandleResize()` and `SetTargetFormat()` prior to resetting eye textures and overwriting all 3 UAV descriptor ring slots.
+     - Added opt-in DRED diagnostics, `IDXGIAdapter3` dedicated/shared VRAM telemetry, DX12 GPU timestamp pass profiler, read-only Streamline/DLSS-G & FidelityFX observer, and clean-room 4-pass `osr_stereo.hlsl` compiling cleanly across `fxc` (`cs_5_0`), `dxc` (`cs_6_0`), and `glslc` (SPIR-V).
+  4. **OpenXR Quest 3 / VDXR & Config/UI Sync** (`openxr_runtime_manager.*`, `openxr_frame_submitter.*`, `input_manager.*`, `frame_coordinator.cpp`, `overlay_manager.cpp`, `config_manager.*`, Launcher TS):
+     - Queries and logs live `runtimeName`, `systemName`, `recommendedEyeWidth/Height`, active interaction profile, dual `STAGE`/`LOCAL` spaces, and optional `XR_KHR_composition_layer_depth` / `cylinder` / `XR_FB_display_refresh_rate` extensions.
+     - Allocates OpenXR swapchain at recommended eye resolution (square-pixel aspect, 8px aligned) + dedicated `1280×720` HUD swapchain, binds L/R 6DOF `grip/pose` & `aim/pose` spaces + HUD quick-toggle chord (`Left Grip + L3` / `F9` / `Ctrl+H`), and displays truthful active stereo tier, camera control mode, VRAM, and GPU/CPU timing in `OverlayManager`.
+- **Rules to Preserve Forever**:
+  1. Never add upward `rendering -> hooks` dependencies (keep barrier/draw telemetry in `DX12BarrierBridge` inside `src/rendering/dx12/`).
+  2. Never assume `D3D12_RESOURCE_STATE_DEPTH_WRITE` for depth buffers or `D3D12_RESOURCE_STATE_RENDER_TARGET` for non-RTV color textures; always verify via `DX12BarrierBridge::TryGetTrackedResourceState()` or `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` and check `cmdList->Close()` + `GetDeviceRemovedReason()`.
+  3. Always drain in-flight fences before recreating eye textures or mutating UAV descriptors across ring-buffer slots.
+  4. Never hide Original PC HUD unless selective isolation AND restoration are explicitly verified; never trigger 2D Theater from camera angular velocity alone.
+  5. Keep `FrameCoordinator` coupling degree `<= 50` (route Layer 1 orchestration through `SubsystemContext::GetVrOrchestrator()`).
+
+### BUG-34: Unclickable In-Headset ImGui Dashboard Buttons, DX12 Eye-RT Aspect Stretch & Clipped Bottom Action Bar (v0.1.124)
+- **Files**: [overlay_manager.cpp](file:///c:/Users/sathi/.gemini/antigravity/scratch/Stereix-Engine/stereix-client/src/core/overlay_manager.cpp), [imgui_dx12_integration.cpp](file:///c:/Users/sathi/.gemini/antigravity/scratch/Stereix-Engine/stereix-client/src/rendering/dx12/imgui_dx12_integration.cpp), [imgui_dx11_integration.cpp](file:///c:/Users/sathi/.gemini/antigravity/scratch/Stereix-Engine/stereix-client/src/rendering/dx11/imgui_dx11_integration.cpp), [input_hook.h](file:///c:/Users/sathi/.gemini/antigravity/scratch/Stereix-Engine/stereix-client/src/hooks/input_hook.h), [input_hook.cpp](file:///c:/Users/sathi/.gemini/antigravity/scratch/Stereix-Engine/stereix-client/src/hooks/input_hook.cpp)
+- **Symptom**: Hovering over tabs/buttons in the In-Headset VR Dashboard showed tooltips, but clicking any tab, checkbox, slider, or button did nothing; on DX12 recommended-eye swapchains (`1792×1992`), the menu also stretched vertically and clipped its bottom action bar.
+- **Root Causes**:
+  1. `OverlayManager::Render()` mutated `io.DisplaySize` **after** calling `ImGui::NewFrame()`, so Dear ImGui hit-tested and clipped using the stale desktop size.
+  2. `ImGui_ImplWin32_NewFrame()` polls cursor position via `GetCursorPos()` (making hover work) but relies solely on `WM_LBUTTONDOWN` arriving through `HookedWndProc` for clicks. When `MH_CreateHook(currentWndProc)` failed on subclassed/trampoline game WndProcs (e.g. RE Engine) or when the user clicked inside SteamVR's *Display VR View* window, `WM_LBUTTONDOWN` never reached ImGui.
+  3. `ImGuiDX12Integration::Render()` never called `SetRenderTargetSize(leftDesc.Width, leftDesc.Height)`, mapping a `1920×1080` projection into a `1792×1992` eye RT, and the tab body lacked an `ImGui::BeginChild` scroll container above the bottom action bar.
+- **Resolution**:
+  1. Moved `io.DisplaySize` assignment and added hardware-polled mouse coordinates, `VK_LBUTTON`/`RBUTTON`/`MBUTTON`, and keyboard nav polling (`GetAsyncKeyState`) **strictly before `ImGui::NewFrame()`**, with automatic coordinate folding when clicking inside SteamVR's Side-by-Side *Display VR View*.
+  2. Added `SetWindowLongPtrW` subclass fallback + `CallWindowProcW` in `InputHook::SetTargetHwnd()` and zeroed raw mouse deltas/clicks in `HookedGetRawInputData` while the dashboard is open.
+  3. Set exact eye render-target dimensions in `ImGuiDX12Integration::Render()` / `ImGuiDX11Integration::Render()` and wrapped the tab content inside `ImGui::BeginChild("StereixTabBody", ImVec2(0, -68), false)` so the bottom action bar is always visible.
+- **Rule**: Always configure `io.DisplaySize` and submit polled mouse/keyboard events **before** `ImGui::NewFrame()`, and never rely solely on `WM_LBUTTONDOWN` for in-game VR overlay clicks.
+
+### BUG-35 / FEAT-13: Stereo Diagnostic Telemetry, DX12 RenderPass/Indirect Depth Capture, Full-Ratio VR Framing & Tier 3 OSR Wiring (v0.1.125–v0.1.126)
+- **Scope**: Layer 1 Universal Core (Step A + Step B) — zero RE Engine offsets, zero new global singletons, `FrameCoordinator` coupling degree held at `48 / 50`, Tier 5 monoscopic/theater fallback preserved.
+- **Stage 1 (`v0.1.125`) — Live-Verified Diagnostics & Device-Scoped Descriptor Tracking**:
+  - Added 1 Hz `[OXR-DIAG]`, `[CAM-DIAG]`, and `[STEREO-DIAG]` telemetry, exact `DX12TrackedStateStatus` barrier queries, honest `BackendTelemetry::depthVerifiedForStereo` / `osrExecuted`, and device-scoped `Dx12DescriptorTracker::ClearIfDeviceChanged(ID3D12Device*)` so swapchain recreation on the same `ID3D12Device` preserves live DSVs.
+  - Live Track A Local *Onimusha* verification proved: `enh=0, split=0` (legacy barriers only, 3.69M committed), startup `1280×720` depth was shader-readable (`dsvFmt=20`, `resFmt=19` `R32G8X24_TYPELESS`, `flags=0x2`, `barrier=Known state=0xE0`), 96 DSVs were preserved across `CreateSwapChainForHwnd`, yet `depthValid` dropped permanently to `0` in gameplay (`-6..-7 px` rigid 2D flat-card shift with `0.15–0.19 px` depth parallax and boxed 16:9 letterbox).
+- **Stage 2 + Stage 3 (`v0.1.126` -> `v0.1.127`) — Live `v0.1.126` Diagnostics + `v0.1.127` Upscaler Depth & OSR Splat Fixes**:
+  - **Live `v0.1.126` Track A Local *Onimusha* Results**:
+    - Full-ratio immersive VR framing **PASS** (`100.0%` non-black active eye fill in both L & R eyes, `dy = 0.00 px`, zero letterbox bars).
+    - Tier 3 OSR (`osrExec=1`) executed cleanly on RTX 3050 during `1280×720` startup (`depthValid=1, barrier=Known state=0xE0`, zero D3D12 errors/warnings).
+    - In `1920×1080` gameplay, disparity remained rigid (`-6.58 px`, range `0.01–0.02 px`, `depthValid=0`) with `dsv(hit=354955, miss=0, stale=0, lastDrop=428x240 fl=0xA)` and `config.ini` revealing **`UpscaleTypeOption=DLSS` + `UpscaleModeOption=UltraPerformance` (`33.3%` = `640×360` depth on `1920×1080`)**, which fell below `DepthValidator`'s `40%` (`768×432`) threshold while a `768×768` shadow cascade array masked it in `[DEPTH-DIAG]`.
+  - **`v0.1.127` Fixes (Layer 1 Universal Core)**:
+    1. Updated `DepthValidator::Validate` to accept aspect-matched upscaler/DRS scene depth down to `20%` (`>= 384×216`, covering DLSS/FSR/XeSS Ultra Performance `640×360` and DRS `428×240`) with strict tiered `resolutionScore` (`1.00 > 0.85 > 0.72 > 0.55`) and square shadow-map rejection (`width == height` on widescreen swapchains).
+    2. Fixed `DepthCandidateCollector::OnFrameEnd` stale pruning via `activeThisFrame` and safe `m_livingResources` erase (eliminating `raw=222` dead-descriptor bloat), and upgraded `[DEPTH-DIAG]` to print the top 4 distinct non-array/aspect-matched candidates first.
+    3. Rewrote `osr_stereo.hlsl` Pass 1 & Pass 2 to pack `[depth16 | srcU16]` with analytical `exactSrcV`, 2-subsample padded eye-frustum sweep (eliminating the `±127 px` `dx` clamp bug and 44% horizontal expansion cracks), and directional epipolar background-edge inpainting up to `24 px` (preventing foreground silhouette bleeding).
+    4. Unified `effectiveRevZ` (`cam.reversedZ || depth.convention == DepthConvention::ReverseZ || cfg.reverseZ`) and real `nearPlane`/`farPlane` extraction across both OSR and Tier 4 DX12 paths.
+- **Validation Status**:
+  - **Automated (`v0.1.127`)**: Shaders (`fxc`/`dxc`/`glslc`) + Release x64 build **PASS**; CTest **91 / 91 PASS** (106.04 s, includes new upscaler depth/pruning tests + RTX 3050 hardware GPU OSR dispatch); `npm run sync:assets` **PASS**; Launcher CI **23 / 23 PASS**; Coupling ratchets **6 / 6 PASS** (`FrameCoordinator` degree `48 / 50`).
+  - **Track A (Local *Onimusha* + SteamVR Null Driver)**: Full-ratio VR framing **PASS (`v0.1.126`)**; OSR depth-dependent disparity **`PENDING_LIVE_V0_1_127_MEASUREMENT`** — do not claim OSR validated until depth-dependent foreground-vs-background L/R pixel disparity and stable 72 Hz timing are measured on live `v0.1.127` screenshots/logs.
+  - **Track B (Official Steam *Onimusha*)**: `PENDING_STEAM_BUILD`.
+  - **Physical Headset (Meta Quest 3 / VDXR)**: `PENDING_PHYSICAL_HEADSET`.
+- **Rule**: Never derive `gameAspect` from OpenXR eye RT dimensions; never sample depth with linear filtering or out-of-bounds integer `Load()` when color/depth resolutions differ; never reject aspect-matched DLSS/FSR/XeSS Ultra Performance (`33.3%`) scene depth buffers; never store ±127-clamped horizontal `dx` offsets in `osr_stereo.hlsl`; never report `osrExecuted = true` unless `DX12OsrReconstructor::Dispatch()` actually ran on verified depth.
+
+
 
 
 

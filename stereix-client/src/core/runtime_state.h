@@ -3,7 +3,9 @@
 #include <thread>
 #include <mutex>
 #include <functional>
+#include <memory>
 #include "core/diagnostic_context.h"
+#include "core/flight_recorder.h"
 
 namespace vrinject {
 
@@ -43,6 +45,8 @@ private:
     std::atomic<RuntimePhase> m_phase;
     void* m_hModule;
     std::atomic<void*> m_stopEvent{nullptr};
+    std::unique_ptr<FlightRecorder> m_flightRecorder;
+    std::atomic<FlightRecorder*> m_activeFlightRecorder{nullptr};
     
     std::mutex m_stateMutex;
     std::condition_variable m_stateCv;

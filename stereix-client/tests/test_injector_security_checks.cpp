@@ -46,6 +46,9 @@ TEST(InjectorSecurityChecksTest, CallerImagePathAllowsOnlyCanonicalSystemShellsA
     EXPECT_TRUE(IsAllowedCallerImagePath(L"C:\\Windows\\explorer.exe", winDir));
     EXPECT_TRUE(IsAllowedCallerImagePath(L"C:\\Users\\player\\AppData\\Local\\Programs\\Stereix Engine\\Stereix Engine.exe", winDir));
 
+    EXPECT_FALSE(IsAllowedCallerImagePath(L"C:\\Temp\\Stereix Engine.exe", winDir));
+    EXPECT_FALSE(IsAllowedCallerImagePath(L"C:\\Temp\\evil\\node.exe", winDir));
+    EXPECT_FALSE(IsAllowedCallerImagePath(L"C:\\Temp\\evil\\electron.exe", winDir));
     EXPECT_FALSE(IsAllowedCallerImagePath(L"C:\\evil\\powershell.exe", winDir));
     EXPECT_FALSE(IsAllowedCallerImagePath(L"C:\\Temp\\cmd.exe", winDir));
     EXPECT_FALSE(IsAllowedCallerImagePath(L"C:\\Users\\attacker\\powershell\\pwsh.exe", winDir));
@@ -59,22 +62,44 @@ TEST(InjectorSecurityChecksTest, JobFileJsonHandlesUnicodeSmartQuotesWithoutShel
     const std::string json = R"({
         "authToken": "7d9b4f1a-8c2e-4f3b-9a1d-5e6c7b8a9f0e",
         "pid": 4242,
-        "dllPath": "C:\\Program Files\\Stereix\\vrinject.dll",
-        "copySrc": "C:\\Program Files\\Stereix\\resources",
-        "copyDst": "C:\\Games\\Assassin\u2019s Creed\\Binaries",
+        "logPath": "C:\\Games\\Assassin\u2019s Creed\\vrinject.log",
         "expectedExeName": "ac.exe",
         "expectedInstallPath": "C:\\Games\\Assassin\u2019s Creed",
-        "allowUnverifiedHotfix": false
+        "userAcknowledgedUntested": true
     })";
     InjectorJobConfig cfg{};
     std::string err;
     ASSERT_TRUE(ParseJobConfigJson(json, cfg, err)) << err;
     EXPECT_EQ(cfg.pid, 4242u);
     EXPECT_TRUE(ValidateAuthToken(cfg.authToken));
-    EXPECT_EQ(cfg.copyDst, L"C:\\Games\\Assassin\u2019s Creed\\Binaries");
-    EXPECT_FALSE(cfg.allowUnverifiedHotfix);
+    EXPECT_EQ(cfg.expectedInstallPath, L"C:\\Games\\Assassin\u2019s Creed");
+    EXPECT_EQ(cfg.logPath, L"C:\\Games\\Assassin\u2019s Creed\\vrinject.log");
+    EXPECT_TRUE(cfg.userAcknowledgedUntested);
 
     InjectorJobConfig badCfg{};
     EXPECT_FALSE(ParseJobConfigJson("not valid json", badCfg, err));
     EXPECT_FALSE(ParseJobConfigJson("[1, 2, 3]", badCfg, err));
+}
+
+TEST(InjectorSecurityChecksTest, ReleaseJobPolicyRejectsDllAndHotfixOverrides) {
+    // M1.2: Release policy helper must reject legacy dev override keys by allowlist
+    std::string err;
+    {
+        InjectorJobConfig cfg{};
+        EXPECT_FALSE(ParseJobConfigJsonWithPolicy(
+            R"({"authToken":"7d9b4f1a-8c2e-4f3b-9a1d-5e6c7b8a9f0e","pid":4242,"dllPath":"C:\\evil\\bad.dll"})",
+            false, cfg, err));
+    }
+    {
+        InjectorJobConfig cfg{};
+        EXPECT_FALSE(ParseJobConfigJsonWithPolicy(
+            R"({"authToken":"7d9b4f1a-8c2e-4f3b-9a1d-5e6c7b8a9f0e","pid":4242,"allowUnverifiedHotfix":true})",
+            false, cfg, err));
+    }
+    {
+        InjectorJobConfig cfg{};
+        EXPECT_FALSE(ParseJobConfigJsonWithPolicy(
+            R"({"authToken":"7d9b4f1a-8c2e-4f3b-9a1d-5e6c7b8a9f0e","pid":4242,"copySrc":"C:\\temp","copyDst":"C:\\Windows\\System32"})",
+            false, cfg, err));
+    }
 }

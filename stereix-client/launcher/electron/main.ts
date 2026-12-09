@@ -238,6 +238,8 @@ app.whenReady().then(() => {
   protocol.handle('nexvr', handleAppAsset);
 
   createWindow();
+  registerSupervisorIpcHandlers();
+  recoverLeftoverSessionOnStartup().catch(() => {});
 
   // Background check for instant engine hotfix on startup
   setTimeout(() => {
@@ -249,6 +251,10 @@ app.whenReady().then(() => {
   });
 });
 
+app.on('before-quit', () => {
+  flushAndStopLogsOnShutdown();
+});
+
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
@@ -256,10 +262,11 @@ app.on('window-all-closed', () => {
 // Import sub-modules to register their IPC handlers
 import './libraryManager';
 import './configManager';
-import './injectionManager';
+import { flushAndStopLogsOnShutdown } from './injectionManager';
 import './diagnosticsManager';
 import './systemDoctor';
 import './aiProfileService';
+import { registerSupervisorIpcHandlers, recoverLeftoverSessionOnStartup } from './supervisor';
 import { checkForEngineHotfix } from './updateManager';
 
 // Native Window Controls Handler

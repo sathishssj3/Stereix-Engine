@@ -1,0 +1,118 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Nightly GPU (WARP/Vulkan), M4 Soak & Fuzz Verification
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nightly-warp-soak-and-fuzz:
+    name: Nightly WARP D3D12, M4 Soak, Fuzz & Launcher Suite
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC & CMake
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+
+      - name: Download Official DXC (SHA-256 Verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = '01D4C4DFA37DEE21AFE70CAC510D63001B6B611A128E3760F168765EEAD1E625'
+          curl.exe -fsSL https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.7.2308/dxc_2023_08_14.zip -o dxc.zip
+          $actual = (Get-FileHash -LiteralPath dxc.zip -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actual -ne $expected) {
+            throw "DXC SHA-256 mismatch! Expected $expected, got $actual"
+          }
+          7z.exe x dxc.zip -odxc -y
+
+      - name: Cache Vulkan SDK
+        id: cache-vulkan
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK
+          key: vulkan-sdk-1.3.296.0-windows
+
+      - name: Setup Vulkan SDK (SHA-256 Verified)
+        if: steps.cache-vulkan.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $VulkanVersion = "1.3.296.0"
+          $expected = 'ACB4AE0786FD3E558F8B3C36CC3EBA91638984217BA8A6795EC64D2F9FFD8C4B'
+          $VulkanURL = "https://sdk.lunarg.com/sdk/download/$VulkanVersion/windows/VulkanSDK-$VulkanVersion-Installer.exe"
+          Invoke-WebRequest -Uri $VulkanURL -OutFile VulkanSDK.exe
+          $actual = (Get-FileHash -LiteralPath .\VulkanSDK.exe -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actual -ne $expected) {
+            throw "Vulkan SDK SHA-256 mismatch! Expected $expected, got $actual"
+          }
+          Start-Process -FilePath ".\VulkanSDK.exe" -ArgumentList "--root", "C:\VulkanSDK", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -NoNewWindow
+
+      - name: Configure Vulkan Environment
+        shell: pwsh
+        run: |
+          echo "VULKAN_SDK=C:\VulkanSDK" >> $env:GITHUB_ENV
+          echo "C:\VulkanSDK\Bin" >> $env:GITHUB_PATH
+
+      - name: Configure & Build Debug Nightly Targets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -B build -S . -A x64 -DDXC_EXECUTABLE="${{ github.workspace }}/dxc/bin/x64/dxc.exe" -DBUILD_TESTS=ON
+          cmake --build build --config Debug --target `
+            vrinject vr-inject-cli `
+            test_m4_two_clock_and_vrs test_m4_abi_v2_and_depth test_m4_soak_and_pipeline `
+            test_dx12_stereo_renderer test_dx12_resize_and_queue_capture test_vulkan_graphics_backend `
+            -- /maxcpucount
+
+      - name: Run WARP D3D12, Vulkan & M4 Soak CTest Matrix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build -C Debug --output-on-failure -R "^(test_m4_|test_dx12_|test_vulkan_graphics_backend)"
+
+      - name: Compile-Check LibFuzzer Harness Syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fuzzSources = Get-ChildItem stereix-client/tests/fuzz/*.cpp
+          foreach ($f in $fuzzSources) {
+            Write-Host "Syntax-checking $($f.Name)..."
+            cl.exe /nologo /c /std:c++17 /EHsc /W4 /WX `
+              /I stereix-client/include /I stereix-client/src /I stereix-client `
+              /I build/_deps/json-src/include `
+              /Fo"$env:RUNNER_TEMP\$($f.BaseName).obj" $f.FullName
+          }
+
+      - name: Setup Node.js for Launcher Security & Static Regressions
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run Launcher Unit & Static Regression Gates
+        shell: pwsh
+        working-directory: stereix-client/launcher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci
+          npm run typecheck
+          npm run test:static
+          node --test src/main/__tests__/ota-tuf.test.mjs
+
+      - name: Verify License Firewall & Coupling Ratchets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/check_license_firewall.ps1
+          ./scripts/check_coupling.ps1

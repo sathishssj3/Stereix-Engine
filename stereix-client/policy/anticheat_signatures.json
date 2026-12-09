@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "expiresAt": 1893456000,
+  "tier3_non_overridable": {
+    "processes": [
+      "vgc.exe",
+      "vgtray.exe",
+      "ricochet.exe",
+      "faceitservice.exe",
+      "faceitclient.exe",
+      "eseaclient.exe",
+      "xigncode.exe",
+      "nprotect.exe"
+    ],
+    "services_and_drivers": [
+      "vgk",
+      "vgc",
+      "ricochet",
+      "faceit",
+      "faceitservice",
+      "navagio"
+    ],
+    "modules": [
+      "vgk.sys",
+      "faceit_ac.dll",
+      "randgrid.sys"
+    ],
+    "install_markers": [
+      "vgk.sys",
+      "riotclientservices.exe",
+      "cod_ricochet"
+    ]
+  },
+  "tier2_offline_proof_required": {
+    "processes": [
+      "easyanticheat.exe",
+      "easyanticheat_eos.exe",
+      "beservice.exe",
+      "beservice_x64.exe"
+    ],
+    "services_and_drivers": [
+      "easyanticheat",
+      "easyanticheat_eos",
+      "beservice",
+      "bedaisy"
+    ],
+    "modules": [
+      "easyanticheat_x64.dll",
+      "easyanticheat_eos_x64.dll",
+      "beclient_x64.dll",
+      "beclient.dll",
+      "beservice.dll"
+    ],
+    "install_markers": [
+      "easyanticheat",
+      "easyanticheat_eos",
+      "battleye",
+      "start_protected_game.exe"
+    ]
+  }
+}

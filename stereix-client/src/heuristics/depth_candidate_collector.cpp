@@ -51,6 +51,7 @@ void DepthCandidateCollector::OnOMSetRenderTargets(void* depthResourcePointer) {
         auto candIt = m_candidates.find(it->second);
         if (candIt != m_candidates.end()) {
             candIt->second.bindCount++;
+            candIt->second.activeThisFrame = true;
         }
     }
 }
@@ -65,6 +66,7 @@ void DepthCandidateCollector::OnClearDepthStencilView(void* depthResourcePointer
         if (candIt != m_candidates.end()) {
             candIt->second.clearCount++;
             candIt->second.lastClearDepth = depth;
+            candIt->second.activeThisFrame = true;
         }
     }
 }
@@ -83,6 +85,7 @@ void DepthCandidateCollector::OnOMSetRenderTargets(const GraphicsResourceIdentit
     }
     
     m_candidates[identity].bindCount++;
+    m_candidates[identity].activeThisFrame = true;
 }
 
 void DepthCandidateCollector::OnClearDepthStencilView(const GraphicsResourceIdentity& identity, float depth) {
@@ -100,23 +103,28 @@ void DepthCandidateCollector::OnClearDepthStencilView(const GraphicsResourceIden
     
     m_candidates[identity].clearCount++;
     m_candidates[identity].lastClearDepth = depth;
+    m_candidates[identity].activeThisFrame = true;
 }
 
 void DepthCandidateCollector::OnFrameEnd(uint64_t frameNumber) {
     std::lock_guard<std::mutex> lock(m_mutex);
     
     for (auto& pair : m_candidates) {
-        if (pair.second.bindCount > 0 || pair.second.clearCount > 0) {
+        if (pair.second.activeThisFrame) {
             pair.second.lastFrameSeen = pair.second.frameSeen;
             pair.second.frameSeen = frameNumber;
             pair.second.updateFrequency++;
+            pair.second.activeThisFrame = false;
         }
     }
 
     // Prune stale candidates that have not been bound or cleared in > 30 frames
     for (auto it = m_candidates.begin(); it != m_candidates.end(); ) {
         if (it->second.frameSeen > 0 && frameNumber > it->second.frameSeen && (frameNumber - it->second.frameSeen > 30)) {
-            m_livingResources.erase(it->first.nativeHandle);
+            auto liveIt = m_livingResources.find(it->first.nativeHandle);
+            if (liveIt != m_livingResources.end() && liveIt->second == it->first) {
+                m_livingResources.erase(liveIt);
+            }
             it = m_candidates.erase(it);
         } else {
             ++it;

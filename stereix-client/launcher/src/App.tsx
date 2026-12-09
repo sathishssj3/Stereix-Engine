@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import type { GameEntry, VRStatus, VRConfig, ScanResult, UpdateStatus, SystemHealthReport } from './types';
+import type { GameEntry, VRStatus, VRConfig, ScanResult, UpdateStatus, SystemHealthReport, SafeModeSummary, OpenXrProbeReport } from './types';
 import { Sidebar } from './components/Sidebar';
 import { GameDetail } from './components/GameDetail';
 import { VRStatusBar } from './components/VRStatusBar';
@@ -41,7 +41,8 @@ declare global {
       },
       update: {
         check: () => Promise<UpdateStatus>,
-        getStatus: () => Promise<{ version: string, timestamp: number, changelog: string, features?: string[], fixes?: string[] }>,
+        getStatus: () => Promise<{ version: string, timestamp: number, changelog: string, features?: string[], fixes?: string[], previousVersion?: string | null, canRollback?: boolean }>,
+        rollback?: () => Promise<{ ok: boolean, restoredVersion?: string, error?: string }>,
         openFolder: () => Promise<void>
       },
       log: {
@@ -51,6 +52,14 @@ declare global {
       },
       telemetry: {
         sendReport: (options?: { gameId?: string; userNote?: string }) => Promise<{ success: boolean; message?: string }>
+      },
+      supervisor?: {
+        getSafeModeStatus: (gameId: string) => Promise<SafeModeSummary>;
+        resetStrikes: (target: string) => Promise<{ success: boolean; reset: boolean }>;
+      },
+      diagnostics?: {
+        probeOpenXr: () => Promise<OpenXrProbeReport>;
+        exportBundle: (lines?: unknown) => Promise<{ success: boolean; path: string; openxrProbe?: OpenXrProbeReport; safeModeStatus?: SafeModeSummary | null }>;
       },
       doctor?: {
         check: () => Promise<SystemHealthReport>;
@@ -86,6 +95,7 @@ export default function App() {
   const [selectedGame, setSelectedGame] = useState<GameEntry | null>(null);
   const [vrStatus, setVrStatus] = useState<VRStatus>({ connected: false, runtime: 'Unknown', headset: 'No Headset Connected', refreshRate: 90 });
   const [config, setConfig] = useState<VRConfig | null>(null);
+  const [safeModeStatus, setSafeModeStatus] = useState<SafeModeSummary | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [injectState, setInjectState] = useState<'default' | 'calibrating' | 'ready' | 'injecting' | 'success' | 'running' | 'error' | 'cancelled'>('default');
   const [calibrationSec, setCalibrationSec] = useState<number>(0);
@@ -205,6 +215,8 @@ export default function App() {
             hasUpdate: false,
             updated: st.timestamp > 0,
             version: st.version || '0.1.29',
+            previousVersion: st.previousVersion,
+            canRollback: st.canRollback,
             changelog: st.changelog,
             features: st.features,
             fixes: st.fixes,
@@ -219,10 +231,11 @@ export default function App() {
   useEffect(() => {
     if (!selectedGame) {
       setConfig(null);
+      setSafeModeStatus(null);
       loadedConfigGameIdRef.current = null;
       return;
     }
-    
+
     // Only load if not already synchronized by handleSelectGame
     if (loadedConfigGameIdRef.current !== selectedGame.id) {
       loadedConfigGameIdRef.current = selectedGame.id;
@@ -230,7 +243,13 @@ export default function App() {
         setConfig(c);
       }).catch(() => {});
     }
-    
+
+    if (window.ag?.supervisor?.getSafeModeStatus) {
+      window.ag.supervisor.getSafeModeStatus(selectedGame.id).then(st => {
+        setSafeModeStatus(st);
+      }).catch(() => {});
+    }
+
     // Ensure scroll position is reset to top cleanly
     if (mainContentRef.current) {
       mainContentRef.current.scrollTop = 0;
@@ -689,6 +708,13 @@ export default function App() {
         if (res.pid !== undefined) {
           await window.ag.inject.monitor(res.pid);
         }
+
+        // Refresh Safe Mode strike state after monitored session exit
+        if (selectedGame && window.ag?.supervisor?.getSafeModeStatus) {
+          window.ag.supervisor.getSafeModeStatus(selectedGame.id).then(st => {
+            setSafeModeStatus(st);
+          }).catch(() => {});
+        }
         
         // Game process terminated - detach log listener
         if (rafIdRef.current !== null) {
@@ -907,6 +933,14 @@ export default function App() {
                   config={config} 
                   onConfigChange={handleConfigChange}
                   logLines={logLines}
+                  safeModeStatus={safeModeStatus}
+                  onResetSafeMode={async () => {
+                    if (!selectedGame || !window.ag?.supervisor) return;
+                    const target = safeModeStatus?.buildKey || selectedGame.id;
+                    await window.ag.supervisor.resetStrikes(target);
+                    const updated = await window.ag.supervisor.getSafeModeStatus(selectedGame.id);
+                    setSafeModeStatus(updated);
+                  }}
                   onRemoveGame={handleRemoveGame}
                   onUninstallMod={handleUninstallMod}
                 />

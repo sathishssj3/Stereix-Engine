@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('ag', {
   update: {
     check: () => ipcRenderer.invoke('update:check'),
     getStatus: () => ipcRenderer.invoke('update:getStatus'),
+    rollback: () => ipcRenderer.invoke('update:rollback'),
     openFolder: () => ipcRenderer.invoke('update:openFolder'),
   },
   log: {
@@ -52,6 +53,17 @@ contextBridge.exposeInMainWorld('ag', {
   telemetry: {
     sendReport: (options?: { gameId?: string; userNote?: string }) =>
       ipcRenderer.invoke('telemetry:sendReport', options),
+  },
+  supervisor: {
+    getSafeModeStatus: (gameId: string) =>
+      ipcRenderer.invoke('supervisor:getSafeModeStatus', gameId),
+    resetStrikes: (target: string) =>
+      ipcRenderer.invoke('supervisor:resetStrikes', target),
+  },
+  diagnostics: {
+    probeOpenXr: () => ipcRenderer.invoke('diagnostics:probeOpenXr'),
+    exportBundle: (lines?: unknown) =>
+      ipcRenderer.invoke('diagnostics:exportBundle', lines),
   },
   doctor: {
     check: () => ipcRenderer.invoke('doctor:check'),

@@ -1,5 +1,7 @@
 # NexVR Engine — Master Execution Prompt: Lever Implementation Runbook
 
+> **Superseded for active production architecture & phase order:** See [docs/production_framework.md](../production_framework.md) for the authoritative STEREIX Engine framework, safety/security gates, and validation-gated Phase 0–3 roadmap. (For validation pass/fail criteria, see [docs/guides/VALIDATION_CRITERIA.md](../guides/VALIDATION_CRITERIA.md).)
+
 **Purpose:** Execution mechanics for the six levers. Paste into a fresh Claude Code session and it can execute without re-deriving context.
 **Companions:** [`MASTER_PROMPT_MAINTAINABILITY.md`](./MASTER_PROMPT_MAINTAINABILITY.md) states *what* each lever is and *why*. This states *how*, *in what order*, and *what to do when it goes wrong*.
 **Baseline measured:** 2026-08-16 23:25 IST.

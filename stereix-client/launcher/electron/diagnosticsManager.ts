@@ -5,8 +5,22 @@ import * as child_process from 'child_process';
 import * as util from 'util';
 import { VRStatus } from '../src/types';
 import { assertTrustedIpcSender, gamePathsMap, safeGamePath, validateGameId } from './utils';
-import { activeGameId, activeTargetExeName, currentSessionLogPath, latestSessionLogPath, getLogsDir } from './injectionManager';
+import {
+  activeGameId,
+  activeTargetExeName,
+  activeSessionBuildKey,
+  activeSessionFlightPath,
+  currentSessionLogPath,
+  latestSessionLogPath,
+  getLogsDir,
+} from './injectionManager';
 import { sendDiscordTelemetry } from './telemetryManager';
+import { probeOpenXrCapabilities, redactDiagnosticText } from './openxrProbe';
+import {
+  getDefaultFlightRecorderPath,
+  readFlightRecorderFile,
+  resolveSafeModeStatusForGame,
+} from './supervisor';
 
 const execFileAsync = util.promisify(child_process.execFile);
 
@@ -101,16 +115,7 @@ ipcMain.handle('log:export', async (event, lines: unknown) => {
   if (!Array.isArray(lines)) throw new Error('Invalid log lines');
   if (lines.length > 10000) throw new Error('Log too large');
 
-  const sanitize = (line: string): string => {
-    let s = String(line).substring(0, 500);
-    s = s.replace(/[A-Za-z]:\\[^\s"']+\\([^\s"'\\]+)/g, '$1');
-    s = s.replace(/\\\\[^\s"']+\\([^\s"'\\]+)/g, '$1');
-    s = s.replace(/PID\s+\d+/gi, 'PID [REDACTED]');
-    s = s.replace(/pid:\s*\d+/gi, 'pid: [REDACTED]');
-    return s;
-  };
-
-  const sanitized = lines.map(sanitize);
+  const sanitized = lines.map((line) => redactDiagnosticText(String(line).substring(0, 500)));
 
   const header = [
     '=== STEREIX ENGINE — SESSION LOG EXPORT ===',
@@ -135,7 +140,18 @@ ipcMain.handle('log:export', async (event, lines: unknown) => {
       try {
         const cfgPath = safeGamePath(installPath, 'vrinject.json');
         if (fs.existsSync(cfgPath)) {
-          fs.copyFileSync(cfgPath, path.join(stagingDir, 'vrinject.json'));
+          try {
+            const parsedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            if (typeof parsedCfg.shaderDir === 'string' && parsedCfg.shaderDir) {
+              parsedCfg.shaderDir = redactDiagnosticText(parsedCfg.shaderDir);
+            }
+            if (typeof parsedCfg.modelDir === 'string' && parsedCfg.modelDir) {
+              parsedCfg.modelDir = redactDiagnosticText(parsedCfg.modelDir);
+            }
+            fs.writeFileSync(path.join(stagingDir, 'vrinject.json'), JSON.stringify(parsedCfg, null, 2), 'utf-8');
+          } catch {
+            fs.copyFileSync(cfgPath, path.join(stagingDir, 'vrinject.json'));
+          }
         }
         
         const files = fs.readdirSync(installPath);
@@ -282,5 +298,102 @@ ipcMain.handle('telemetry:sendReport', async (event, options?: { gameId?: string
     message: options?.userNote ? `Tester note: ${options.userNote}` : 'Tester manually submitted diagnostic report from Stereix Launcher.',
     logFilePath: fs.existsSync(logPath) ? logPath : undefined,
   });
+});
+
+ipcMain.handle('diagnostics:probeOpenXr', async (event) => {
+  assertTrustedIpcSender(event);
+  return await probeOpenXrCapabilities();
+});
+
+ipcMain.handle('diagnostics:exportBundle', async (event, lines?: unknown) => {
+  assertTrustedIpcSender(event);
+
+  const rawLines: string[] = [];
+  if (Array.isArray(lines)) {
+    if (lines.length > 10000) throw new Error('Log too large');
+    for (const l of lines) rawLines.push(String(l).substring(0, 500));
+  } else {
+    const fallbackLog = currentSessionLogPath || latestSessionLogPath || path.join(getLogsDir(), 'latest_session.log');
+    if (fs.existsSync(fallbackLog)) {
+      const content = fs.readFileSync(fallbackLog, 'utf-8').split(/\r?\n/).slice(-5000);
+      rawLines.push(...content);
+    }
+  }
+
+  const redactedLines = rawLines.map((l) => redactDiagnosticText(l));
+  const stagingDir = path.join(app.getPath('temp'), `stereix_diag_bundle_${Date.now()}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
+
+  const openxrProbe = await probeOpenXrCapabilities();
+  const safeModeStatus = activeGameId ? await resolveSafeModeStatusForGame(activeGameId) : null;
+
+  let flightRecord = activeSessionFlightPath ? readFlightRecorderFile(activeSessionFlightPath) : null;
+  if (!flightRecord) {
+    try {
+      const flightDir = path.dirname(getDefaultFlightRecorderPath(0));
+      if (fs.existsSync(flightDir)) {
+        const latestMmf = fs.readdirSync(flightDir)
+          .filter((f) => f.endsWith('.mmf'))
+          .map((f) => ({ name: f, mtime: fs.statSync(path.join(flightDir, f)).mtimeMs }))
+          .sort((a, b) => b.mtime - a.mtime)[0];
+        if (latestMmf) {
+          flightRecord = readFlightRecorderFile(path.join(flightDir, latestMmf.name));
+        }
+      }
+    } catch {}
+  }
+
+  await fs.promises.writeFile(
+    path.join(stagingDir, 'openxr_probe.json'),
+    JSON.stringify(openxrProbe, null, 2),
+    'utf-8'
+  );
+  await fs.promises.writeFile(
+    path.join(stagingDir, 'session_log_redacted.txt'),
+    redactedLines.join('\n'),
+    'utf-8'
+  );
+  await fs.promises.writeFile(
+    path.join(stagingDir, 'flight_recorder.json'),
+    JSON.stringify(flightRecord ?? { status: 'none' }, null, 2),
+    'utf-8'
+  );
+  await fs.promises.writeFile(
+    path.join(stagingDir, 'safe_mode_status.json'),
+    JSON.stringify(safeModeStatus ?? { safeModeActive: false }, null, 2),
+    'utf-8'
+  );
+  await fs.promises.writeFile(
+    path.join(stagingDir, 'bundle_manifest.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      exportedAtUtc: new Date().toISOString(),
+      engineVersion: app.getVersion() || '0.1.169',
+      buildKey: activeSessionBuildKey || safeModeStatus?.buildKey || '',
+      redacted: true,
+    }, null, 2),
+    'utf-8'
+  );
+
+  const zipPath = path.join(
+    app.getPath('desktop'),
+    `Stereix_Diag_Bundle_${Date.now()}.zip`
+  );
+  const psCommand = 'Get-ChildItem -LiteralPath $env:STEREIX_BUNDLE_SRC | Compress-Archive -DestinationPath $env:STEREIX_BUNDLE_ZIP -Force';
+  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCommand], {
+    windowsHide: true,
+    timeout: 30000,
+    env: {
+      ...process.env,
+      STEREIX_BUNDLE_SRC: stagingDir,
+      STEREIX_BUNDLE_ZIP: zipPath,
+    },
+  });
+
+  try {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  } catch {}
+
+  return { success: true, path: zipPath, openxrProbe, safeModeStatus };
 });
 

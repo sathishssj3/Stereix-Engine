@@ -92,6 +92,12 @@ void RuntimeState::OnDllProcessDetach(bool processTerminating) {
     // HIGH-06: Never acquire m_stateMutex under loader lock during DLL_PROCESS_DETACH.
     m_phase.store(RuntimePhase::Stopping, std::memory_order_release);
     if (processTerminating) {
+        FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire);
+        if (fr && fr->IsOpen() &&
+            seh::GetVehLastHardwareCode().load(std::memory_order_acquire) == 0 &&
+            m_phase.load(std::memory_order_acquire) != RuntimePhase::Error) {
+            fr->MarkCleanDetach(false);
+        }
         // Process is exiting and other threads are already terminated by the OS; return immediately.
         return;
     }
@@ -171,6 +177,14 @@ void RuntimeState::BackgroundInitialize() {
 
     seh::RegisterVehShield(static_cast<HMODULE>(m_hModule));
 
+    auto flightRecorder = std::make_unique<FlightRecorder>();
+    if (flightRecorder->Open(FlightRecorder::BuildDefaultBreadcrumbPath(::GetCurrentProcessId()),
+                             ::GetCurrentProcessId())) {
+        flightRecorder->RecordStage(FlightStage::BackgroundInit);
+        m_flightRecorder = std::move(flightRecorder);
+        m_activeFlightRecorder.store(m_flightRecorder.get(), std::memory_order_release);
+    }
+
     LOG_INFO("========================================");
     LOG_INFO("NexVR Engine v" NEXVR_ENGINE_VERSION " - Initializing");
     LOG_INFO("========================================");
@@ -179,6 +193,25 @@ void RuntimeState::BackgroundInitialize() {
     LOG_INFO("[DIAGNOSTICS] Primary Log Path: %s", logPath.c_str());
 
     const auto& cfg = config->GetConfig();
+    if (FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire)) {
+        uint64_t featureMask = kFeatureNone;
+        if (cfg.enableLayer2Adapter) featureMask |= kFeatureLayer2Adapter;
+        if (cfg.enableNeuralInpainter) featureMask |= kFeatureNeuralInpainter;
+        if (cfg.enableHandInteraction) featureMask |= kFeatureHandInteraction;
+        if (cfg.enableDredDiagnostics) featureMask |= kFeatureDredDiagnostics;
+        if (cfg.depthSubmission) featureMask |= kFeatureDepthSubmission;
+        if (cfg.enableStageTelemetry) featureMask |= kFeatureStageTelemetry;
+        fr->SetActiveFeaturesMask(featureMask);
+
+        uint32_t tierCode = 0;
+        if (cfg.stereoModePreference == "NativeDualEye") tierCode = 1;
+        else if (cfg.stereoModePreference == "AER") tierCode = 3;
+        else if (cfg.stereoModePreference == "OSR" || cfg.stereoModePreference == "DepthReproj") tierCode = 4;
+        else if (cfg.stereoModePreference == "MonoTheater") tierCode = 5;
+        fr->SetStereoTier(tierCode);
+        fr->SetAdapterState(cfg.enableLayer2Adapter ? 1u : 0u);
+        fr->RecordStage(FlightStage::ConfigLoaded);
+    }
     LOG_INFO("[DIAGNOSTICS] Config: IPD=%.3fm, Convergence=%.1fm, ResScale=%.2f", cfg.ipd, cfg.convergence, cfg.resolutionScale);
     LOG_INFO("[DIAGNOSTICS] Color Calibration: Brightness=%.2f, Contrast=%.2f, Saturation=%.2f, sRGB=%s",
              cfg.brightness, cfg.contrast, cfg.saturation, cfg.srgbCorrection ? "On" : "Off");
@@ -190,6 +223,9 @@ void RuntimeState::BackgroundInitialize() {
     
     if (!TrialManager::GetInstance().InitializeTrial()) {
         LOG_ERROR("Trial validation failed - shutting down");
+        if (FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire)) {
+            fr->RecordFailure(FlightStage::InitError);
+        }
         TransitionTo(RuntimePhase::Error);
         return;
     }
@@ -197,6 +233,9 @@ void RuntimeState::BackgroundInitialize() {
     // L-6: Check if anti-cheat process is running before installing hooks
     if (CheckAntiCheatRunning()) {
         LOG_ERROR("[SECURITY] Anti-Cheat service detected at runtime. Aborting injection to protect account from bans.");
+        if (FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire)) {
+            fr->RecordFailure(FlightStage::AntiCheatAbort);
+        }
         TransitionTo(RuntimePhase::Error);
         return;
     }
@@ -204,6 +243,9 @@ void RuntimeState::BackgroundInitialize() {
     LOG_DEBUG("Waiting for remote injection thread to exit...");
     Sleep(1000); // Prevent MH_EnableHook from deadlocking against the exiting injection thread
 
+    if (FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire)) {
+        fr->RecordStage(FlightStage::HooksInstalling);
+    }
     LOG_DEBUG("About to call HookManager::InitializeHooks()...");
     bool success = HookManager::Get().InitializeHooks();
     LOG_DEBUG("HookManager::InitializeHooks() returned: %s", success ? "true" : "false");
@@ -211,9 +253,16 @@ void RuntimeState::BackgroundInitialize() {
     if (success) {
         LOG_INFO("[OK] HookManager: Detours & Memory Interceptors Active");
         SubsystemContext::Get().GetDiagnosticContext()->PostEvent(DiagnosticLevel::Info, "Runtime", "Initialization complete");
+        if (FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire)) {
+            fr->RecordStage(FlightStage::HooksActive);
+            fr->RecordStage(FlightStage::Running);
+        }
         TransitionTo(RuntimePhase::Running);
     } else {
         SubsystemContext::Get().GetDiagnosticContext()->PostEvent(DiagnosticLevel::Error, "Runtime", "Initialization failed");
+        if (FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire)) {
+            fr->RecordFailure(FlightStage::InitError);
+        }
         TransitionTo(RuntimePhase::Error);
     }
 
@@ -232,6 +281,9 @@ void RuntimeState::BackgroundInitialize() {
         // Periodic L-6 anti-cheat tripwire check while running
         if (m_phase.load(std::memory_order_acquire) == RuntimePhase::Running && CheckAntiCheatRunning()) {
             LOG_ERROR("[SECURITY] Anti-Cheat service launched after injection! Initiating emergency shutdown.");
+            if (FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire)) {
+                fr->RecordFailure(FlightStage::AntiCheatAbort);
+            }
             m_phase.store(RuntimePhase::Stopping, std::memory_order_release);
             break;
         }
@@ -251,12 +303,31 @@ void RuntimeState::BackgroundTeardown() {
     if (diag) {
         diag->PostEvent(DiagnosticLevel::Info, "Runtime", "Starting background teardown");
     }
-    
+
+    const DWORD vehCode = seh::GetVehLastHardwareCode().load(std::memory_order_acquire);
+    FlightRecorder* fr = m_activeFlightRecorder.load(std::memory_order_acquire);
+    if (fr) {
+        if (vehCode != 0u) {
+            fr->RecordFailure(FlightStage::VehHardwareFault, static_cast<uint32_t>(vehCode), 0);
+        } else {
+            fr->RecordStage(FlightStage::TeardownStart);
+        }
+    }
+
     HookManager::Get().ShutdownHooks();
     seh::UnregisterVehShield();
     
     if (diag) {
         diag->PostEvent(DiagnosticLevel::Info, "Runtime", "Teardown complete");
+    }
+
+    if (fr) {
+        if (vehCode == 0u && m_phase.load(std::memory_order_acquire) != RuntimePhase::Error) {
+            fr->MarkCleanDetach(true);
+        }
+        m_activeFlightRecorder.store(nullptr, std::memory_order_release);
+        fr->Close();
+        m_flightRecorder.reset();
     }
 
     SubsystemContext::Get().Shutdown();

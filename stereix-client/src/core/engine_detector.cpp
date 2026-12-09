@@ -37,6 +37,10 @@ EngineTuningProfile TuningFor(EngineType type) {
             profile.reverseZ = true;
             profile.rowMajorMatrices = false;
             break;
+        case EngineType::REEngine:
+            profile.reverseZ = true;
+            profile.rowMajorMatrices = true;
+            break;
         case EngineType::UnrealEngine4:
         case EngineType::UnrealEngine5:
             profile.reverseZ = true;
@@ -54,12 +58,13 @@ EngineTuningProfile TuningFor(EngineType type) {
 void EngineDetector::Detect() {
     LOG_INFO("Detecting game engine...");
 
-    // 1. Check if per-game config defines an explicit profile
+    // 1. Check if per-game config defines an explicit non-generic profile
     const auto* configMgr = SubsystemContext::Get().GetConfig();
     if (configMgr) {
         const auto& config = configMgr->GetConfig();
-        if (!config.engineType.empty()) {
-            std::string eng = ToLower(config.engineType);
+        std::string eng = ToLower(config.engineType);
+        const bool isGenericOrAuto = eng.empty() || eng == "generic" || eng == "auto";
+        if (!isGenericOrAuto) {
             EngineDetection profileDetection{};
             if (eng.find("unrealengine5") != std::string::npos || eng.find("unreal5") != std::string::npos || eng.find("ue5") != std::string::npos) {
                 profileDetection.type = EngineType::UnrealEngine5;
@@ -70,15 +75,21 @@ void EngineDetector::Detect() {
             } else if (eng.find("unity") != std::string::npos) {
                 profileDetection.type = EngineType::Unity;
                 profileDetection.versionString = "Unity (Profile Override)";
+            } else if (eng.find("reengine") != std::string::npos || eng.find("re_engine") != std::string::npos || eng.find("capcom") != std::string::npos) {
+                profileDetection.type = EngineType::REEngine;
+                profileDetection.versionString = "Capcom RE Engine (Profile Override)";
             } else {
                 profileDetection.type = EngineType::Unknown;
                 profileDetection.versionString = "Custom/Profile";
             }
             profileDetection.confidence = 1.0f;
             profileDetection.tuning = TuningFor(profileDetection.type);
-            if (config.hasReverseZOverride) profileDetection.tuning.reverseZ = config.reverseZ;
-            if (config.hasRowMajorOverride) profileDetection.tuning.rowMajorMatrices = config.rowMajorMatrices;
             ApplyDetection(profileDetection);
+            if (profileDetection.type == EngineType::REEngine) {
+                if (auto* us = SubsystemContext::Get().GetUniversalScanner()) {
+                    us->Initialize();
+                }
+            }
             LOG_INFO("EngineDetector: Applied explicit profile override -> %s", profileDetection.versionString.c_str());
             return;
         }
@@ -106,10 +117,33 @@ void EngineDetector::Detect() {
         return;
     }
 
-    // 4. Check executable path structure for standard Unreal Engine folder layout (e.g. Binaries/Win64)
+    // 4. Check executable path structure for RE Engine archives or Unreal Binaries/Win64
     char exeName[MAX_PATH]{};
     if (GetModuleFileNameA(NULL, exeName, MAX_PATH)) {
-        std::string exeStr = ToLower(exeName);
+        std::string exeFull(exeName);
+        std::string exeStr = ToLower(exeFull);
+        size_t lastSep = exeFull.find_last_of("\\/");
+        if (lastSep != std::string::npos) {
+            std::string exeDir = exeFull.substr(0, lastSep + 1);
+            auto fileExists = [](const std::string& p) {
+                return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+            };
+            if (fileExists(exeDir + "re_chunk_000.pak") ||
+                fileExists(exeDir + "shader.cache2") ||
+                fileExists(exeDir + "piplinelist.bin")) {
+                EngineDetection reDet{};
+                reDet.type = EngineType::REEngine;
+                reDet.versionString = "Capcom RE Engine";
+                reDet.confidence = 0.95f;
+                reDet.tuning = TuningFor(EngineType::REEngine);
+                ApplyDetection(reDet);
+                LOG_INFO("EngineDetector: Detected Capcom RE Engine archive/shader markers -> %s (ReverseZ=%d RowMaj=%d)",
+                         reDet.versionString.c_str(), reDet.tuning.reverseZ ? 1 : 0, reDet.tuning.rowMajorMatrices ? 1 : 0);
+                LOG_INFO("[FPV] Initializing first-person subsystem (engine=%s, cbvScanner=active)", reDet.versionString.c_str());
+                SubsystemContext::Get().GetUniversalScanner()->Initialize();
+                return;
+            }
+        }
         if (exeStr.find("binaries\\win64") != std::string::npos || exeStr.find("binaries/win64") != std::string::npos) {
             LOG_INFO("Detected Unreal Engine directory structure (Binaries/Win64).");
             m_detection.type = EngineType::UnrealEngine4;
@@ -235,8 +269,13 @@ std::vector<std::string> EngineDetector::EnumerateCurrentProcessModules() const 
 
 void EngineDetector::ApplyDetection(const EngineDetection& detection) {
     m_detection = detection;
-    m_engineType = detection.type;
-    m_versionString = detection.versionString;
+    if (const auto* configMgr = SubsystemContext::Get().GetConfig()) {
+        const auto& config = configMgr->GetConfig();
+        if (config.hasReverseZOverride) m_detection.tuning.reverseZ = config.reverseZ;
+        if (config.hasRowMajorOverride) m_detection.tuning.rowMajorMatrices = config.rowMajorMatrices;
+    }
+    m_engineType = m_detection.type;
+    m_versionString = m_detection.versionString;
 }
 
 } // namespace vrinject

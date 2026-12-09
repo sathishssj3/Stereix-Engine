@@ -14,6 +14,7 @@
 #include "vr/cutscene_detector.h"
 #include "vr/comfort_vignette.h"
 #include "vr/horizon_lock.h"
+#include "vr/vr_hud_presentation_manager.h"
 
 namespace vrinject {
 
@@ -44,7 +45,7 @@ struct DX12StereoShaderConstants {
     uint32_t curvedHudEnabled;
     float hudDistance;
     float hudCurvature;
-    float _pad0;
+    float horizontalPanBias;
 
     float comfortVignetteRadius;
     float comfortVignetteFeather;
@@ -53,8 +54,8 @@ struct DX12StereoShaderConstants {
 
     float horizonRollCorrection;
     float horizonLockStrength;
-    float _pad1;
-    float _pad2;
+    float floatingHudOpacity;
+    float floatingHudScale;
 
     float leftEyeFovTan[4];
     float rightEyeFovTan[4];
@@ -66,15 +67,50 @@ struct DX12StereoShaderConstants {
     uint32_t isLeftHanded;
     float nearPlane;
     float farPlane;
+    uint32_t colorWidth;
+    uint32_t colorHeight;
+    uint32_t depthWidth;
+    uint32_t depthHeight;
+    float menuYawDelta;
+    float menuPitchDelta;
+    uint32_t uiOverlayMode;
+    float uiOverlayAspect;
+    uint32_t uiPanelCurvedMenu;
+    uint32_t laserActive;
+    float laserOriginX;
+    float laserOriginY;
+    float laserOriginZ;
+    float laserHitX;
+    float laserHitY;
+    float laserHitZ;
 
-    float _reserved[36];
+    uint32_t hudPresentationMode;
+    float hudYawDelta;
+    float hudPitchDelta;
+    float hudVerticalOffset;
+    float hudHorizontalOffset;
+    float hudBrightnessCap;
+    float subtitleOpacity;
+    float subtitleDistance;
+    float subtitleScale;
+    float subtitleVerticalOffset;
+    float objectiveOpacity;
+    float objectiveDistance;
+    float objectiveScale;
+    float objectiveHorizontalOffset;
+    float objectiveVerticalOffset;
+    float modalOpacity;
+
+    float outputDitherScale;
+    uint32_t debugFlags;
+    float _reserved[2];
 };
 static_assert(sizeof(DX12StereoShaderConstants) == 512, "DX12StereoShaderConstants must be 512 bytes");
 
 class DX12StereoResourceManager {
 public:
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 3;
-    static constexpr uint32_t DESCRIPTORS_PER_FRAME = 5; // 1 CBV + 2 SRV (Cam, Depth) + 2 UAV (Left, Right)
+    static constexpr uint32_t DESCRIPTORS_PER_FRAME = 6; // 1 CBV + 3 SRV (Cam, Depth, UiOverlay) + 2 UAV (Left, Right)
 
     DX12StereoResourceManager() = default;
     ~DX12StereoResourceManager();
@@ -96,7 +132,31 @@ public:
         const CameraSnapshot& cam, 
         const DepthSnapshot& depth,
         bool shouldAttemptStereo,
-        uint32_t frameSlot = 0);
+        uint32_t frameSlot = 0,
+        bool isDepthStateVerified = true,
+        float menuModeWeightOverride = -1.0f,
+        float horizontalPanBias = 0.0f,
+        bool floatingHudEnabled = true,
+        float menuYawDelta = 0.0f,
+        float menuPitchDelta = 0.0f,
+        ID3D12Resource* uiOverlay = nullptr,
+        uint32_t uiOverlayMode = 0u,
+        float uiOverlayAspect = 16.0f / 9.0f,
+        bool uiPanelCurvedMenu = false,
+        bool laserActive = false,
+        const float* laserOrigin = nullptr,
+        const float* laserHit = nullptr,
+        const VrHudShaderParams* hudParams = nullptr);
+
+    // Clears retained COM refs for a fenced slot once GPU work on that slot completes
+    void ClearSlotRetainedResources(uint32_t frameSlot);
+    void ClearAllRetainedResources();
+
+    // Disables stereo depth sampling for a slot and rebinds GameDepth (t1) to a safe owned dummy
+    void DisableStereoDepthForSlot(uint32_t frameSlot);
+    void DisableUiOverlayForSlot(uint32_t frameSlot);
+
+    bool HasActiveUiOverlay() const { return m_hasActiveUiOverlay; }
 
     uint32_t GetActiveFrameSlot() const { return m_activeFrameSlot; }
 
@@ -138,6 +198,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> m_leftEyeTexture;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_rightEyeTexture;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_constantBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_dummyColorTexture;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_dummyDepthTexture;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_slotRetainedResources[MAX_FRAMES_IN_FLIGHT][3];
     
     // Memory mapped CBV
     void* m_mappedConstantBuffer = nullptr;
@@ -152,8 +215,19 @@ private:
     bool CreateEyeTextures(uint32_t width, uint32_t height);
     bool CreateDescriptorHeaps();
     bool CreateConstantBuffer();
+    bool CreateDummyFallbackTextures();
+    void BindDummyDepthSrvLocked(uint32_t slot);
+    void BindDummyUiSrvLocked(uint32_t slot);
     
-    void UpdateViews(const CameraSnapshot& cam, const DepthSnapshot& depth, uint32_t frameSlot);
+    void UpdateViews(
+        const CameraSnapshot& cam,
+        const DepthSnapshot& depth,
+        uint32_t frameSlot,
+        ID3D12Resource* uiOverlay,
+        bool& outDepthBoundGameTex,
+        bool& outUiBoundGameTex,
+        bool& outColorOk);
+    bool m_hasActiveUiOverlay = false;
     
     CutsceneDetector m_cutsceneDetector;
     ComfortVignetteCalculator m_vignetteCalculator;

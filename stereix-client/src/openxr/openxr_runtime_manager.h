@@ -37,11 +37,28 @@ public:
     XrSession GetSession() const { return session_; }
     XrSystemId GetSystemId() const { return systemId_; }
     XrSpace GetReferenceSpace() const { return referenceSpace_; }
+    XrSpace GetReferenceSpace(bool seatedMode) const;
+
+    // Quest 3 / VDXR live telemetry & optional capability getters
+    const std::string& GetRuntimeName() const { return runtimeName_; }
+    const std::string& GetSystemName() const { return systemName_; }
+    uint32_t GetRecommendedEyeWidth() const { return recommendedEyeWidth_; }
+    uint32_t GetRecommendedEyeHeight() const { return recommendedEyeHeight_; }
+    float GetActiveRefreshRateHz() const { return activeRefreshRateHz_; }
+    bool IsDepthLayerSupported() const { return depthLayerSupported_; }
+    bool IsSpaceWarpSupported() const { return spaceWarpExtSupported_; }
+    bool IsCylinderLayerSupported() const { return cylinderLayerSupported_; }
+    bool IsRefreshRateExtSupported() const { return displayRefreshRateSupported_; }
+    bool IsHandTrackingExtSupported() const { return handTrackingExtSupported_; }
+    bool IsHandTrackingSupported() const { return handTrackingExtSupported_ && handTrackingSystemSupported_; }
+    bool IsExternalAswRuntimeActive() const;
+    bool RequestDisplayRefreshRate(float targetHz);
 
 private:
     bool CreateInstance(const std::string& appName, GraphicsBackend backendAPI);
     bool GetSystem();
     bool CreateReferenceSpace();
+    void QuerySystemCapabilities();
 
     void HandleSessionStateChanged(const XrEventDataSessionStateChanged& stateChangedEvent);
     
@@ -53,6 +70,20 @@ private:
     XrSystemId systemId_ = XR_NULL_SYSTEM_ID;
     XrSession session_ = XR_NULL_HANDLE;
     XrSpace referenceSpace_ = XR_NULL_HANDLE;
+    XrSpace stageSpace_ = XR_NULL_HANDLE;
+    XrSpace localSpace_ = XR_NULL_HANDLE;
+
+    std::string runtimeName_ = "Unknown";
+    std::string systemName_ = "Unknown";
+    uint32_t recommendedEyeWidth_ = 0;
+    uint32_t recommendedEyeHeight_ = 0;
+    float activeRefreshRateHz_ = 0.0f;
+    bool depthLayerSupported_ = false;
+    bool spaceWarpExtSupported_ = false;
+    bool cylinderLayerSupported_ = false;
+    bool displayRefreshRateSupported_ = false;
+    bool handTrackingExtSupported_ = false;
+    bool handTrackingSystemSupported_ = false;
 };
 
 } // namespace openxr

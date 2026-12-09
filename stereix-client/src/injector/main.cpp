@@ -15,6 +15,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -25,6 +26,8 @@ typedef LONG NTSTATUS;
 #include <bcrypt.h>
 #include "expected_hash.h"
 #include "injector_security.h"
+#include "ipc_channel.h"
+#include "launch_gate.h"
 
 #pragma comment(lib, "Shlwapi.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -587,6 +590,36 @@ bool InjectDll(DWORD pid, const std::wstring& dllPathW) {
     return success;
 }
 
+bool ComputeFileBuildKeyUtf8(const std::wstring& exePath, std::string& outKey) {
+    outKey.clear();
+    if (exePath.empty() || HasPathTraversal(exePath) || IsReparsePointPath(exePath)) {
+        return false;
+    }
+    HANDLE hExe = ::CreateFileW(
+        exePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (hExe == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER sizeLi{};
+    std::wstring shaUpper;
+    bool ok = ::GetFileSizeEx(hExe, &sizeLi) &&
+              sizeLi.QuadPart > 0 &&
+              HashAndVerifyPeFromHandle(hExe, shaUpper, true) &&
+              !shaUpper.empty();
+    ::CloseHandle(hExe);
+    if (!ok) {
+        return false;
+    }
+    outKey = ToLowerAscii(WideToUtf8(shaUpper)) + ":" + std::to_string(sizeLi.QuadPart);
+    return true;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -598,27 +631,76 @@ int wmain(int argc, wchar_t* argv[]) {
 
     InjectorJobConfig job{};
     std::wstring jobFilePath;
+    std::wstring ipcPipeName;
+
+    wchar_t earlySelfExePath[1024] = {};
+    ::GetModuleFileNameW(nullptr, earlySelfExePath, static_cast<DWORD>(std::size(earlySelfExePath)));
+    const std::wstring selfExePathW(earlySelfExePath);
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
+    constexpr bool kAllowDevRunners = true;
+#else
+    constexpr bool kAllowDevRunners = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
-        if (std::wcscmp(argv[i], L"--job-file") == 0 && i + 1 < argc) {
+        if (std::wcscmp(argv[i], L"--ipc-pipe") == 0 && i + 1 < argc) {
+            ipcPipeName = argv[++i];
+        } else if (std::wcscmp(argv[i], L"--job-file") == 0 && i + 1 < argc) {
             jobFilePath = argv[++i];
         } else if (std::wcscmp(argv[i], L"--pid") == 0 && i + 1 < argc) {
             job.pid = static_cast<DWORD>(std::wcstoul(argv[++i], nullptr, 10));
+        } else if (std::wcscmp(argv[i], L"--log") == 0 && i + 1 < argc) {
+            job.logPath = argv[++i];
+        } else if (std::wcscmp(argv[i], L"--ack-untested") == 0) {
+            job.userAcknowledgedUntested = true;
+        } else if (std::wcscmp(argv[i], L"--offline-proof") == 0) {
+            job.offlineLaunchProofVerified = true;
+        } else if (std::wcscmp(argv[i], L"--late-attach") == 0) {
+            job.isLateAttach = true;
+        } else if (std::wcscmp(argv[i], L"--profile-verified") == 0) {
+            job.hasVerifiedProfile = true;
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
         } else if (std::wcscmp(argv[i], L"--dll") == 0 && i + 1 < argc) {
             job.dllPath = argv[++i];
         } else if (std::wcscmp(argv[i], L"--copy-src") == 0 && i + 1 < argc) {
             job.copySrc = argv[++i];
         } else if (std::wcscmp(argv[i], L"--copy-dst") == 0 && i + 1 < argc) {
             job.copyDst = argv[++i];
-        } else if (std::wcscmp(argv[i], L"--log") == 0 && i + 1 < argc) {
-            job.logPath = argv[++i];
         } else if (std::wcscmp(argv[i], L"--allow-unverified-hotfix") == 0) {
             job.allowUnverifiedHotfix = true;
+#endif
+        } else {
+            PrintErr("[SECURITY ERROR] Disallowed or unrecognized CLI option rejected.");
+            return 10;
         }
     }
 
-    // Load JSON job file if supplied (eliminates PowerShell quoting and command-line token exposure)
-    if (!jobFilePath.empty()) {
+    struct LogAndPipeCloser {
+        HANDLE hPipe = INVALID_HANDLE_VALUE;
+        ~LogAndPipeCloser() {
+            if (hPipe != INVALID_HANDLE_VALUE && hPipe != nullptr) {
+                ::CloseHandle(hPipe);
+                hPipe = INVALID_HANDLE_VALUE;
+            }
+            if (g_logFile) {
+                std::fclose(g_logFile);
+                g_logFile = nullptr;
+            }
+        }
+    } closer;
+
+    // M1.6: Primary authenticated ACL Named Pipe IPC transport (zero secret job file on disk)
+    if (!ipcPipeName.empty()) {
+        std::string ipcErr;
+        if (!RequestJobOverNamedPipe(
+                ipcPipeName, selfExePathW, kAllowDevRunners, job, closer.hPipe, ipcErr)) {
+            PrintErr("[SECURITY] Named pipe IPC verification failed: %s", ipcErr.c_str());
+            return 22;
+        }
+    }
+
+    // Fallback: ACL-locked JSON job file (strict Release allowlist enforced)
+    if (ipcPipeName.empty() && !jobFilePath.empty()) {
         if (HasPathTraversal(jobFilePath) || !IsAbsoluteDrivePath(jobFilePath) || IsReparsePointPath(jobFilePath)) {
             PrintErr("[ERROR] Invalid or untrusted --job-file path rejected.");
             return 10;
@@ -651,14 +733,8 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
-    struct LogCloser {
-        ~LogCloser() {
-            if (g_logFile) {
-                std::fclose(g_logFile);
-                g_logFile = nullptr;
-            }
-        }
-    } logCloser;
+    struct LogCloserReservedPlaceholder {} logCloserReserved;
+    (void)logCloserReserved;
 
     // S3.3: Origin Restriction (Authentication & caller verification run FIRST before ANY file writes - CRIT-02)
     if (job.authToken.empty()) {
@@ -719,55 +795,40 @@ int wmain(int argc, wchar_t* argv[]) {
         return 22;
     }
 
-    // Open log file ONLY AFTER auth token + caller verification, with full reparse-point & final-path checks
+    // Open log file ONLY AFTER auth token + caller verification, with full reparse-point & final-path checks.
+    // Note: NEVER pass ", ccs=UTF-8" here — on a 0-byte log file UCRT switches the stream to _O_U8TEXT (wide-only),
+    // causing subsequent narrow std::fprintf() calls to trigger _invalid_parameter -> 0xC0000409 (__fastfail).
     if (!job.logPath.empty()) {
         HANDLE hLogCheck = OpenSafeOutputFileHandle(job.logPath, true);
         if (hLogCheck != INVALID_HANDLE_VALUE) {
             ::CloseHandle(hLogCheck);
-            _wfopen_s(&g_logFile, job.logPath.c_str(), L"a, ccs=UTF-8");
+            _wfopen_s(&g_logFile, job.logPath.c_str(), L"a");
         }
     }
 
-    // S3.4: Anti-Cheat Protection Tripwire (M-5: covers BattlEye variants and active anti-cheat engines)
-    const char* strict_ac_blocklist[] = {
-        "vgc.exe",
-        "vgtray.exe",
-        "easyanticheat.exe",
-        "easyanticheat_eos.exe",
-        "beservice.exe",
-        "beservice_x64.exe",
-        "beservice.dll",
-        "ricochet.exe",
-        "faceitservice.exe"
-    };
-    HANDLE hSnapAC = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnapAC != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W peAC{};
-        peAC.dwSize = sizeof(peAC);
-        if (::Process32FirstW(hSnapAC, &peAC)) {
-            do {
-                std::string pName = ToLowerAscii(WideToUtf8(peAC.szExeFile));
-                for (const char* blocked : strict_ac_blocklist) {
-                    if (pName.find(blocked) != std::string::npos) {
-                        PrintErr("[SECURITY] Active Anti-Cheat process detected (%s). Injection REFUSED to protect account from bans.", WideToUtf8(peAC.szExeFile).c_str());
-                        ::CloseHandle(hSnapAC);
-                        return 15;
-                    }
-                }
-            } while (::Process32NextW(hSnapAC, &peAC));
-        }
-        ::CloseHandle(hSnapAC);
+    wchar_t selfExePath[1024] = {};
+    ::GetModuleFileNameW(nullptr, selfExePath, static_cast<DWORD>(std::size(selfExePath)));
+    const std::wstring selfDir = GetParentDirW(selfExePath);
+
+    // M1.3: Load & SHA-256 verify signed safety policy bundle next to vr-inject-cli.exe (fail-closed)
+    PolicyBundle policy{};
+    std::string policyErr;
+    if (!LoadPolicyBundleFromDirectory(
+            selfDir + L"\\policy",
+            EXPECTED_POLICY_AC_HASH,
+            EXPECTED_POLICY_CONFLICT_HASH,
+            EXPECTED_POLICY_KS_HASH,
+            policy,
+            policyErr)) {
+        PrintErr("[SECURITY] Safety policy verification failed (fail closed): %s", policyErr.c_str());
+        return 17;
     }
 
     DWORD targetPid = job.pid;
-    std::wstring dllPath = job.dllPath;
-    std::wstring copySrc = job.copySrc;
-    std::wstring copyDst = job.copyDst;
-    const bool allowUnverifiedHotfix = job.allowUnverifiedHotfix;
 
-    // Validate required arguments
-    if (targetPid <= 4 || dllPath.empty()) {
-        PrintErr("[ERROR] Missing or invalid required arguments (--pid and --dll). Target PID must be > 4.");
+    // Validate required target PID before probing process
+    if (targetPid <= 4) {
+        PrintErr("[ERROR] Missing or invalid target PID argument. Target PID must be > 4.");
         return 1;
     }
 
@@ -818,6 +879,65 @@ int wmain(int argc, wchar_t* argv[]) {
         return 21;
     }
 
+    const std::wstring targetExeDir = GetParentDirW(verifiedTargetExePath);
+
+    // M1.4 & M1.5: Mandatory per-launch evaluation (Kill-Switch -> Multi-Signal AC -> Conflict -> Native-VR -> Ack)
+    {
+        LaunchGateInput gateInput{};
+        ComputeFileBuildKeyUtf8(verifiedTargetExePath, gateInput.buildKey);
+        gateInput.runningProcesses = CollectRunningProcessesLower();
+        gateInput.runningServicesAndDrivers = CollectRunningServicesAndDriversLower();
+        gateInput.targetLoadedModules = CollectProcessModulesLower(targetPid);
+        gateInput.installDirEntries = CollectInstallDirEntriesLower(
+            !job.expectedInstallPath.empty() ? job.expectedInstallPath : targetExeDir);
+        gateInput.activeOpenXrLayers = CollectActiveOpenXrImplicitLayersLower();
+        gateInput.nowUnixSeconds = static_cast<uint64_t>(std::time(nullptr));
+        gateInput.hasVerifiedProfile = job.hasVerifiedProfile;
+        gateInput.userAcknowledgedUntested = job.userAcknowledgedUntested;
+        gateInput.offlineLaunchProofVerified = job.offlineLaunchProofVerified;
+        gateInput.isLateAttach = job.isLateAttach;
+
+        const LaunchGateDecision decision = EvaluateLaunchGate(policy, gateInput);
+        for (const auto& w : decision.warnings) {
+            PrintWarn("[COEXIST] %s", w.c_str());
+        }
+        switch (decision.verdict) {
+            case LaunchVerdict::Allow:
+                break;
+            case LaunchVerdict::SkipAlreadyNativeVR:
+                PrintInfo("[OpenXR] %s", decision.reason.c_str());
+                return 18;
+            case LaunchVerdict::RefuseKillSwitch:
+            case LaunchVerdict::RefusePolicyCorrupt:
+                PrintErr("[SECURITY] %s", decision.reason.c_str());
+                return 17;
+            case LaunchVerdict::RefuseAntiCheatTier3:
+            case LaunchVerdict::RefuseAntiCheatTier2NoOfflineProof:
+                PrintErr("[SECURITY] %s Injection REFUSED to protect account from bans.", decision.reason.c_str());
+                return 15;
+            case LaunchVerdict::RefuseConflictingInjector:
+            case LaunchVerdict::RequireUserPromptLateAttachVR:
+                PrintErr("[CONFLICT] %s", decision.reason.c_str());
+                return 16;
+            case LaunchVerdict::RequireUntestedAck:
+                PrintErr("[SECURITY] %s", decision.reason.c_str());
+                return 19;
+        }
+    }
+
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
+    std::wstring dllPath = !job.dllPath.empty() ? job.dllPath : (selfDir + L"\\vrinject.dll");
+    std::wstring copySrc = !job.copySrc.empty() ? job.copySrc : selfDir;
+    std::wstring copyDst = !job.copyDst.empty() ? job.copyDst : targetExeDir;
+    const bool allowUnverifiedHotfix = job.allowUnverifiedHotfix;
+#else
+    // Release lockdown: unconditionally inject hash-pinned sibling vrinject.dll only
+    std::wstring dllPath = selfDir + L"\\vrinject.dll";
+    std::wstring copySrc = selfDir;
+    std::wstring copyDst = targetExeDir;
+#endif
+    const std::wstring initialSourceDllPath = dllPath;
+
     // S1.2: Path Traversal, Absolute Path & Reparse Point Checks
     if (HasPathTraversal(dllPath) ||
         (!copySrc.empty() && HasPathTraversal(copySrc)) ||
@@ -850,32 +970,26 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     if (computedHash != EXPECTED_DLL_HASH) {
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
         if (allowUnverifiedHotfix) {
-            PrintWarn("[SECURITY WARNING] DLL hash differs from build baseline, but --allow-unverified-hotfix was explicitly granted.");
+            PrintWarn("[DEV WARNING] DLL hash differs from build baseline; dev override enabled.");
         } else {
             ::CloseHandle(hSourceDll);
             PrintErr("[SECURITY ERROR] DLL hash verification failed!");
             PrintErr("  Expected: %ls", EXPECTED_DLL_HASH);
             PrintErr("  Computed: %ls", computedHash.c_str());
-            PrintErr("Injection aborted to prevent untrusted code execution. Use --allow-unverified-hotfix if deploying an authorized OTA hotfix.");
             return 14;
         }
+#else
+        ::CloseHandle(hSourceDll);
+        PrintErr("[SECURITY ERROR] Sibling DLL hash verification failed!");
+        PrintErr("  Expected: %ls", EXPECTED_DLL_HASH);
+        PrintErr("  Computed: %ls", computedHash.c_str());
+        PrintErr("Injection aborted: Release CLI requires an exact baseline-matched signed vrinject.dll.");
+        return 14;
+#endif
     } else {
         PrintOK("DLL hash verified against build baseline.");
-    }
-
-    // Auto-resolve copy paths if omitted
-    wchar_t selfExePath[1024] = {};
-    ::GetModuleFileNameW(nullptr, selfExePath, static_cast<DWORD>(std::size(selfExePath)));
-    std::wstring selfDir = GetParentDirW(selfExePath);
-
-    if (copySrc.empty()) {
-        copySrc = selfDir;
-    }
-
-    std::wstring targetExeDir = GetParentDirW(verifiedTargetExePath);
-    if (copyDst.empty() && !targetExeDir.empty()) {
-        copyDst = targetExeDir;
     }
 
     // Validate copyDst strictly before privileged file copy
@@ -995,7 +1109,7 @@ int wmain(int argc, wchar_t* argv[]) {
 
     // Hold a FILE_SHARE_READ lock on the final DLL path ACROSS InjectDll to eliminate TOCTOU!
     HANDLE hFinalDllLock = hSourceDll;
-    if (!IsSameFileW(dllPath, job.dllPath)) {
+    if (!IsSameFileW(dllPath, initialSourceDllPath)) {
         ::CloseHandle(hSourceDll);
         hSourceDll = INVALID_HANDLE_VALUE;
 
@@ -1010,8 +1124,11 @@ int wmain(int argc, wchar_t* argv[]) {
             PrintErr("[ERROR] Target DLL image corrupted before injection");
             return 12;
         }
-        // Always require deployed bytes to match the originally verified source hash (even with --allow-unverified-hotfix)
+#if defined(STEREIX_ALLOW_DEV_OVERRIDES)
         if (finalHash != computedHash || (finalHash != EXPECTED_DLL_HASH && !allowUnverifiedHotfix)) {
+#else
+        if (finalHash != computedHash || finalHash != EXPECTED_DLL_HASH) {
+#endif
             ::CloseHandle(hFinalDllLock);
             PrintErr("[SECURITY ERROR] Final DLL hash check failed immediately before injection!");
             return 14;
@@ -1029,7 +1146,10 @@ int wmain(int argc, wchar_t* argv[]) {
         ::CloseHandle(hFinalDllLock);
     }
 
-    // Persist resolved PID back to launcher so activeTargetPid/monitor/cancel stay in sync
+    // Persist resolved PID back to launcher via authenticated IPC pipe or fallback resultFile
+    if (closer.hPipe != INVALID_HANDLE_VALUE) {
+        SendResultOverNamedPipe(closer.hPipe, ok, ok ? 0 : 1, targetPid);
+    }
     if (ok && !job.resultFile.empty()) {
         HANDLE hRes = OpenSafeOutputFileHandle(job.resultFile, false);
         if (hRes != INVALID_HANDLE_VALUE) {

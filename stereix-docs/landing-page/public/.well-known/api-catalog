@@ -1,0 +1,29 @@
+{
+  "linkset": [
+    {
+      "anchor": "https://stereix-engine.pages.dev/api/v1/status",
+      "service-desc": [
+        {
+          "href": "https://stereix-engine.pages.dev/openapi.json",
+          "type": "application/openapi+json"
+        }
+      ],
+      "service-doc": [
+        {
+          "href": "https://stereix-engine.pages.dev/docs",
+          "type": "text/html"
+        },
+        {
+          "href": "https://stereix-engine.pages.dev/developers",
+          "type": "text/html"
+        }
+      ],
+      "status": [
+        {
+          "href": "https://stereix-engine.pages.dev/api/v1/status",
+          "type": "application/json"
+        }
+      ]
+    }
+  ]
+}

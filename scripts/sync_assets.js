@@ -178,6 +178,7 @@ if (fs.existsSync(manifestFile)) {
     manifest.buildDate = new Date().toISOString().split('T')[0];
 
     const hashes = {};
+    const fileSizes = {};
 
     if (Array.isArray(manifest.files)) {
       for (const relFile of manifest.files) {
@@ -185,11 +186,26 @@ if (fs.existsSync(manifestFile)) {
         if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
           const buf = fs.readFileSync(fullPath);
           hashes[relFile] = crypto.createHash('sha256').update(buf).digest('hex');
-        } else if (manifest.hashes && manifest.hashes[relFile]) {
-          hashes[relFile] = manifest.hashes[relFile];
+          fileSizes[relFile] = buf.length;
+        } else {
+          if (manifest.hashes && manifest.hashes[relFile]) {
+            hashes[relFile] = manifest.hashes[relFile];
+          }
+          if (manifest.fileSizes && Number.isInteger(manifest.fileSizes[relFile])) {
+            fileSizes[relFile] = manifest.fileSizes[relFile];
+          }
         }
       }
       manifest.hashes = hashes;
+    }
+
+    const useV2 = process.env.OTA_MANIFEST_V2 === '1' || manifest.schemaVersion === 2;
+    if (useV2) {
+      manifest.schemaVersion = 2;
+      manifest.keyId = process.env.OTA_KEY_ID || manifest.keyId || 'targets-2026-default';
+      manifest.issuedAt = new Date(manifest.timestamp).toISOString();
+      manifest.expiresAt = new Date(manifest.timestamp + 90 * 24 * 60 * 60 * 1000).toISOString();
+      manifest.fileSizes = fileSizes;
     }
 
     // 4.5 Canonicalize and digitally sign manifest with Ed25519 publisher key
@@ -201,12 +217,80 @@ if (fs.existsSync(manifestFile)) {
           h[key] = m.hashes[key];
         }
       }
+      if (m.schemaVersion === 2) {
+        const fsizes = {};
+        if (m.fileSizes) {
+          for (const key of Object.keys(m.fileSizes).sort()) {
+            fsizes[key] = m.fileSizes[key];
+          }
+        }
+        return Buffer.from(JSON.stringify({
+          schemaVersion: 2,
+          engineVersion: m.engineVersion,
+          keyId: m.keyId || '',
+          timestamp: m.timestamp,
+          issuedAt: m.issuedAt || '',
+          expiresAt: m.expiresAt || '',
+          files,
+          hashes: h,
+          fileSizes: fsizes,
+        }));
+      }
       return Buffer.from(JSON.stringify({
         engineVersion: m.engineVersion,
         timestamp: m.timestamp,
         files,
         hashes: h,
       }));
+    }
+
+    function getCanonicalKeysBundleData(bundle) {
+      const normalizedKeys = Array.isArray(bundle.keys)
+        ? [...bundle.keys]
+            .map((k) => ({
+              keyId: k.keyId,
+              role: k.role,
+              algorithm: k.algorithm,
+              publicKeyPem: k.publicKeyPem,
+              notBefore: k.notBefore,
+              expiresAt: k.expiresAt,
+              revoked: Boolean(k.revoked),
+            }))
+            .sort((a, b) => a.keyId.localeCompare(b.keyId))
+        : [];
+      return Buffer.from(JSON.stringify({
+        schemaVersion: bundle.schemaVersion,
+        rootVersion: bundle.rootVersion,
+        issuedAt: bundle.issuedAt,
+        expiresAt: bundle.expiresAt,
+        keys: normalizedKeys,
+      }));
+    }
+
+    // Sign optional TUF-Lite root delegation keys.json when offline Root key env var is supplied
+    const keysFile = path.join(updatesDir, 'keys.json');
+    if (fs.existsSync(keysFile) && process.env.OTA_ROOT_SIGNING_KEY) {
+      try {
+        const bundle = JSON.parse(fs.readFileSync(keysFile, 'utf-8'));
+        const now = Date.now();
+        bundle.schemaVersion = 1;
+        bundle.rootVersion = Number.isInteger(bundle.rootVersion) ? bundle.rootVersion : 1;
+        bundle.issuedAt = new Date(now).toISOString();
+        bundle.expiresAt = new Date(now + 365 * 24 * 60 * 60 * 1000).toISOString();
+        bundle.signature = crypto.sign(null, getCanonicalKeysBundleData(bundle), process.env.OTA_ROOT_SIGNING_KEY).toString('hex');
+        const keysStr = JSON.stringify(bundle, null, 2);
+        safeWriteFileSync(keysFile, keysStr);
+        if (fs.existsSync(path.dirname(docsManifestFile))) {
+          safeWriteFileSync(path.join(docsUpdatesDir, 'keys.json'), keysStr);
+        }
+        if (appDataUpdatesDir) {
+          if (!fs.existsSync(appDataUpdatesDir)) fs.mkdirSync(appDataUpdatesDir, { recursive: true });
+          safeWriteFileSync(path.join(appDataUpdatesDir, 'keys.json'), keysStr);
+        }
+        console.log(`[+] Signed updates/keys.json with Root Ed25519 key (rootVersion=${bundle.rootVersion}).`);
+      } catch (keysErr) {
+        console.warn('[!] Failed signing keys.json:', keysErr.message);
+      }
     }
 
     const keyFile = path.join(rootDir, 'scripts', 'ota_signing_key.pem');

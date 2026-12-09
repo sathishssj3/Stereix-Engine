@@ -10,6 +10,7 @@ struct DepthCandidate {
     // Temporal tracking
     uint64_t frameSeen = 0;
     uint64_t lastFrameSeen = 0;
+    bool activeThisFrame = false;
     
     // Frequencies
     uint32_t clearCount = 0;
@@ -30,6 +31,7 @@ struct DepthCandidate {
     
     // Whether it passed initial classification
     bool valid = true;
+    const char* rejectionReason = nullptr;
 };
 
 } // namespace vrinject

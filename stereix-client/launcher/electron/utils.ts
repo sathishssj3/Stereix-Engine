@@ -83,6 +83,51 @@ export function validateConfig(cfg: unknown): VRConfig {
   if (c.theaterDistance !== undefined && Number.isFinite(Number(c.theaterDistance))) {
     res.theaterDistance = Math.max(1.0, Math.min(20.0, Number(c.theaterDistance)));
   }
+  if (typeof c.stereoModePreference === 'string') {
+    const allowedModes = new Set(['Auto', 'NativeDualEye', 'AER', 'OSR', 'DepthReproj', 'MonoTheater']);
+    res.stereoModePreference = allowedModes.has(c.stereoModePreference) ? c.stereoModePreference : 'Auto';
+  }
+  if (c.targetRefreshHz !== undefined && Number.isFinite(Number(c.targetRefreshHz))) {
+    res.targetRefreshHz = Math.max(60, Math.min(144, Math.round(Number(c.targetRefreshHz))));
+  }
+  if (typeof c.showVrHud === 'boolean') res.showVrHud = c.showVrHud;
+  if (typeof c.hideOriginalHud === 'boolean') res.hideOriginalHud = c.hideOriginalHud;
+  if (c.hudScale !== undefined && Number.isFinite(Number(c.hudScale))) {
+    res.hudScale = Math.max(0.5, Math.min(2.0, Number(c.hudScale)));
+  }
+  if (c.hudOpacity !== undefined && Number.isFinite(Number(c.hudOpacity))) {
+    res.hudOpacity = Math.max(0.1, Math.min(1.0, Number(c.hudOpacity)));
+  }
+  if (c.hudYawDeadzoneDeg !== undefined && Number.isFinite(Number(c.hudYawDeadzoneDeg))) {
+    res.hudYawDeadzoneDeg = Math.max(8.0, Math.min(90.0, Number(c.hudYawDeadzoneDeg)));
+  }
+  if (typeof c.autoTheaterMode === 'boolean') res.autoTheaterMode = c.autoTheaterMode;
+  if (c.vrRenderWidth !== undefined && Number.isFinite(Number(c.vrRenderWidth))) {
+    const rawW = Math.round(Number(c.vrRenderWidth));
+    res.vrRenderWidth = rawW <= 0 ? 0 : Math.floor(Math.max(640, Math.min(4096, rawW)) / 8) * 8;
+  }
+  if (c.vrRenderHeight !== undefined && Number.isFinite(Number(c.vrRenderHeight))) {
+    const rawH = Math.round(Number(c.vrRenderHeight));
+    res.vrRenderHeight = rawH <= 0 ? 0 : Math.floor(Math.max(640, Math.min(4096, rawH)) / 8) * 8;
+  }
+  if (typeof c.blockAltEnterFullscreen === 'boolean') res.blockAltEnterFullscreen = c.blockAltEnterFullscreen;
+  if (c.fppHeadBobScale !== undefined && Number.isFinite(Number(c.fppHeadBobScale))) {
+    res.fppHeadBobScale = Math.max(0.0, Math.min(1.0, Number(c.fppHeadBobScale)));
+  }
+  if (typeof c.autoDisableHostilePostFx === 'boolean') res.autoDisableHostilePostFx = c.autoDisableHostilePostFx;
+  if (c.sharpenStrength !== undefined && Number.isFinite(Number(c.sharpenStrength))) {
+    res.sharpenStrength = Math.max(0.0, Math.min(1.0, Number(c.sharpenStrength)));
+  }
+  if (typeof c.enableHandInteraction === 'boolean') res.enableHandInteraction = c.enableHandInteraction;
+  if (typeof c.handInteractionControllerFallback === 'boolean') res.handInteractionControllerFallback = c.handInteractionControllerFallback;
+  if (typeof c.handInteractionAllowInputActivateFallback === 'boolean') res.handInteractionAllowInputActivateFallback = c.handInteractionAllowInputActivateFallback;
+  if (typeof c.seatedMode === 'boolean') res.seatedMode = c.seatedMode;
+  if (typeof c.enableDredDiagnostics === 'boolean') res.enableDredDiagnostics = c.enableDredDiagnostics;
+  if (typeof c.enableLayer2Adapter === 'boolean') res.enableLayer2Adapter = c.enableLayer2Adapter;
+  if (typeof c.allowSyntheticFppViewmodel === 'boolean') res.allowSyntheticFppViewmodel = c.allowSyntheticFppViewmodel;
+  if (typeof c.thirdPersonObstructionCleared === 'boolean') res.thirdPersonObstructionCleared = c.thirdPersonObstructionCleared;
+  if (typeof c.readOnlyCameraDiscovery === 'boolean') res.readOnlyCameraDiscovery = c.readOnlyCameraDiscovery;
+  if (typeof c.enableStageTelemetry === 'boolean') res.enableStageTelemetry = c.enableStageTelemetry;
   if (typeof c.aiNotes === 'string') res.aiNotes = c.aiNotes.slice(0, 2000);
   return res;
 }

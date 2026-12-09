@@ -17,6 +17,9 @@
 #include "heuristics/depth_candidate_collector.h"
 #include "heuristics/depth_lock_manager.h"
 #include "rendering/dx12/dx12_descriptor_tracker.h"
+#include "rendering/dx12/dx12_command_state_tracker.h"
+#include "rendering/dx12/dx12_ui_surface_tracker.h"
+#include "rendering/dx12/dx12_dred_diagnostics.h"
 #include <atomic>
 #include <mutex>
 #include <shared_mutex>
@@ -44,17 +47,39 @@ typedef void(__stdcall* ExecuteCommandLists_t)(ID3D12CommandQueue*, UINT, ID3D12
 typedef HRESULT(__stdcall* Present_t)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT(__stdcall* Present1_t)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 typedef void(__stdcall* DrawIndexedInstanced_t)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
+typedef void(__stdcall* ExecuteIndirect_t)(ID3D12GraphicsCommandList*, ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64);
 typedef HRESULT(__stdcall* Map_t)(ID3D12Resource*, UINT, const D3D12_RANGE*, void**);
 typedef void(__stdcall* Unmap_t)(ID3D12Resource*, UINT, const D3D12_RANGE*);
+typedef void(__stdcall* SetGraphicsRootConstantBufferView_t)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 typedef void(__stdcall* OMSetRenderTargets_t)(ID3D12GraphicsCommandList*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*);
 typedef void(__stdcall* ClearDepthStencilView_t)(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*);
+typedef void(__stdcall* ClearRenderTargetView_t)(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT[4], UINT, const D3D12_RECT*);
+typedef void(__stdcall* ResourceBarrier_t)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+typedef HRESULT(__stdcall* CommandListReset_t)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+#ifdef __ID3D12GraphicsCommandList4_INTERFACE_DEFINED__
+typedef void(__stdcall* BeginRenderPass_t)(ID3D12GraphicsCommandList4*, UINT, const D3D12_RENDER_PASS_RENDER_TARGET_DESC*, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC*, D3D12_RENDER_PASS_FLAGS);
+#endif
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+typedef void(__stdcall* EnhancedBarrier_t)(ID3D12GraphicsCommandList7*, UINT32, const D3D12_BARRIER_GROUP*);
+#endif
 
 Map_t OriginalMap = nullptr;
 Unmap_t OriginalUnmap = nullptr;
+SetGraphicsRootConstantBufferView_t OriginalSetGraphicsRootCbv = nullptr;
 DrawIndexedInstanced_t OriginalDrawIndexedInstanced = nullptr;
+ExecuteIndirect_t OriginalExecuteIndirect = nullptr;
 ExecuteCommandLists_t OriginalExecuteCommandLists = nullptr;
 OMSetRenderTargets_t OriginalOMSetRenderTargets = nullptr;
 ClearDepthStencilView_t OriginalClearDepthStencilView = nullptr;
+ClearRenderTargetView_t OriginalClearRenderTargetView = nullptr;
+ResourceBarrier_t OriginalResourceBarrier = nullptr;
+CommandListReset_t OriginalCommandListReset = nullptr;
+#ifdef __ID3D12GraphicsCommandList4_INTERFACE_DEFINED__
+BeginRenderPass_t OriginalBeginRenderPass = nullptr;
+#endif
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+EnhancedBarrier_t OriginalEnhancedBarrier = nullptr;
+#endif
 
 Present_t OriginalPresentDX12 = nullptr;
 Present1_t OriginalPresent1DX12 = nullptr;
@@ -64,6 +89,10 @@ ResizeBuffers_t OriginalResizeBuffers = nullptr;
 
 typedef HRESULT(__stdcall* ResizeBuffers1_t)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 ResizeBuffers1_t OriginalResizeBuffers1 = nullptr;
+
+typedef void(__stdcall* CreateRenderTargetView_t)(ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+CreateRenderTargetView_t OriginalCreateRenderTargetView = nullptr;
+static void* g_targetCreateRenderTargetView = nullptr;
 
 typedef void(__stdcall* CreateDepthStencilView_t)(ID3D12Device*, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 CreateDepthStencilView_t OriginalCreateDepthStencilView = nullptr;
@@ -77,65 +106,247 @@ typedef void(__stdcall* CopyDescriptorsSimple_t)(ID3D12Device*, UINT, D3D12_CPU_
 CopyDescriptorsSimple_t OriginalCopyDescriptorsSimple = nullptr;
 static void* g_targetCopyDescriptorsSimple = nullptr;
 
+constexpr size_t kMaxResourceReleaseHooks = 4;
+typedef ULONG(__stdcall* ResourceRelease_t)(ID3D12Resource*);
+ResourceRelease_t OriginalResourceRelease[kMaxResourceReleaseHooks] = {};
+static void* g_targetResourceRelease[kMaxResourceReleaseHooks] = {};
+static void* g_collectedReleaseTargetsDX12[kMaxResourceReleaseHooks] = {};
+static size_t g_collectedReleaseTargetCountDX12 = 0;
+static std::atomic<bool> g_dx12HooksActive{false};
+static std::atomic<bool> g_dx12MapScanSuspended{false};
+
+struct MappedUploadEntry {
+    void* cpuPtr = nullptr;
+    uint64_t gpuVA = 0;
+    size_t width = 0;
+};
+std::unordered_map<ID3D12Resource*, MappedUploadEntry> g_dx12MappedResources;
+std::recursive_mutex g_dx12MapMutex;
+
+static std::atomic<uint64_t> g_statMapCalls{0};
+static std::atomic<uint64_t> g_statMapTracked{0};
+static std::atomic<uint64_t> g_statMapSkippedReadback{0};
+static std::atomic<uint64_t> g_statMapSkippedSize{0};
+static std::atomic<uint64_t> g_statUnmapCalls{0};
+static std::atomic<uint64_t> g_statUnmapDirect{0};
+static std::atomic<uint64_t> g_statUnmapRange{0};
+static std::atomic<uint64_t> g_statUnmapMissed{0};
+static std::atomic<uint64_t> g_statRootCbvCalls{0};
+static std::atomic<uint64_t> g_statRootCbvMatched{0};
+static std::atomic<uint64_t> g_statRootCbvUnmatched{0};
+static std::atomic<uint64_t> g_statRootCbvSmallRem{0};
+
+static void EraseMappedResourceEntry(ID3D12Resource* res) {
+    if (!res) return;
+    std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+    g_dx12MappedResources.erase(res);
+}
+
+static void NotifyExternalTrackersOnResourceDestroyed(ID3D12Resource* res) {
+    if (!res) {
+        return;
+    }
+    EraseMappedResourceEntry(res);
+    Dx12DescriptorTracker::Get().OnResourceReleased(res);
+    DX12UiSurfaceBridge::OnResourceReleased(res);
+    auto& ctx = SubsystemContext::Get();
+    if (auto collector = ctx.GetDepthCandidateCollector()) {
+        collector->OnDepthSurfaceReleased(static_cast<void*>(res));
+    }
+    if (auto lockMgr = ctx.GetDepthLockManager()) {
+        lockMgr->OnDepthSurfaceReleased(static_cast<void*>(res));
+    }
+}
+
+template <size_t Index>
+ULONG __stdcall hkResourceRelease(ID3D12Resource* pResource) {
+    ResourceRelease_t original = OriginalResourceRelease[Index];
+    if (!original) {
+        return 0;
+    }
+    if (!g_dx12HooksActive.load(std::memory_order_acquire) || !pResource) {
+        return original(pResource);
+    }
+    bool destroyedTracked = false;
+    ULONG refCount = DX12BarrierBridge::InterceptResourceRelease(
+        pResource,
+        reinterpret_cast<DX12BarrierBridge::DX12ResourceReleaseFn>(original),
+        destroyedTracked);
+    if (destroyedTracked) {
+        NotifyExternalTrackersOnResourceDestroyed(pResource);
+    }
+    return refCount;
+}
+
+static void* GetResourceReleaseHookTrampoline(size_t index) {
+    switch (index) {
+        case 0: return reinterpret_cast<void*>(&hkResourceRelease<0>);
+        case 1: return reinterpret_cast<void*>(&hkResourceRelease<1>);
+        case 2: return reinterpret_cast<void*>(&hkResourceRelease<2>);
+        case 3: return reinterpret_cast<void*>(&hkResourceRelease<3>);
+        default: return nullptr;
+    }
+}
+
 
 static void* g_targetExecuteCommandLists = nullptr;
 static void* g_targetDrawIndexedInstanced = nullptr;
+static void* g_targetExecuteIndirect = nullptr;
 static void* g_targetOMSetRenderTargets = nullptr;
 static void* g_targetClearDepthStencilView = nullptr;
+static void* g_targetClearRenderTargetView = nullptr;
+static void* g_targetResourceBarrier = nullptr;
+static void* g_targetCommandListReset = nullptr;
+static void* g_targetBeginRenderPass = nullptr;
+static void* g_targetEnhancedBarrier = nullptr;
 static void* g_targetPresentDX12 = nullptr;
 static void* g_targetPresent1DX12 = nullptr;
 static void* g_targetResizeBuffers = nullptr;
 static void* g_targetResizeBuffers1 = nullptr;
 static void* g_targetMapDX12 = nullptr;
 static void* g_targetUnmapDX12 = nullptr;
-
-std::unordered_map<ID3D12Resource*, void*> g_dx12MappedResources;
-std::recursive_mutex g_dx12MapMutex;
+static void* g_targetSetGraphicsRootCbv = nullptr;
+static std::atomic<SIZE_T> g_rtvDescriptorIncrement{ 0 };
 
 // extern OpenXRManager g_openxrManager;
 extern bool g_openxrInitialized;
 void OnPresent(IDXGISwapChain* pSwapChain);
 
+static bool TryExtractUploadBufferInfo(ID3D12Resource* pResource, uint64_t& outGpuVA, size_t& outWidth) {
+    __try {
+        D3D12_RESOURCE_DESC desc = pResource->GetDesc();
+        // Support up to 64 MB persistently mapped upload ring heaps (RE Engine / UE5),
+        // while excluding READBACK staging buffers that never carry GPU CBV transforms.
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            if (desc.Width < 64ULL || desc.Width > 64ULL * 1024ULL * 1024ULL) {
+                g_statMapSkippedSize.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            D3D12_HEAP_PROPERTIES heapProps{};
+            if (SUCCEEDED(pResource->GetHeapProperties(&heapProps, nullptr))) {
+                if (heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
+                    g_statMapSkippedReadback.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+            }
+            outGpuVA = pResource->GetGPUVirtualAddress();
+            outWidth = static_cast<size_t>(desc.Width);
+            return outGpuVA != 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
+static void SafeProcessCbvSlice(engine_scanners::UniversalScanner* scanner, void* cpuPtr, size_t width, uint64_t gpuVA) {
+    if (!scanner || !cpuPtr || width < 48) return;
+    __try {
+        scanner->ProcessConstantBuffer(cpuPtr, width, gpuVA);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 HRESULT __stdcall hkMap(ID3D12Resource* pResource, UINT Subresource, const D3D12_RANGE* pReadRange, void** ppData) {
     HRESULT hr = OriginalMap ? OriginalMap(pResource, Subresource, pReadRange, ppData) : E_FAIL;
-    if (SUCCEEDED(hr) && ppData && *ppData && vrinject::seh::IsValidMemoryPointer(pResource)) {
-        std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
-        constexpr size_t MAX_MAPPED_RESOURCES = 4096;
-        if (g_dx12MappedResources.size() >= MAX_MAPPED_RESOURCES) {
-            g_dx12MappedResources.clear();
+    if (g_dx12MapScanSuspended.load(std::memory_order_relaxed)) {
+        return hr;
+    }
+    if (SUCCEEDED(hr) && Subresource == 0 && ppData && *ppData && pResource != nullptr) {
+        g_statMapCalls.fetch_add(1, std::memory_order_relaxed);
+        uint64_t gpuVA = 0;
+        size_t width = 0;
+        if (TryExtractUploadBufferInfo(pResource, gpuVA, width)) {
+            g_statMapTracked.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+            if (g_dx12MappedResources.size() >= 2048) {
+                g_dx12MappedResources.erase(g_dx12MappedResources.begin());
+            }
+            g_dx12MappedResources[pResource] = { *ppData, gpuVA, width };
         }
-        g_dx12MappedResources[pResource] = *ppData;
     }
     return hr;
 }
 
-static void* PopMappedResourcePtr(ID3D12Resource* pResource) {
+static bool PopMappedResourceEntry(ID3D12Resource* pResource, MappedUploadEntry& outEntry) {
     std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
     auto it = g_dx12MappedResources.find(pResource);
     if (it != g_dx12MappedResources.end()) {
-        void* ptr = it->second;
+        outEntry = it->second;
         g_dx12MappedResources.erase(it);
-        return ptr;
+        return true;
     }
-    return nullptr;
+    return false;
 }
 
 void __stdcall hkUnmap(ID3D12Resource* pResource, UINT Subresource, const D3D12_RANGE* pWrittenRange) {
-    if (vrinject::seh::IsValidMemoryPointer(pResource)) {
-        void* pData = PopMappedResourcePtr(pResource);
-        if (pData) {
-            __try {
-                D3D12_RESOURCE_DESC desc = pResource->GetDesc();
-                if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
-                        scanner->ProcessConstantBuffer(pData, static_cast<size_t>(desc.Width));
+    if (!g_dx12MapScanSuspended.load(std::memory_order_relaxed) && Subresource == 0 && pResource != nullptr) {
+        g_statUnmapCalls.fetch_add(1, std::memory_order_relaxed);
+        MappedUploadEntry entry{};
+        if (PopMappedResourceEntry(pResource, entry) && entry.cpuPtr && entry.width >= 64) {
+            if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
+                if (entry.width <= 16384) {
+                    g_statUnmapDirect.fetch_add(1, std::memory_order_relaxed);
+                    SafeProcessCbvSlice(scanner, entry.cpuPtr, entry.width, entry.gpuVA);
+                } else if (pWrittenRange && pWrittenRange->End > pWrittenRange->Begin && pWrittenRange->Begin < entry.width) {
+                    const size_t beginOff = pWrittenRange->Begin;
+                    const size_t maxRem = entry.width - beginOff;
+                    const size_t span = (std::min)(maxRem, (std::min)(pWrittenRange->End - beginOff, static_cast<size_t>(16384)));
+                    if (span >= 48) {
+                        g_statUnmapRange.fetch_add(1, std::memory_order_relaxed);
+                        SafeProcessCbvSlice(scanner, static_cast<uint8_t*>(entry.cpuPtr) + beginOff, span, entry.gpuVA + beginOff);
                     }
                 }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+        } else {
+            g_statUnmapMissed.fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (OriginalUnmap) {
         OriginalUnmap(pResource, Subresource, pWrittenRange);
+    }
+}
+
+void __stdcall hkSetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList* pCommandList, UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    // Phase B1 note: Descriptor-table, CopyBufferRegion, and ExecuteBundle hooks stay intentionally
+    // disabled until heap/worker contention analysis proves safe against BUG-14 device removals.
+    if (BufferLocation != 0) {
+        g_statRootCbvCalls.fetch_add(1, std::memory_order_relaxed);
+        if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
+            const bool hasLock = scanner->HasLockedCamera();
+            if (!hasLock || scanner->IsLockedRange(BufferLocation, 48)) {
+                void* matchedCpu = nullptr;
+                size_t matchedSize = 0;
+                uint64_t matchedVA = 0;
+                bool matchedTrackedEntry = false;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+                    for (const auto& kv : g_dx12MappedResources) {
+                        const auto& e = kv.second;
+                        if (BufferLocation >= e.gpuVA && BufferLocation < (e.gpuVA + e.width)) {
+                            matchedTrackedEntry = true;
+                            const size_t offset = static_cast<size_t>(BufferLocation - e.gpuVA);
+                            const size_t rem = e.width - offset;
+                            // Suballocate slices cleanly from large upload ring heaps without rejecting rem > 16 KB
+                            if (rem >= 48) {
+                                matchedCpu = static_cast<uint8_t*>(e.cpuPtr) + offset;
+                                matchedSize = (std::min)(rem, static_cast<size_t>(4096));
+                                matchedVA = BufferLocation;
+                            } else {
+                                g_statRootCbvSmallRem.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (matchedCpu) {
+                    g_statRootCbvMatched.fetch_add(1, std::memory_order_relaxed);
+                    scanner->RecordBoundConstantBuffer(matchedCpu, matchedSize, matchedVA);
+                } else if (!matchedTrackedEntry) {
+                    g_statRootCbvUnmatched.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    if (OriginalSetGraphicsRootCbv) {
+        OriginalSetGraphicsRootCbv(pCommandList, RootParameterIndex, BufferLocation);
     }
 }
 extern bool g_openxrInitialized;
@@ -166,17 +377,86 @@ void VerifyHookIntegrityDX12() {
     
     verify(g_targetExecuteCommandLists, "ExecuteCommandLists");
     verify(g_targetDrawIndexedInstanced, "DrawIndexedInstanced");
+    verify(g_targetExecuteIndirect, "ExecuteIndirect");
     verify(g_targetOMSetRenderTargets, "OMSetRenderTargets");
     verify(g_targetClearDepthStencilView, "ClearDepthStencilView");
+    verify(g_targetClearRenderTargetView, "ClearRenderTargetView");
+    verify(g_targetResourceBarrier, "ResourceBarrier");
+    verify(g_targetCommandListReset, "CommandListReset");
+    verify(g_targetBeginRenderPass, "BeginRenderPass");
+    verify(g_targetEnhancedBarrier, "EnhancedBarrier");
     verify(g_targetPresentDX12, "PresentDX12");
     verify(g_targetPresent1DX12, "Present1DX12");
     verify(g_targetResizeBuffers, "ResizeBuffers");
     verify(g_targetResizeBuffers1, "ResizeBuffers1");
     verify(g_targetMapDX12, "Map");
     verify(g_targetUnmapDX12, "Unmap");
+    verify(g_targetCreateRenderTargetView, "CreateRenderTargetView");
     verify(g_targetCreateDepthStencilView, "CreateDepthStencilView");
     verify(g_targetCopyDescriptors, "CopyDescriptors");
     verify(g_targetCopyDescriptorsSimple, "CopyDescriptorsSimple");
+    for (size_t i = 0; i < kMaxResourceReleaseHooks; ++i) {
+        if (g_targetResourceRelease[i]) {
+            verify(g_targetResourceRelease[i], "ResourceRelease");
+        }
+    }
+}
+
+static void OnPresentFrameTick(IDXGISwapChain* pSwapChain) {
+    if (g_mainSwapChain == nullptr && pSwapChain != nullptr) {
+        g_mainSwapChain = pSwapChain;
+    }
+
+    auto* scanner = SubsystemContext::Get().GetUniversalScanner();
+    if (scanner) {
+        scanner->BeginFrame();
+    }
+
+    static std::atomic<int> s_presentFrameCount{0};
+    const int fIdx = s_presentFrameCount.fetch_add(1, std::memory_order_relaxed);
+    if (fIdx == 60 || (fIdx % 180) == 179) {
+        size_t mappedEntries = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+            mappedEntries = g_dx12MappedResources.size();
+        }
+        const auto cbvStats = GetCbvObservationStats();
+        LOG_INFO("[DX12-CBV-PATH] frame=%d mappedRes=%zu map(calls=%llu,tracked=%llu,rbSkip=%llu,szSkip=%llu) unmap(calls=%llu,dir=%llu,rng=%llu,miss=%llu) rootCbv(calls=%llu,match=%llu,unmatch=%llu,small=%llu)",
+                 fIdx, mappedEntries,
+                 static_cast<unsigned long long>(cbvStats.mapCalls),
+                 static_cast<unsigned long long>(cbvStats.mapTracked),
+                 static_cast<unsigned long long>(cbvStats.mapSkippedReadback),
+                 static_cast<unsigned long long>(cbvStats.mapSkippedSize),
+                 static_cast<unsigned long long>(cbvStats.unmapCalls),
+                 static_cast<unsigned long long>(cbvStats.unmapDirect),
+                 static_cast<unsigned long long>(cbvStats.unmapRange),
+                 static_cast<unsigned long long>(cbvStats.unmapMissed),
+                 static_cast<unsigned long long>(cbvStats.rootCbvCalls),
+                 static_cast<unsigned long long>(cbvStats.rootCbvMatched),
+                 static_cast<unsigned long long>(cbvStats.rootCbvUnmatched),
+                 static_cast<unsigned long long>(cbvStats.rootCbvSmallRem));
+
+        if (fIdx >= 600 && !g_dx12MapScanSuspended.load(std::memory_order_relaxed)) {
+            const uint64_t totalSlices = cbvStats.unmapDirect + cbvStats.unmapRange;
+            const bool hasCbvLock = (scanner && scanner->HasLockedCamera());
+            if (cbvStats.rootCbvCalls == 0 && totalSlices >= 500 && !hasCbvLock) {
+                g_dx12MapScanSuspended.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+                    g_dx12MappedResources.clear();
+                }
+                LOG_INFO("[DX12-CBV-PATH] Auto-suspending Map/Unmap CPU scan (frame=%d, rootCbv=0, slices=%llu, hasLock=0) to preserve frame rate.",
+                         fIdx, static_cast<unsigned long long>(totalSlices));
+            }
+        }
+    }
+    if (fIdx % 600 == 599) {
+        VerifyHookIntegrityDX12();
+    }
+}
+
+void OnPresent(IDXGISwapChain* pSwapChain) {
+    OnPresentFrameTick(pSwapChain);
 }
 
 template<typename SwapChainType, typename OriginalFunc, typename... Args>
@@ -226,17 +506,15 @@ HRESULT ProcessPresentDX12(SwapChainType* pSwapChain, OriginalFunc originalFunc,
         hr = originalFunc(pSwapChain, args...);
         outHr = hr;
 
+        OnPresentFrameTick(pSwapChain);
+
         // Advance lifecycle state machine and get immutable snapshot
         RenderFrameSnapshot snapshot = Dx12LifecycleManager::Get().ProcessPresent(pSwapChain, pQueue, hr);
 
         // Exception-safe RAII frame lifecycle (null-guarded, HIGH-05)
+        seh::ResetLastHardwareFaultForCurrentThread();
         if (auto* frameCoord = SubsystemContext::Get().GetFrameCoordinator()) {
             ScopedFrame frame(*frameCoord, snapshot);
-        }
-
-        static std::atomic<int> s_frameCount{0};
-        if (s_frameCount.fetch_add(1, std::memory_order_relaxed) % 600 == 599) {
-            VerifyHookIntegrityDX12();
         }
 
     } catch (const std::system_error& e) {
@@ -244,7 +522,11 @@ HRESULT ProcessPresentDX12(SwapChainType* pSwapChain, OriginalFunc originalFunc,
     } catch (const std::exception& e) {
         LOG_ERROR("DX12Hook: ProcessPresent exception caught: %s", e.what());
     } catch (...) {
-        LOG_ERROR("DX12Hook: ProcessPresent unknown exception caught. Check VEH observer logs for SEH code.");
+        char faultBuf[256]{};
+        seh::FormatLastHardwareFault(faultBuf, sizeof(faultBuf));
+        LOG_ERROR("DX12Hook: ProcessPresent unknown exception caught (%s, inModCount=%llu).",
+                  faultBuf,
+                  static_cast<unsigned long long>(seh::GetVehObservedCount().load(std::memory_order_relaxed)));
     }
 
     return hr;
@@ -298,10 +580,31 @@ HRESULT __stdcall hkPresent1DX12(IDXGISwapChain1* pSwapChain, UINT SyncInterval,
     }
 }
 
-static void ClearDX12StateBeforeResize() {
-    // BUG-13 / HIGH-08: Release ALL DX12 swapchain & tracker references before ResizeBuffers/ResizeBuffers1
+static void ClearDX12StateBeforeResize(IDXGISwapChain* pSwapChain) {
+    // BUG-13 / HIGH-08: Release ALL DX12 swapchain & render-target references before ResizeBuffers/ResizeBuffers1.
+    // Preserve device-scoped DSV descriptor and barrier trackers when the ID3D12Device* is unchanged
+    // so existing DSV heaps remain resolvable after swapchain resize.
+    Microsoft::WRL::ComPtr<ID3D12Device> resizeDevice;
+    if (pSwapChain && vrinject::seh::IsValidMemoryPointer(pSwapChain)) {
+        if (FAILED(pSwapChain->GetDevice(IID_PPV_ARGS(&resizeDevice)))) {
+            Microsoft::WRL::ComPtr<ID3D12CommandQueue> resizeQueue;
+            if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&resizeQueue))) && resizeQueue) {
+                resizeQueue->GetDevice(IID_PPV_ARGS(&resizeDevice));
+            }
+        }
+    }
     Dx12LifecycleManager::Get().ReleaseSwapchainReferences();
-    Dx12DescriptorTracker::Get().Clear();
+    if (Dx12DescriptorTracker::Get().ClearIfDeviceChanged(resizeDevice.Get())) {
+        DX12BarrierBridge::Clear();
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
+            g_dx12MappedResources.clear();
+        }
+        if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
+            scanner->Reset();
+        }
+    }
+    DX12UiSurfaceBridge::ClearIfDeviceChanged(resizeDevice.Get());
     if (auto* depthCollector = SubsystemContext::Get().GetDepthCandidateCollector()) {
         depthCollector->Clear();
     }
@@ -318,7 +621,7 @@ static void ClearDX12StateBeforeResize() {
 
 static HRESULT hkResizeBuffersInternal(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags, bool& originalCalled, HRESULT& outHr) {
     LOG_INFO("DX12Hook: hkResizeBuffers requested format %d (%ux%u)", NewFormat, Width, Height);
-    ClearDX12StateBeforeResize();
+    ClearDX12StateBeforeResize(pSwapChain);
     if (!OriginalResizeBuffers) return DXGI_ERROR_INVALID_CALL;
     originalCalled = true;
     HRESULT hr = OriginalResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
@@ -346,7 +649,7 @@ HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* pSwapChain, UINT BufferCount, 
 
 static HRESULT hkResizeBuffers1Internal(IDXGISwapChain3* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags, const UINT* pCreationNodeMask, IUnknown* const* ppPresentQueue, bool& originalCalled, HRESULT& outHr) {
     LOG_INFO("DX12Hook: hkResizeBuffers1 requested format %d (%ux%u)", NewFormat, Width, Height);
-    ClearDX12StateBeforeResize();
+    ClearDX12StateBeforeResize(pSwapChain);
     if (!OriginalResizeBuffers1) return DXGI_ERROR_INVALID_CALL;
     originalCalled = true;
     HRESULT hr = OriginalResizeBuffers1(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
@@ -372,26 +675,49 @@ HRESULT __stdcall hkResizeBuffers1(IDXGISwapChain3* pSwapChain, UINT BufferCount
     }
 }
 
+void __stdcall hkCreateRenderTargetView(ID3D12Device* pDevice, ID3D12Resource* pResource, const D3D12_RENDER_TARGET_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    if (pDevice && g_rtvDescriptorIncrement.load(std::memory_order_relaxed) == 0) {
+        __try {
+            g_rtvDescriptorIncrement.store(
+                pDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+                std::memory_order_relaxed);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (pResource) {
+        DX12BarrierBridge::TrackLiveResource(pResource);
+    }
+    if (pResource && DestDescriptor.ptr != 0) {
+        DX12UiSurfaceBridge::RegisterRtvDescriptor(pDevice, DestDescriptor, pResource, pDesc);
+    }
+    if (OriginalCreateRenderTargetView) {
+        OriginalCreateRenderTargetView(pDevice, pResource, pDesc, DestDescriptor);
+    }
+}
+
 void __stdcall hkCreateDepthStencilView(ID3D12Device* pDevice, ID3D12Resource* pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
-    Dx12DescriptorTracker::Get().RegisterDescriptor(DestDescriptor, pResource, pDesc);
+    if (pResource) {
+        DX12BarrierBridge::TrackLiveResource(pResource);
+    }
+    Dx12DescriptorTracker::Get().RegisterDescriptor(pDevice, DestDescriptor, pResource, pDesc);
     if (OriginalCreateDepthStencilView) {
         OriginalCreateDepthStencilView(pDevice, pResource, pDesc, DestDescriptor);
     }
 }
 
-static void TrackCopiedDsvRanges(
+static void TrackCopiedDescriptorRanges(
     ID3D12Device* pDevice,
     UINT NumDestDescriptorRanges,
     const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts,
     const UINT* pDestDescriptorRangeSizes,
     UINT NumSrcDescriptorRanges,
     const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts,
-    const UINT* pSrcDescriptorRangeSizes)
+    const UINT* pSrcDescriptorRangeSizes,
+    D3D12_DESCRIPTOR_HEAP_TYPE heapType)
 {
     if (!pDevice || !pDestDescriptorRangeStarts || !pSrcDescriptorRangeStarts) return;
     if (NumDestDescriptorRanges == 0 || NumSrcDescriptorRanges == 0) return;
 
-    const SIZE_T increment = pDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+    const SIZE_T increment = pDevice->GetDescriptorHandleIncrementSize(heapType);
     UINT dstRange = 0, dstOffset = 0;
     UINT srcRange = 0, srcOffset = 0;
 
@@ -405,7 +731,11 @@ static void TrackCopiedDsvRanges(
         dst.ptr += static_cast<SIZE_T>(dstOffset) * increment;
         D3D12_CPU_DESCRIPTOR_HANDLE src = pSrcDescriptorRangeStarts[srcRange];
         src.ptr += static_cast<SIZE_T>(srcOffset) * increment;
-        Dx12DescriptorTracker::Get().CopyDescriptor(dst, src);
+        if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+            Dx12DescriptorTracker::Get().CopyDescriptor(dst, src);
+        } else if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
+            DX12UiSurfaceBridge::CopyRtvDescriptor(dst, src);
+        }
 
         dstOffset++;
         srcOffset++;
@@ -413,12 +743,13 @@ static void TrackCopiedDsvRanges(
 }
 
 void __stdcall hkCopyDescriptors(ID3D12Device* pDevice, UINT NumDestDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts, const UINT* pDestDescriptorRangeSizes, UINT NumSrcDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts, const UINT* pSrcDescriptorRangeSizes, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType) {
-    if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV && pDevice) {
+    if ((DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV || DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) && pDevice) {
         __try {
-            TrackCopiedDsvRanges(
+            TrackCopiedDescriptorRanges(
                 pDevice,
                 NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
-                NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes);
+                NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
+                DescriptorHeapsType);
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     if (OriginalCopyDescriptors) {
@@ -427,7 +758,8 @@ void __stdcall hkCopyDescriptors(ID3D12Device* pDevice, UINT NumDestDescriptorRa
 }
 
 void __stdcall hkCopyDescriptorsSimple(ID3D12Device* pDevice, UINT NumDescriptors, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart, D3D12_CPU_DESCRIPTOR_HANDLE SrcDescriptorRangeStart, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType) {
-    if (pDevice && NumDescriptors > 0 && DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+    if (pDevice && NumDescriptors > 0 &&
+        (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV || DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
         __try {
             SIZE_T increment = pDevice->GetDescriptorHandleIncrementSize(DescriptorHeapsType);
             for (UINT i = 0; i < NumDescriptors; ++i) {
@@ -435,7 +767,11 @@ void __stdcall hkCopyDescriptorsSimple(ID3D12Device* pDevice, UINT NumDescriptor
                 dst.ptr += i * increment;
                 D3D12_CPU_DESCRIPTOR_HANDLE src = SrcDescriptorRangeStart;
                 src.ptr += i * increment;
-                Dx12DescriptorTracker::Get().CopyDescriptor(dst, src);
+                if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+                    Dx12DescriptorTracker::Get().CopyDescriptor(dst, src);
+                } else {
+                    DX12UiSurfaceBridge::CopyRtvDescriptor(dst, src);
+                }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
@@ -445,13 +781,19 @@ void __stdcall hkCopyDescriptorsSimple(ID3D12Device* pDevice, UINT NumDescriptor
 }
 
 static void hkExecuteCommandListsInternal(ID3D12CommandQueue* pCommandQueue, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists, bool& originalCalled) {
+    D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (pCommandQueue && vrinject::seh::IsValidMemoryPointer(pCommandQueue)) {
-        if (!DXGIFactoryHook::GetCapturedCommandQueue().Get()) {
-            D3D12_COMMAND_QUEUE_DESC desc = pCommandQueue->GetDesc();
-            if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                DXGIFactoryHook::SetCapturedCommandQueue(pCommandQueue);
-            }
+        D3D12_COMMAND_QUEUE_DESC desc = pCommandQueue->GetDesc();
+        queueType = desc.Type;
+        if (!DXGIFactoryHook::GetCapturedCommandQueue().Get() && desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            DXGIFactoryHook::SetCapturedCommandQueue(pCommandQueue);
         }
+    }
+    if (NumCommandLists > 0 && ppCommandLists) {
+        if (auto* scanner = SubsystemContext::Get().GetUniversalScanner()) {
+            scanner->ProcessPendingBoundConstantBuffers();
+        }
+        DX12BarrierBridge::CommitCommandLists(queueType, NumCommandLists, ppCommandLists);
     }
     if (OriginalExecuteCommandLists) {
         originalCalled = true;
@@ -472,20 +814,154 @@ void __stdcall hkExecuteCommandLists(ID3D12CommandQueue* pCommandQueue, UINT Num
     }
 }
 
+static bool ShouldAllowDsvCandidate(const GraphicsResourceIdentity& identity) {
+    if (!Dx12DescriptorTracker::Get().HasObservedReadableBarrierDepth()) {
+        return true;
+    }
+    D3D12_RESOURCE_STATES st{};
+    auto* res = reinterpret_cast<ID3D12Resource*>(identity.nativeHandle);
+    return res && DX12BarrierBridge::QueryTrackedResourceState(res, 0, st) == DX12TrackedStateStatus::Known;
+}
+
+void __stdcall hkResourceBarrier(ID3D12GraphicsCommandList* pCommandList, UINT NumBarriers, const D3D12_RESOURCE_BARRIER* pBarriers) {
+    if (pCommandList && NumBarriers > 0 && pBarriers) {
+        __try {
+            DX12UiSurfaceBridge::OnPreResourceBarriers(
+                pCommandList, NumBarriers, pBarriers,
+                OriginalResourceBarrier, OriginalClearRenderTargetView);
+            DX12BarrierBridge::RecordResourceBarriers(pCommandList, NumBarriers, pBarriers);
+            if (auto* collector = SubsystemContext::Get().GetDepthCandidateCollector()) {
+                for (UINT i = 0; i < NumBarriers; ++i) {
+                    const D3D12_RESOURCE_BARRIER& b = pBarriers[i];
+                    if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && b.Transition.pResource &&
+                        ((b.Transition.StateBefore | b.Transition.StateAfter) &
+                         (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ)) != 0) {
+                        GraphicsResourceIdentity depthId{};
+                        bool isDepthToSrv = false;
+                        if (Dx12DescriptorTracker::Get().ObserveDepthTransitionBarrier(
+                                b.Transition.pResource, b.Transition.StateBefore, b.Transition.StateAfter,
+                                depthId, isDepthToSrv)) {
+                            DX12BarrierBridge::TrackLiveResource(b.Transition.pResource);
+                            collector->OnOMSetRenderTargets(depthId);
+                            if (isDepthToSrv) {
+                                collector->OnOMSetRenderTargets(depthId);
+                            }
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (OriginalResourceBarrier) {
+        OriginalResourceBarrier(pCommandList, NumBarriers, pBarriers);
+    }
+}
+
+HRESULT __stdcall hkCommandListReset(ID3D12GraphicsCommandList* pCommandList, ID3D12CommandAllocator* pAllocator, ID3D12PipelineState* pInitialState) {
+    if (pCommandList) {
+        __try {
+            DX12BarrierBridge::RecordCommandListReset(pCommandList);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return OriginalCommandListReset ? OriginalCommandListReset(pCommandList, pAllocator, pInitialState) : E_FAIL;
+}
+
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+void __stdcall hkEnhancedBarrier(ID3D12GraphicsCommandList7* pCommandList, UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP* pBarrierGroups) {
+    DX12BarrierBridge::RecordEnhancedBarrierActivity();
+    if (NumBarrierGroups > 0 && pBarrierGroups) {
+        __try {
+            for (UINT32 g = 0; g < NumBarrierGroups; ++g) {
+                if (pBarrierGroups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && pBarrierGroups[g].pTextureBarriers) {
+                    for (UINT32 t = 0; t < pBarrierGroups[g].NumBarriers; ++t) {
+                        DX12BarrierBridge::MarkResourceEnhancedBarriersUsed(pBarrierGroups[g].pTextureBarriers[t].pResource);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (OriginalEnhancedBarrier) {
+        OriginalEnhancedBarrier(pCommandList, NumBarrierGroups, pBarrierGroups);
+    }
+}
+#endif
+
 void __stdcall hkDrawIndexedInstanced(ID3D12GraphicsCommandList* pCommandList, UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation) {
+    if (IndexCountPerInstance >= 3u && InstanceCount >= 1u) {
+        DX12BarrierBridge::RecordDrawIndexed();
+    }
     if (OriginalDrawIndexedInstanced) {
         OriginalDrawIndexedInstanced(pCommandList, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
     }
 }
 
+void __stdcall hkExecuteIndirect(ID3D12GraphicsCommandList* pCommandList, ID3D12CommandSignature* pCommandSignature, UINT MaxCommandCount, ID3D12Resource* pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource* pCountBuffer, UINT64 CountBufferOffset) {
+    if (MaxCommandCount >= 1u) {
+        DX12BarrierBridge::RecordDrawIndexed();
+    }
+    if (OriginalExecuteIndirect) {
+        OriginalExecuteIndirect(pCommandList, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
+    }
+}
+
+#ifdef __ID3D12GraphicsCommandList4_INTERFACE_DEFINED__
+void __stdcall hkBeginRenderPass(ID3D12GraphicsCommandList4* pCommandList, UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC* pRenderTargets, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags) {
+    const bool hasDepth = (pDepthStencil && pDepthStencil->cpuDescriptor.ptr != 0);
+    if (hasDepth) {
+        __try {
+            GraphicsResourceIdentity identity;
+            if (Dx12DescriptorTracker::Get().ResolveDescriptor(pDepthStencil->cpuDescriptor, identity) &&
+                ShouldAllowDsvCandidate(identity)) {
+                if (auto* collector = SubsystemContext::Get().GetDepthCandidateCollector()) {
+                    collector->OnOMSetRenderTargets(identity);
+                    if (pDepthStencil->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
+                        DX12BarrierBridge::RecordDepthClear();
+                        collector->OnClearDepthStencilView(identity, pDepthStencil->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth);
+                    }
+                }
+            } else if (pDepthStencil->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
+                DX12BarrierBridge::RecordDepthClear();
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (NumRenderTargets > 0 && pRenderTargets) {
+        __try {
+            const UINT count = (NumRenderTargets < 4u) ? NumRenderTargets : 4u;
+            for (UINT i = 0; i < count; ++i) {
+                const auto& rt = pRenderTargets[i];
+                if (rt.cpuDescriptor.ptr == 0) continue;
+                const bool clearedTransparent =
+                    (rt.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) &&
+                    (rt.BeginningAccess.Clear.ClearValue.Color[3] <= 0.01f);
+                if (!hasDepth || clearedTransparent) {
+                    DX12UiSurfaceBridge::OnRenderPassTargetBound(rt.cpuDescriptor, hasDepth, clearedTransparent);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (OriginalBeginRenderPass) {
+        OriginalBeginRenderPass(pCommandList, NumRenderTargets, pRenderTargets, pDepthStencil, Flags);
+    }
+}
+#endif
+
 void __stdcall hkOMSetRenderTargets(ID3D12GraphicsCommandList* pCommandList, UINT NumRenderTargetDescriptors, const D3D12_CPU_DESCRIPTOR_HANDLE* pRenderTargetDescriptors, BOOL RTsSingleHandleToDescriptorRange, const D3D12_CPU_DESCRIPTOR_HANDLE* pDepthStencilDescriptor) {
     if (pDepthStencilDescriptor && pDepthStencilDescriptor->ptr != 0) {
         GraphicsResourceIdentity identity;
-        if (Dx12DescriptorTracker::Get().ResolveDescriptor(*pDepthStencilDescriptor, identity)) {
+        if (Dx12DescriptorTracker::Get().ResolveDescriptor(*pDepthStencilDescriptor, identity) &&
+            ShouldAllowDsvCandidate(identity)) {
             if (auto* collector = SubsystemContext::Get().GetDepthCandidateCollector()) {
                 collector->OnOMSetRenderTargets(identity);
             }
         }
+    } else if (NumRenderTargetDescriptors > 0 && pRenderTargetDescriptors) {
+        __try {
+            DX12UiSurfaceBridge::OnDepthlessRenderTargetBound(
+                NumRenderTargetDescriptors,
+                pRenderTargetDescriptors,
+                RTsSingleHandleToDescriptorRange != FALSE,
+                g_rtvDescriptorIncrement.load(std::memory_order_relaxed));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     if (OriginalOMSetRenderTargets) {
         OriginalOMSetRenderTargets(pCommandList, NumRenderTargetDescriptors, pRenderTargetDescriptors, RTsSingleHandleToDescriptorRange, pDepthStencilDescriptor);
@@ -493,9 +969,11 @@ void __stdcall hkOMSetRenderTargets(ID3D12GraphicsCommandList* pCommandList, UIN
 }
 
 void __stdcall hkClearDepthStencilView(ID3D12GraphicsCommandList* pCommandList, D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, D3D12_CLEAR_FLAGS ClearFlags, FLOAT Depth, UINT8 Stencil, UINT NumRects, const D3D12_RECT* pRects) {
+    DX12BarrierBridge::RecordDepthClear();
     if (DepthStencilView.ptr != 0) {
         GraphicsResourceIdentity identity;
-        if (Dx12DescriptorTracker::Get().ResolveDescriptor(DepthStencilView, identity)) {
+        if (Dx12DescriptorTracker::Get().ResolveDescriptor(DepthStencilView, identity) &&
+            ShouldAllowDsvCandidate(identity)) {
             if (auto* collector = SubsystemContext::Get().GetDepthCandidateCollector()) {
                 collector->OnClearDepthStencilView(identity, Depth);
             }
@@ -506,10 +984,24 @@ void __stdcall hkClearDepthStencilView(ID3D12GraphicsCommandList* pCommandList, 
     }
 }
 
+void __stdcall hkClearRenderTargetView(ID3D12GraphicsCommandList* pCommandList, D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const FLOAT ColorRGBA[4], UINT NumRects, const D3D12_RECT* pRects) {
+    if (RenderTargetView.ptr != 0 && ColorRGBA) {
+        __try {
+            DX12UiSurfaceBridge::OnClearRenderTargetView(RenderTargetView, ColorRGBA);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (OriginalClearRenderTargetView) {
+        OriginalClearRenderTargetView(pCommandList, RenderTargetView, ColorRGBA, NumRects, pRects);
+    }
+}
+
 
 bool Initialize() {
     LOG_INFO("DX12Hook: Initialize started");
     // BUG-01/02: HookManager owns MinHook lifecycle (no redundant MH_Initialize here).
+    if (const auto* cfg = SubsystemContext::Get().GetConfig()) {
+        DX12DredDiagnostics::EnableDredIfConfigured(cfg->GetConfig().enableDredDiagnostics);
+    }
 
     // Create dummy window and swapchain to get vtables (suppress DXGIFactoryHook dummy queue capture, HIGH-12)
     DXGIFactoryHook::ScopedCaptureSuppression suppressCapture;
@@ -561,7 +1053,7 @@ bool Initialize() {
     sd0.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
     IDXGISwapChain* pSwapChain = nullptr;
-    if (FAILED(dxgiFactory->CreateSwapChain(pCommandQueue, &sd0, &pSwapChain))) {
+    if (FAILED(DXGIFactoryHook::InvokeRawCreateSwapChain(dxgiFactory, pCommandQueue, &sd0, &pSwapChain))) {
         LOG_ERROR("DX12Hook: CreateSwapChain failed");
         dxgiFactory->Release();
         pCommandQueue->Release();
@@ -592,7 +1084,7 @@ bool Initialize() {
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
     IDXGISwapChain1* pSwapChain1 = nullptr;
-    if (FAILED(dxgiFactory->CreateSwapChainForHwnd(pCommandQueue, hwnd2, &sd, nullptr, nullptr, &pSwapChain1)) || !pSwapChain1) {
+    if (FAILED(DXGIFactoryHook::InvokeRawCreateSwapChainForHwnd(dxgiFactory, pCommandQueue, hwnd2, &sd, nullptr, nullptr, &pSwapChain1)) || !pSwapChain1) {
         LOG_ERROR("DX12Hook: CreateSwapChainForHwnd failed");
         pSwapChain0->Release();
         dxgiFactory->Release();
@@ -642,6 +1134,36 @@ bool Initialize() {
     }
     void* executeCommandListsAddress = pCommandQueueVtable[10];
     
+    g_collectedReleaseTargetCountDX12 = 0;
+    for (size_t i = 0; i < kMaxResourceReleaseHooks; ++i) {
+        g_collectedReleaseTargetsDX12[i] = nullptr;
+    }
+    auto collectReleaseTarget = [](ID3D12Resource* res) {
+        if (!res || g_collectedReleaseTargetCountDX12 >= kMaxResourceReleaseHooks) {
+            return;
+        }
+        void** vtable = *reinterpret_cast<void***>(res);
+        if (!vtable) {
+            return;
+        }
+        void* releaseFn = vtable[2];
+        if (!releaseFn) {
+            return;
+        }
+        for (size_t i = 0; i < g_collectedReleaseTargetCountDX12; ++i) {
+            if (g_collectedReleaseTargetsDX12[i] == releaseFn) {
+                return;
+            }
+        }
+        g_collectedReleaseTargetsDX12[g_collectedReleaseTargetCountDX12++] = releaseFn;
+    };
+
+    ID3D12Resource* pDummyBackBuffer = nullptr;
+    if (SUCCEEDED(pSwapChain0->GetBuffer(0, IID_PPV_ARGS(&pDummyBackBuffer))) && pDummyBackBuffer) {
+        collectReleaseTarget(pDummyBackBuffer);
+        pDummyBackBuffer->Release();
+    }
+
     pSwapChain0->Release();
     pSwapChain1->Release();
     dxgiFactory->Release();
@@ -651,30 +1173,106 @@ bool Initialize() {
         void** pResourceVtable = *reinterpret_cast<void***>(pDummyResource);
         mapAddress = pResourceVtable[8];
         unmapAddress = pResourceVtable[9];
+        collectReleaseTarget(pDummyResource);
         pDummyResource->Release();
     }
+    if (pDevice) {
+        D3D12_HEAP_DESC heapDesc = {};
+        heapDesc.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        heapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heapDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
 
-    // Extract Command List VTable for DrawIndexedInstanced
+        D3D12_RESOURCE_DESC probeBufferDesc = {};
+        probeBufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        probeBufferDesc.Alignment = 0;
+        probeBufferDesc.Width = 256;
+        probeBufferDesc.Height = 1;
+        probeBufferDesc.DepthOrArraySize = 1;
+        probeBufferDesc.MipLevels = 1;
+        probeBufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+        probeBufferDesc.SampleDesc = {1, 0};
+        probeBufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        probeBufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        ID3D12Heap* pDummyHeap = nullptr;
+        if (SUCCEEDED(pDevice->CreateHeap(&heapDesc, IID_PPV_ARGS(&pDummyHeap))) && pDummyHeap) {
+            ID3D12Resource* pPlacedRes = nullptr;
+            if (SUCCEEDED(pDevice->CreatePlacedResource(
+                    pDummyHeap, 0, &probeBufferDesc, D3D12_RESOURCE_STATE_COMMON,
+                    nullptr, IID_PPV_ARGS(&pPlacedRes))) && pPlacedRes) {
+                collectReleaseTarget(pPlacedRes);
+                pPlacedRes->Release();
+            }
+            pDummyHeap->Release();
+        }
+
+        D3D12_RESOURCE_DESC reservedDesc = probeBufferDesc;
+        reservedDesc.Width = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        ID3D12Resource* pReservedRes = nullptr;
+        if (SUCCEEDED(pDevice->CreateReservedResource(
+                &reservedDesc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(&pReservedRes))) && pReservedRes) {
+            collectReleaseTarget(pReservedRes);
+            pReservedRes->Release();
+        }
+    }
+
+    // Extract Command List VTable for Reset, DrawIndexedInstanced, ExecuteIndirect, ResourceBarrier, OMSetRenderTargets, ClearDepthStencilView, ClearRenderTargetView, BeginRenderPass
+    void* commandListResetAddress = nullptr;
     void* drawIndexedInstancedAddress = nullptr;
+    void* setGraphicsRootCbvAddress = nullptr;
+    void* executeIndirectAddress = nullptr;
+    void* resourceBarrierAddress = nullptr;
     void* omSetRenderTargetsAddress = nullptr;
     void* clearDepthStencilViewAddress = nullptr;
+    void* clearRenderTargetViewAddress = nullptr;
+    void* beginRenderPassAddress = nullptr;
+    void* enhancedBarrierAddress = nullptr;
     ID3D12CommandAllocator* pAllocator = nullptr;
     if (SUCCEEDED(pDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&pAllocator))) {
         ID3D12GraphicsCommandList* pCommandList = nullptr;
         if (SUCCEEDED(pDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, pAllocator, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&pCommandList))) {
             void** pCommandListVtable = *reinterpret_cast<void***>(pCommandList);
-            drawIndexedInstancedAddress = pCommandListVtable[13]; // DrawIndexedInstanced
-            omSetRenderTargetsAddress = pCommandListVtable[46];   // OMSetRenderTargets
-            clearDepthStencilViewAddress = pCommandListVtable[47];// ClearDepthStencilView
+            commandListResetAddress = pCommandListVtable[10];      // Reset
+            drawIndexedInstancedAddress = pCommandListVtable[13];  // DrawIndexedInstanced
+            resourceBarrierAddress = pCommandListVtable[26];       // ResourceBarrier
+            setGraphicsRootCbvAddress = pCommandListVtable[38];    // SetGraphicsRootConstantBufferView (d3d12.h verified)
+            omSetRenderTargetsAddress = pCommandListVtable[46];    // OMSetRenderTargets
+            clearDepthStencilViewAddress = pCommandListVtable[47]; // ClearDepthStencilView
+            clearRenderTargetViewAddress = pCommandListVtable[48]; // ClearRenderTargetView (verified in Windows SDK d3d12.h)
+            executeIndirectAddress = pCommandListVtable[59];       // ExecuteIndirect
+#ifdef __ID3D12GraphicsCommandList4_INTERFACE_DEFINED__
+            ID3D12GraphicsCommandList4* pCommandList4 = nullptr;
+            if (SUCCEEDED(pCommandList->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), (void**)&pCommandList4)) && pCommandList4) {
+                void** pCl4Vtable = *reinterpret_cast<void***>(pCommandList4);
+                beginRenderPassAddress = pCl4Vtable[68]; // BeginRenderPass (verified in Windows SDK d3d12.h)
+                pCommandList4->Release();
+                LOG_INFO("DX12Hook: ID3D12GraphicsCommandList4 BeginRenderPass detected on system runtime.");
+            }
+#endif
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+            ID3D12GraphicsCommandList7* pCommandList7 = nullptr;
+            if (SUCCEEDED(pCommandList->QueryInterface(__uuidof(ID3D12GraphicsCommandList7), (void**)&pCommandList7)) && pCommandList7) {
+                void** pCl7Vtable = *reinterpret_cast<void***>(pCommandList7);
+                enhancedBarrierAddress = pCl7Vtable[80]; // Barrier
+                pCommandList7->Release();
+                LOG_INFO("DX12Hook: ID3D12GraphicsCommandList7 Enhanced Barriers detected on system runtime.");
+            }
+#endif
             pCommandList->Release();
         }
         pAllocator->Release();
     }
 
     void** pDeviceVtable = *reinterpret_cast<void***>(pDevice);
+    void* createRenderTargetViewAddress = pDeviceVtable[20]; // CreateRenderTargetView (verified in Windows SDK d3d12.h)
     void* createDepthStencilViewAddress = pDeviceVtable[21];
     void* copyDescriptorsAddress = pDeviceVtable[23];
     void* copyDescriptorsSimpleAddress = pDeviceVtable[24];
+    g_rtvDescriptorIncrement.store(
+        pDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+        std::memory_order_relaxed);
 
     pCommandQueue->Release();
     pDevice->Release();
@@ -766,39 +1364,49 @@ bool Initialize() {
     if (IsValidHookTarget(executeCommandListsAddress) &&
         MH_CreateHook(executeCommandListsAddress, (void*)hkExecuteCommandLists, (void**)&OriginalExecuteCommandLists) == MH_OK) {
         g_targetExecuteCommandLists = executeCommandListsAddress;
-        MH_EnableHook(executeCommandListsAddress);
     } else {
         LOG_ERROR("MH_CreateHook failed for DX12 ExecuteCommandLists");
     }
 
+    if (IsValidHookTarget(createRenderTargetViewAddress) &&
+        MH_CreateHook(createRenderTargetViewAddress, (void*)hkCreateRenderTargetView, (void**)&OriginalCreateRenderTargetView) == MH_OK) {
+        g_targetCreateRenderTargetView = createRenderTargetViewAddress;
+    }
     if (IsValidHookTarget(createDepthStencilViewAddress) &&
         MH_CreateHook(createDepthStencilViewAddress, (void*)hkCreateDepthStencilView, (void**)&OriginalCreateDepthStencilView) == MH_OK) {
         g_targetCreateDepthStencilView = createDepthStencilViewAddress;
-        MH_EnableHook(createDepthStencilViewAddress);
     }
     if (IsValidHookTarget(copyDescriptorsAddress) &&
         MH_CreateHook(copyDescriptorsAddress, (void*)hkCopyDescriptors, (void**)&OriginalCopyDescriptors) == MH_OK) {
         g_targetCopyDescriptors = copyDescriptorsAddress;
-        MH_EnableHook(copyDescriptorsAddress);
     }
     if (IsValidHookTarget(copyDescriptorsSimpleAddress) &&
         MH_CreateHook(copyDescriptorsSimpleAddress, (void*)hkCopyDescriptorsSimple, (void**)&OriginalCopyDescriptorsSimple) == MH_OK) {
         g_targetCopyDescriptorsSimple = copyDescriptorsSimpleAddress;
-        MH_EnableHook(copyDescriptorsSimpleAddress);
     }
 
     if (IsValidHookTarget(drawIndexedInstancedAddress) &&
         MH_CreateHook(drawIndexedInstancedAddress, (void*)hkDrawIndexedInstanced, (void**)&OriginalDrawIndexedInstanced) == MH_OK) {
         g_targetDrawIndexedInstanced = drawIndexedInstancedAddress;
-        MH_EnableHook(drawIndexedInstancedAddress);
     } else {
         LOG_ERROR("DX12Hook: MH_CreateHook failed for DrawIndexedInstanced");
     }
 
+    if (executeIndirectAddress && IsValidHookTarget(executeIndirectAddress) &&
+        MH_CreateHook(executeIndirectAddress, (void*)hkExecuteIndirect, (void**)&OriginalExecuteIndirect) == MH_OK) {
+        g_targetExecuteIndirect = executeIndirectAddress;
+    }
+
+#ifdef __ID3D12GraphicsCommandList4_INTERFACE_DEFINED__
+    if (beginRenderPassAddress && IsValidHookTarget(beginRenderPassAddress) &&
+        MH_CreateHook(beginRenderPassAddress, (void*)hkBeginRenderPass, (void**)&OriginalBeginRenderPass) == MH_OK) {
+        g_targetBeginRenderPass = beginRenderPassAddress;
+    }
+#endif
+
     if (IsValidHookTarget(omSetRenderTargetsAddress) &&
         MH_CreateHook(omSetRenderTargetsAddress, (void*)hkOMSetRenderTargets, (void**)&OriginalOMSetRenderTargets) == MH_OK) {
         g_targetOMSetRenderTargets = omSetRenderTargetsAddress;
-        MH_EnableHook(omSetRenderTargetsAddress);
     } else {
         LOG_ERROR("DX12Hook: MH_CreateHook failed for OMSetRenderTargets");
     }
@@ -806,15 +1414,39 @@ bool Initialize() {
     if (IsValidHookTarget(clearDepthStencilViewAddress) &&
         MH_CreateHook(clearDepthStencilViewAddress, (void*)hkClearDepthStencilView, (void**)&OriginalClearDepthStencilView) == MH_OK) {
         g_targetClearDepthStencilView = clearDepthStencilViewAddress;
-        MH_EnableHook(clearDepthStencilViewAddress);
     } else {
         LOG_ERROR("DX12Hook: MH_CreateHook failed for ClearDepthStencilView");
     }
 
+    if (clearRenderTargetViewAddress && IsValidHookTarget(clearRenderTargetViewAddress) &&
+        MH_CreateHook(clearRenderTargetViewAddress, (void*)hkClearRenderTargetView, (void**)&OriginalClearRenderTargetView) == MH_OK) {
+        g_targetClearRenderTargetView = clearRenderTargetViewAddress;
+    } else {
+        LOG_WARN("DX12Hook: MH_CreateHook skipped/failed for ClearRenderTargetView");
+    }
+
+    if (IsValidHookTarget(resourceBarrierAddress) &&
+        MH_CreateHook(resourceBarrierAddress, (void*)hkResourceBarrier, (void**)&OriginalResourceBarrier) == MH_OK) {
+        g_targetResourceBarrier = resourceBarrierAddress;
+    } else {
+        LOG_WARN("DX12Hook: MH_CreateHook skipped/failed for ResourceBarrier");
+    }
+
+    if (IsValidHookTarget(commandListResetAddress) &&
+        MH_CreateHook(commandListResetAddress, (void*)hkCommandListReset, (void**)&OriginalCommandListReset) == MH_OK) {
+        g_targetCommandListReset = commandListResetAddress;
+    }
+
+#ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
+    if (enhancedBarrierAddress && IsValidHookTarget(enhancedBarrierAddress) &&
+        MH_CreateHook(enhancedBarrierAddress, (void*)hkEnhancedBarrier, (void**)&OriginalEnhancedBarrier) == MH_OK) {
+        g_targetEnhancedBarrier = enhancedBarrierAddress;
+    }
+#endif
+
     if (IsValidHookTarget(present0Address) &&
         MH_CreateHook(present0Address, (void*)hkPresentDX12, (void**)&OriginalPresentDX12) == MH_OK) {
         g_targetPresentDX12 = present0Address;
-        MH_EnableHook(present0Address);
     } else {
         // DX11 hook already owns Present — it will forward DX12 swapchains to OnPresent()
         LOG_DEBUG("DX12Hook: Present already hooked (DX11 hook owns it), DX12 will rely on DX11 forwarding.");
@@ -823,7 +1455,6 @@ bool Initialize() {
     if (IsValidHookTarget(present1ExAddress) &&
         MH_CreateHook(present1ExAddress, (void*)hkPresent1DX12, (void**)&OriginalPresent1DX12) == MH_OK) {
         g_targetPresent1DX12 = present1ExAddress;
-        MH_EnableHook(present1ExAddress);
     } else {
         LOG_DEBUG("DX12Hook: Present1 already hooked (DX11 hook owns it).");
     }
@@ -831,7 +1462,6 @@ bool Initialize() {
     if (IsValidHookTarget(resizeBuffersAddress) &&
         MH_CreateHook(resizeBuffersAddress, (void*)hkResizeBuffers, (void**)&OriginalResizeBuffers) == MH_OK) {
         g_targetResizeBuffers = resizeBuffersAddress;
-        MH_EnableHook(resizeBuffersAddress);
     } else {
         LOG_DEBUG("DX12Hook: ResizeBuffers already hooked (DX11 hook owns it).");
     }
@@ -839,12 +1469,46 @@ bool Initialize() {
     if (IsValidHookTarget(resizeBuffers1Address) &&
         MH_CreateHook(resizeBuffers1Address, (void*)hkResizeBuffers1, (void**)&OriginalResizeBuffers1) == MH_OK) {
         g_targetResizeBuffers1 = resizeBuffers1Address;
-        MH_EnableHook(resizeBuffers1Address);
     }
 
-    // Map and Unmap are intentionally NOT hooked in DX12 to avoid race conditions
-    // and driver invalid-call crashes on multi-threaded worker ring buffers.
-    LOG_DEBUG("DX12Hook: Dummy Initialize success, waiting for DynamicHook");
+    if (setGraphicsRootCbvAddress && IsValidHookTarget(setGraphicsRootCbvAddress) &&
+        MH_CreateHook(setGraphicsRootCbvAddress, (void*)hkSetGraphicsRootConstantBufferView, (void**)&OriginalSetGraphicsRootCbv) == MH_OK) {
+        g_targetSetGraphicsRootCbv = setGraphicsRootCbvAddress;
+    }
+
+    g_dx12MapScanSuspended.store(false, std::memory_order_release);
+    if (mapAddress && IsValidHookTarget(mapAddress) &&
+        MH_CreateHook(mapAddress, (void*)hkMap, (void**)&OriginalMap) == MH_OK) {
+        g_targetMapDX12 = mapAddress;
+    }
+
+    if (unmapAddress && IsValidHookTarget(unmapAddress) &&
+        MH_CreateHook(unmapAddress, (void*)hkUnmap, (void**)&OriginalUnmap) == MH_OK) {
+        g_targetUnmapDX12 = unmapAddress;
+    }
+
+    size_t installedReleaseHooks = 0;
+    for (size_t i = 0; i < g_collectedReleaseTargetCountDX12 && i < kMaxResourceReleaseHooks; ++i) {
+        void* target = g_collectedReleaseTargetsDX12[i];
+        void* detour = GetResourceReleaseHookTrampoline(i);
+        if (!target || !IsValidHookTarget(target) || !detour) {
+            continue;
+        }
+        if (MH_CreateHook(target, detour, reinterpret_cast<void**>(&OriginalResourceRelease[i])) == MH_OK) {
+            g_targetResourceRelease[i] = target;
+            ++installedReleaseHooks;
+        } else {
+            LOG_WARN("DX12Hook: Failed to create Resource::Release hook slot %zu", i);
+        }
+    }
+    const bool releaseHooksReady = (installedReleaseHooks > 0);
+    g_dx12HooksActive.store(true, std::memory_order_release);
+    DX12BarrierBridge::SetResourceReleaseHookActive(releaseHooksReady);
+    if (releaseHooksReady) {
+        LOG_INFO("DX12Hook: Armed %zu unique ID3D12Resource::Release lifetime hook(s)", installedReleaseHooks);
+    }
+
+    LOG_DEBUG("DX12Hook: Dummy Initialize success (Map/Unmap/RootCBV CBV scanner armed), waiting for DynamicHook");
     return true;
 }
 
@@ -857,16 +1521,39 @@ void Shutdown() {
         }
     };
     removeHook(g_targetExecuteCommandLists);
+    removeHook(g_targetCreateRenderTargetView);
     removeHook(g_targetCreateDepthStencilView);
     removeHook(g_targetCopyDescriptors);
     removeHook(g_targetCopyDescriptorsSimple);
     removeHook(g_targetDrawIndexedInstanced);
+    removeHook(g_targetExecuteIndirect);
     removeHook(g_targetOMSetRenderTargets);
     removeHook(g_targetClearDepthStencilView);
+    removeHook(g_targetClearRenderTargetView);
+    removeHook(g_targetResourceBarrier);
+    removeHook(g_targetCommandListReset);
+    removeHook(g_targetBeginRenderPass);
+    removeHook(g_targetEnhancedBarrier);
     removeHook(g_targetPresentDX12);
     removeHook(g_targetPresent1DX12);
     removeHook(g_targetResizeBuffers);
     removeHook(g_targetResizeBuffers1);
+    removeHook(g_targetSetGraphicsRootCbv);
+    removeHook(g_targetMapDX12);
+    g_dx12HooksActive.store(false, std::memory_order_release);
+    g_dx12MapScanSuspended.store(false, std::memory_order_release);
+    DX12BarrierBridge::SetResourceReleaseHookActive(false);
+
+    removeHook(g_targetUnmapDX12);
+    for (size_t i = 0; i < kMaxResourceReleaseHooks; ++i) {
+        removeHook(g_targetResourceRelease[i]);
+        OriginalResourceRelease[i] = nullptr;
+        g_collectedReleaseTargetsDX12[i] = nullptr;
+    }
+    g_collectedReleaseTargetCountDX12 = 0;
+
+    DX12BarrierBridge::Clear();
+    DX12UiSurfaceBridge::Clear();
 
     {
         std::lock_guard<std::recursive_mutex> lock(g_dx12MapMutex);
@@ -889,6 +1576,40 @@ FrameResourcesDX12 GetCurrentFrame() {
 
 void SetOnFrameCallback(OnFrameCallbackDX12 callback) {
     // Deprecated: FrameCoordinator manages callbacks now
+}
+
+bool TryGetTrackedResourceState(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES& outState) {
+    return DX12BarrierBridge::TryGetTrackedResourceState(resource, subresource, outState);
+}
+
+FrameDrawTelemetry ConsumeFrameDrawTelemetry() {
+    auto b = DX12BarrierBridge::ConsumeFrameDrawTelemetry();
+    FrameDrawTelemetry t{};
+    t.drawIndexedCount = b.drawIndexedCount;
+    t.depthClearCount = b.depthClearCount;
+    t.enhancedBarriersObserved = b.enhancedBarriersObserved;
+    return t;
+}
+
+CbvObservationStats GetCbvObservationStats() {
+    CbvObservationStats s{};
+    s.mapCalls = g_statMapCalls.load(std::memory_order_relaxed);
+    s.mapTracked = g_statMapTracked.load(std::memory_order_relaxed);
+    s.mapSkippedReadback = g_statMapSkippedReadback.load(std::memory_order_relaxed);
+    s.mapSkippedSize = g_statMapSkippedSize.load(std::memory_order_relaxed);
+    s.unmapCalls = g_statUnmapCalls.load(std::memory_order_relaxed);
+    s.unmapDirect = g_statUnmapDirect.load(std::memory_order_relaxed);
+    s.unmapRange = g_statUnmapRange.load(std::memory_order_relaxed);
+    s.unmapMissed = g_statUnmapMissed.load(std::memory_order_relaxed);
+    s.rootCbvCalls = g_statRootCbvCalls.load(std::memory_order_relaxed);
+    s.rootCbvMatched = g_statRootCbvMatched.load(std::memory_order_relaxed);
+    s.rootCbvUnmatched = g_statRootCbvUnmatched.load(std::memory_order_relaxed);
+    s.rootCbvSmallRem = g_statRootCbvSmallRem.load(std::memory_order_relaxed);
+    return s;
+}
+
+void ResetBarrierTracking() {
+    DX12BarrierBridge::Clear();
 }
 
 } // namespace DX12Hook

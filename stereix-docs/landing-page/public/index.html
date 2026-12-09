@@ -3,22 +3,29 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-<title>Stereix Engine — One Click. Any Game in VR. | Mesmeran Lab</title>
-<meta name="description" content="Universal VR injector. Hooks DirectX 11, DirectX 12 and Vulkan, and submits stereo frames straight to OpenXR. Play the games you already own in your headset.">
-<meta name="keywords" content="VR Injector, OpenXR, PCVR, DirectX 11, DirectX 12, Vulkan, Meta Quest 3, SteamVR, PSVR2, 6DOF, Stereo 3D">
+<title>Stereix Engine — Universal 1-Click OpenXR VR Injector for PC Games</title>
+<meta name="description" content="Stereix Engine is a universal 1-click OpenXR VR injector for Windows PC games. Hooks DirectX 11, DirectX 12, and Vulkan for real-time 6DOF stereoscopic VR without modifying game files.">
+<meta name="keywords" content="Stereix Engine, VR Injector, OpenXR, PCVR, DirectX 11, DirectX 12, Vulkan, Meta Quest 3, SteamVR, PSVR2, 6DOF, Stereo 3D">
 <meta name="theme-color" content="#050506">
+<meta name="google-site-verification" content="oJ_64JCg98-jU7Juz5460q8JUCro4-wkT1oeadRTuxA" />
 <link rel="canonical" href="https://stereix-engine.pages.dev/">
+<link rel="service-desc" type="application/openapi+json" href="https://stereix-engine.pages.dev/openapi.json">
+<link rel="api-catalog" type="application/linkset+json" href="https://stereix-engine.pages.dev/.well-known/api-catalog">
+<link rel="alternate" type="text/plain" href="https://stereix-engine.pages.dev/llms.txt" title="LLMs.txt">
 
-<!-- Stereix Engine Brand Logo -->
-<link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png?v=3">
-<link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png?v=3">
-<link rel="shortcut icon" type="image/x-icon" href="favicon.ico?v=3">
-<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png?v=3">
+<!-- Stereix Brand Favicon -->
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png">
+<link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
 
 <!-- OpenGraph / Social Graph -->
 <meta property="og:site_name" content="Stereix Engine">
-<meta property="og:title" content="Stereix Engine — One Click. Any Game in VR. | Mesmeran Lab">
-<meta property="og:description" content="Universal VR injector. Hooks DirectX 11, DirectX 12 and Vulkan, and submits stereo frames straight to OpenXR. Play the games you already own in your headset.">
+<meta property="og:title" content="Stereix Engine — Universal 1-Click OpenXR VR Injector for PC Games">
+<meta property="og:description" content="Stereix Engine is a universal 1-click OpenXR VR injector for Windows PC games. Hooks DirectX 11, DirectX 12, and Vulkan for real-time 6DOF stereoscopic VR without modifying game files.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://stereix-engine.pages.dev/">
 <meta property="og:image" content="https://stereix-engine.pages.dev/og-preview.jpg">
@@ -30,8 +37,8 @@
 
 <!-- Twitter Cards -->
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Stereix Engine — One Click. Any Game in VR. | Mesmeran Lab">
-<meta name="twitter:description" content="Universal VR injector. Hooks DirectX 11, DirectX 12 and Vulkan, and submits stereo frames straight to OpenXR.">
+<meta name="twitter:title" content="Stereix Engine — Universal 1-Click OpenXR VR Injector for PC Games">
+<meta name="twitter:description" content="Stereix Engine is a universal 1-click OpenXR VR injector for Windows PC games. Hooks DirectX 11, DirectX 12, and Vulkan for real-time 6DOF stereoscopic VR without modifying game files.">
 <meta name="twitter:image" content="https://stereix-engine.pages.dev/og-preview.jpg">
 <meta name="twitter:image:alt" content="Stereix Engine — Autonomous 6DOF VR Injection Engine">
 
@@ -39,21 +46,76 @@
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
-  "name": "Stereix Engine",
-  "operatingSystem": "Windows 10, Windows 11 64-bit",
-  "applicationCategory": "GameApplication",
-  "offers": {
-    "@type": "Offer",
-    "price": "0",
-    "priceCurrency": "USD",
-    "availability": "https://schema.org/PreOrder"
-  },
-  "description": "Universal VR injector hooking DirectX 11, DirectX 12, and Vulkan to submit real-time 6DOF stereo frames to OpenXR runtimes.",
-  "author": {
-    "@type": "Organization",
-    "name": "Mesmeran Lab"
-  }
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://stereix-engine.pages.dev/#website",
+      "name": "Stereix Engine",
+      "alternateName": ["Stereix", "Stereix VR", "Stereix Labs", "Mesmeran Lab"],
+      "url": "https://stereix-engine.pages.dev/",
+      "description": "Universal 1-click OpenXR VR injector for Windows PC games. Converts flat DirectX 11, DirectX 12, or Vulkan games into real-time 6DOF stereoscopic 3D VR.",
+      "publisher": {
+        "@id": "https://stereix-engine.pages.dev/#organization"
+      }
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://stereix-engine.pages.dev/#organization",
+      "name": "Stereix Labs",
+      "alternateName": ["Mesmeran Lab", "Stereix Engine"],
+      "url": "https://stereix-engine.pages.dev/",
+      "logo": "https://stereix-engine.pages.dev/logo.png",
+      "email": "contact@mesmeran.com",
+      "description": "Independent graphics and XR engineering team building Stereix Engine, a universal OpenXR VR injector for single-player PC games.",
+      "knowsAbout": [
+        "VR Injector",
+        "OpenXR",
+        "Stereoscopic 3D Rendering",
+        "DirectX 11",
+        "DirectX 12",
+        "Vulkan"
+      ],
+      "sameAs": [
+        "https://github.com/sathishssj3/Stereix-Engine"
+      ],
+      "address": {
+        "@type": "PostalAddress",
+        "addressLocality": "Bengaluru",
+        "addressRegion": "KA",
+        "addressCountry": "IN"
+      },
+      "contactPoint": [
+        {
+          "@type": "ContactPoint",
+          "contactType": "customer support",
+          "email": "contact@mesmeran.com",
+          "url": "https://stereix-engine.pages.dev/contact",
+          "availableLanguage": ["English"]
+        }
+      ]
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://stereix-engine.pages.dev/#software",
+      "name": "Stereix Engine",
+      "url": "https://stereix-engine.pages.dev/",
+      "downloadUrl": "https://stereix-engine.pages.dev/api/dl?to=installer",
+      "softwareVersion": "0.1.118",
+      "operatingSystem": "Windows 10, Windows 11 64-bit",
+      "applicationCategory": "GameApplication",
+      "keywords": "Stereix Engine, VR Injector, OpenXR, DirectX 11, DirectX 12, Vulkan, 6DOF VR, PCVR",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD",
+        "availability": "https://schema.org/PreOrder"
+      },
+      "description": "Universal OpenXR VR injector hooking DirectX 11, DirectX 12, and Vulkan to submit real-time 6DOF stereo frames to OpenXR runtimes.",
+      "author": {
+        "@id": "https://stereix-engine.pages.dev/#organization"
+      }
+    }
+  ]
 }
 </script>
 
@@ -840,9 +902,9 @@ MIT License, Copyright (c) elijahgummer (Elijah W Gummer)
             transition:background .35s,transform .35s var(--ease),box-shadow .35s var(--ease);min-width:0;max-width:100%}
 .legend>div:hover{background:var(--panel-2);transform:translateY(-3px);
                   box-shadow:0 10px 24px rgba(0,0,0,.4),0 0 0 1px rgba(220, 20, 60,.18);z-index:1}
-.legend h4{font-family:var(--mono);font-size:.75rem;font-weight:400;letter-spacing:.03em;
+.legend h3{font-family:var(--mono);font-size:.75rem;font-weight:400;letter-spacing:.03em;
            color:var(--red);margin:0 0 .65rem;transition:color .3s,transform .3s var(--ease)}
-.legend>div:hover h4{transform:translateX(3px)}
+.legend>div:hover h3{transform:translateX(3px)}
 .legend p{margin:0;font-size:.875rem;color:var(--muted);max-width:54ch}
 
 /* ---------- two-column prose block ---------- */
@@ -1002,7 +1064,7 @@ MIT License, Copyright (c) elijahgummer (Elijah W Gummer)
   .foot-grid { grid-template-columns: 1fr; gap: 2rem; }
 }
 
-.foot-grid h4 {
+.foot-grid h3 {
   font-family: var(--display);
   font-size: 0.72rem;
   font-weight: 600;
@@ -2249,6 +2311,7 @@ body::-webkit-scrollbar {
       <li><a href="#engine">Engine</a></li>
       <li><a href="#setup">Setup</a></li>
       <li><a href="#faq">FAQ</a></li>
+      <li><a href="/docs">Docs</a></li>
     </ul>
     <a class="btn btn-primary btn-notify" href="#waitForm"><span>Notify me</span></a>
     <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Toggle navigation menu" aria-expanded="false">
@@ -2266,6 +2329,8 @@ body::-webkit-scrollbar {
       <li><a href="#engine" class="mobile-nav-item">Engine</a></li>
       <li><a href="#setup" class="mobile-nav-item">Setup</a></li>
       <li><a href="#faq" class="mobile-nav-item">FAQ</a></li>
+      <li><a href="/docs" class="mobile-nav-item">Docs</a></li>
+      <li><a href="/developers" class="mobile-nav-item">Developers</a></li>
       <li><a href="#get" class="mobile-nav-item">Download</a></li>
     </ul>
     <div class="mobile-nav-cta">
@@ -2299,8 +2364,7 @@ body::-webkit-scrollbar {
       </h1>
 
       <p class="lede hero-description">
-        Play your flat PC games in full 6DOF VR with one click.
-        Real-time 3D depth, delivered straight to any OpenXR headset.
+        Stereix Engine is a 1-click OpenXR VR injector that turns flat PC games into full 6DOF stereoscopic VR with real-time 3D depth.
       </p>
 
       <div class="hero-glass-dock btn-row">
@@ -2344,6 +2408,7 @@ body::-webkit-scrollbar {
   </div>
 </header>
 
+<main>
 <!-- ============ PIPELINE ============ -->
 <section class="section" id="pipeline">
   <div class="wrap">
@@ -2542,7 +2607,86 @@ body::-webkit-scrollbar {
     </h2>
     <p class="lede rv" style="margin-bottom:clamp(2.5rem,5vw,4rem)">Profiles store depth direction, matrix order, and color space so games look right on frame one.</p>
 
-    <div class="grid g3 rv" id="gameGrid"></div>
+    <div class="grid g3 rv" id="gameGrid">
+      <article class="card">
+        <div class="card-top">
+          <h3 class="d3" style="margin:0">Cyberpunk 2077</h3>
+          <span class="tagpill">DX12</span>
+        </div>
+        <ul class="flags">
+          <li><b>Engine</b><span>REDengine 4</span></li>
+          <li><b>Reverse&nbsp;Z</b><span class="on-v">ON</span></li>
+          <li><b>Row&nbsp;major</b><span class="off-v">OFF</span></li>
+          <li><b>sRGB fix</b><span class="off-v">OFF</span></li>
+          <li><b>Depth submit</b><span class="on-v">ON</span></li>
+        </ul>
+      </article>
+      <article class="card">
+        <div class="card-top">
+          <h3 class="d3" style="margin:0">Elden Ring</h3>
+          <span class="tagpill">DX12</span>
+        </div>
+        <ul class="flags">
+          <li><b>Engine</b><span>FromSoftware</span></li>
+          <li><b>Reverse&nbsp;Z</b><span class="on-v">ON</span></li>
+          <li><b>Row&nbsp;major</b><span class="off-v">OFF</span></li>
+          <li><b>sRGB fix</b><span class="on-v">ON</span></li>
+          <li><b>Depth submit</b><span class="off-v">OFF</span></li>
+        </ul>
+      </article>
+      <article class="card">
+        <div class="card-top">
+          <h3 class="d3" style="margin:0">Sekiro: Shadows Die Twice</h3>
+          <span class="tagpill">DX11</span>
+        </div>
+        <ul class="flags">
+          <li><b>Engine</b><span>FromSoftware</span></li>
+          <li><b>Reverse&nbsp;Z</b><span class="on-v">ON</span></li>
+          <li><b>Row&nbsp;major</b><span class="off-v">OFF</span></li>
+          <li><b>sRGB fix</b><span class="on-v">ON</span></li>
+          <li><b>Depth submit</b><span class="on-v">ON</span></li>
+        </ul>
+      </article>
+      <article class="card">
+        <div class="card-top">
+          <h3 class="d3" style="margin:0">Hogwarts Legacy</h3>
+          <span class="tagpill">DX12</span>
+        </div>
+        <ul class="flags">
+          <li><b>Engine</b><span>Unreal Engine 4</span></li>
+          <li><b>Reverse&nbsp;Z</b><span class="on-v">ON</span></li>
+          <li><b>Row&nbsp;major</b><span class="on-v">ON</span></li>
+          <li><b>sRGB fix</b><span class="on-v">ON</span></li>
+          <li><b>Depth submit</b><span class="on-v">ON</span></li>
+        </ul>
+      </article>
+      <article class="card">
+        <div class="card-top">
+          <h3 class="d3" style="margin:0">Atomic Heart</h3>
+          <span class="tagpill">DX12</span>
+        </div>
+        <ul class="flags">
+          <li><b>Engine</b><span>Unreal Engine 4</span></li>
+          <li><b>Reverse&nbsp;Z</b><span class="on-v">ON</span></li>
+          <li><b>Row&nbsp;major</b><span class="on-v">ON</span></li>
+          <li><b>sRGB fix</b><span class="on-v">ON</span></li>
+          <li><b>Depth submit</b><span class="on-v">ON</span></li>
+        </ul>
+      </article>
+      <article class="card">
+        <div class="card-top">
+          <h3 class="d3" style="margin:0">Palworld</h3>
+          <span class="tagpill">DX12</span>
+        </div>
+        <ul class="flags">
+          <li><b>Engine</b><span>Unreal Engine 5</span></li>
+          <li><b>Reverse&nbsp;Z</b><span class="on-v">ON</span></li>
+          <li><b>Row&nbsp;major</b><span class="on-v">ON</span></li>
+          <li><b>sRGB fix</b><span class="on-v">ON</span></li>
+          <li><b>Depth submit</b><span class="on-v">ON</span></li>
+        </ul>
+      </article>
+    </div>
 
     <p class="small rv" style="margin-top:1.5rem;max-width:62ch">Profiles are simple JSON files. Adding a new game takes three minutes with zero coding required.</p>
   </div>
@@ -2561,19 +2705,19 @@ body::-webkit-scrollbar {
 
     <div class="legend rv">
       <div>
-        <h4>reverseZ</h4>
+        <h3>reverseZ</h3>
         <p>Inverts depth precision for modern engines. Flip this if the scene appears inside-out.</p>
       </div>
       <div>
-        <h4>rowMajor</h4>
+        <h3>rowMajor</h3>
         <p>Matrix memory layout. Flip this if geometry tears or the camera angle tilts.</p>
       </div>
       <div>
-        <h4>srgb</h4>
+        <h3>srgb</h3>
         <p>Corrects color space. Toggle this if colors look washed out or overly dark.</p>
       </div>
       <div>
-        <h4>depth</h4>
+        <h3>depth</h3>
         <p>Submits scene depth to OpenXR for buttery-smooth motion reprojection.</p>
       </div>
     </div>
@@ -2871,6 +3015,7 @@ body::-webkit-scrollbar {
     </div>
   </div>
 </section>
+</main>
 
 <!-- ============ FOOTER ============ -->
 <footer class="foot">
@@ -2892,30 +3037,37 @@ body::-webkit-scrollbar {
         </p>
       </div>
       <div>
-        <h4>How it works</h4>
+        <h3>How it works</h3>
         <ul>
           <li><a href="#pipeline">The six stages</a></li>
           <li><a href="#backends">Graphics backends</a></li>
           <li><a href="#flags">Flag Glossary</a></li>
           <li><a href="#engine">Inside the Engine</a></li>
+          <li><a href="/docs">API Documentation</a></li>
+          <li><a href="/developers">Developer Portal</a></li>
         </ul>
       </div>
       <div>
-        <h4>Games &amp; Modding</h4>
+        <h3>Games &amp; Modding</h3>
         <ul>
           <li><a href="#games">Shipped profiles</a></li>
           <li><a href="#flags">What the flags mean</a></li>
           <li><a href="#flags">Writing a profile</a></li>
+          <li><a href="/cli">CLI Reference</a></li>
+          <li><a href="/openapi.json">OpenAPI Spec</a></li>
           <li><a href="https://github.com/sathishssj3/Stereix-Engine/issues" target="_blank" rel="noopener">Request a game ↗</a></li>
         </ul>
       </div>
       <div>
-        <h4>Get it &amp; Support</h4>
+        <h3>Get it &amp; Support</h3>
         <ul>
           <li><a class="btn-notify" href="#waitForm">Notify me</a></li>
           <li><a href="#setup">Setup</a></li>
           <li><a href="#faq">Troubleshooting</a></li>
-          <li><button type="button" class="open-privacy-link foot-btn-link">Privacy statement</button></li>
+          <li><a href="/about">About Stereix</a></li>
+          <li><a href="/contact">Contact</a></li>
+          <li><a href="/privacy">Privacy Policy</a></li>
+          <li><a href="/llms.txt">llms.txt</a></li>
           <li><a href="https://github.com/sathishssj3/Stereix-Engine/discussions" target="_blank" rel="noopener">Community Discussions ↗</a></li>
         </ul>
       </div>
@@ -2937,7 +3089,11 @@ body::-webkit-scrollbar {
       <div class="foot-bottom-left">
         <div class="foot-legal-links">
           <span>© <span id="footCopyrightYear">2026</span> Stereix Engine</span>
-          <a href="#privacyModal" class="open-privacy-link">Privacy Policy</a>
+          <a href="/docs">API Docs</a>
+          <a href="/developers">Developers</a>
+          <a href="/about">About</a>
+          <a href="/contact">Contact</a>
+          <a href="/privacy">Privacy Policy</a>
           <button type="button" class="open-privacy-link">Data Controls</button>
           <a href="https://github.com/sathishssj3/Stereix-Engine" target="_blank" rel="noopener">Security &amp; Bug Bounty</a>
         </div>
@@ -2994,7 +3150,9 @@ const flag = v => v
   ? '<span class="on-v">ON</span>'
   : '<span class="off-v">OFF</span>';
 
-document.getElementById('gameGrid').innerHTML = PROFILES.map(p=>`
+const gameGridEl = document.getElementById('gameGrid');
+if (gameGridEl && !gameGridEl.children.length) {
+  gameGridEl.innerHTML = PROFILES.map(p=>`
   <article class="card">
     <div class="card-top">
       <h3 class="d3" style="margin:0">${p.name}</h3>
@@ -3008,6 +3166,7 @@ document.getElementById('gameGrid').innerHTML = PROFILES.map(p=>`
       <li><b>Depth submit</b>${flag(p.depth)}</li>
     </ul>
   </article>`).join('');
+}
 
 /* ---------- smooth scroll ---------- */
 let lenis = null;
@@ -3820,7 +3979,8 @@ document.querySelectorAll('.btn-notify, a[href="#waitForm"], a[href="#waitEmail"
     <div class="modal-body small" style="color:var(--muted);line-height:1.65">
       <p style="margin-top:0"><strong style="color:var(--white)">Email Storage:</strong> When you join the waitlist, your email is stored securely in encrypted Cloudflare Key-Value (KV) storage. It is used exclusively to send you early access invitations and direct binary downloads when the engine launches.</p>
       <p><strong style="color:var(--white)">Telemetry &amp; Crash Reporting:</strong> Engine diagnostics (graphics swapchain hooks, matrix locks, stereo depth convergence) run locally on your machine. Anonymous crash diagnostics and GPU environment specs are opt-in and disabled by default. When explicitly submitted by testers, all Windows user paths (C:\Users\[USER]\) and private IP addresses are scrubbed before transmission. You can toggle diagnostic reporting preferences at any time in Launcher Settings.</p>
-      <p style="margin-bottom:0"><strong style="color:var(--white)">Right to Deletion:</strong> You can permanently remove your address at any time by replying to any launch message.</p>
+      <p><strong style="color:var(--white)">Right to Deletion:</strong> You can permanently remove your address at any time by replying to any launch message or emailing <a href="mailto:contact@mesmeran.com" style="color:var(--white);text-decoration:underline">contact@mesmeran.com</a>.</p>
+      <p style="margin-bottom:0"><a href="/privacy" style="color:var(--white);text-decoration:underline">Read the full Privacy Policy</a></p>
     </div>
   </div>
 </div>
