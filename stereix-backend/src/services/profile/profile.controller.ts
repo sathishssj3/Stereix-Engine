@@ -5,7 +5,7 @@ import { ProfileService } from './profile.service.js';
 const profileService = new ProfileService();
 
 const boundedConfigJsonSchema = z
-  .record(z.any())
+  .record(z.string(), z.any())
   .refine(
     (val) => Buffer.byteLength(JSON.stringify(val), 'utf8') <= 32768,
     'configJson exceeds maximum allowed size of 32KB'

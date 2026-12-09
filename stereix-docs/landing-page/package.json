@@ -20,7 +20,7 @@
     "test:agent": "node --test tests/agent-readiness.test.mjs tests/api-readiness.test.mjs"
   },
   "devDependencies": {
-    "playwright": "^1.63.0",
-    "wrangler": "^4.129.0"
+    "playwright": "^1.65.2",
+    "wrangler": "^4.172.1"
   }
 }

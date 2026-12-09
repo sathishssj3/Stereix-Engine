@@ -98,7 +98,7 @@ jobs:
       - name: Setup Node.js for Launcher Security & Static Regressions
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Run Launcher Unit & Static Regression Gates
         shell: pwsh
