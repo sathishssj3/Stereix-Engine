@@ -26,8 +26,9 @@ public:
     // Queues a GPU-side wait on commandQueue for fenceValue (cross-queue synchronization).
     bool WaitOnQueue(ID3D12CommandQueue* commandQueue, uint64_t fenceValue);
 
-    // Blocks the CPU until the given fence value has been completed by the GPU.
-    void WaitForFenceValue(uint64_t fenceValue);
+    // Blocks the CPU until the given fence value has been completed by the GPU (or timeoutMs elapses).
+    // Returns true if the GPU reached fenceValue (or fenceValue == 0); false on timeout or device removal.
+    bool WaitForFenceValue(uint64_t fenceValue, uint32_t timeoutMs = 5000);
 
     ID3D12Fence* GetFence() const { return m_fence.Get(); }
 

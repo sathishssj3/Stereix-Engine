@@ -33,6 +33,7 @@ public:
     // Waits on the next ring-buffer slot's fence and returns that slot index BEFORE
     // DX12StereoResourceManager updates CBV/SRV descriptors for the frame (HIGH-08).
     uint32_t PrepareNextFrameSlot(DX12FenceManager* fenceManager);
+    bool IsPreparedSlotBusy() const { std::lock_guard<std::mutex> lock(m_mutex); return m_preparedSlotBusy; }
 
     // Releases all per-slot retained game resource ComPtrs (call only after GPU queue drain before ResizeBuffers)
     void ClearInFlightGameResources();
@@ -90,6 +91,7 @@ private:
     uint64_t m_frameFences[MAX_FRAMES_IN_FLIGHT] = {0, 0, 0};
     uint32_t m_currentFrameIndex = 0;
     bool m_hasPreparedSlot = false;
+    bool m_preparedSlotBusy = false;
     uint32_t m_preparedSlotIndex = 0;
     
     mutable std::mutex m_mutex;

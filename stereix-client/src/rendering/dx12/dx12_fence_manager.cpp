@@ -24,17 +24,21 @@ bool DX12FenceManager::Initialize(ID3D12Device* device) {
 }
 
 void DX12FenceManager::Shutdown() {
-    // Wait for everything to complete before shutting down
+    // Drain GPU work before releasing the fence and closing its event handle.
+    if (m_fenceEvent && m_fence) {
+        WaitForFenceValue(m_fenceValue, 15000);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_deferredReleases.clear();
+        m_fence.Reset();
+    }
+
     if (m_fenceEvent) {
-        WaitForFenceValue(m_fenceValue);
         CloseHandle(m_fenceEvent);
         m_fenceEvent = nullptr;
     }
-    
-    // Clear out resources
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_deferredReleases.clear();
-    m_fence.Reset();
 }
 
 uint64_t DX12FenceManager::Signal(ID3D12CommandQueue* commandQueue) {
@@ -58,19 +62,44 @@ bool DX12FenceManager::WaitOnQueue(ID3D12CommandQueue* commandQueue, uint64_t fe
     return SUCCEEDED(commandQueue->Wait(m_fence.Get(), fenceValue));
 }
 
-void DX12FenceManager::WaitForFenceValue(uint64_t fenceValue) {
-    if (!m_fence || !m_fenceEvent) return;
+bool DX12FenceManager::WaitForFenceValue(uint64_t fenceValue, uint32_t timeoutMs) {
+    if (fenceValue == 0) return true;
+    if (!m_fence || !m_fenceEvent) return false;
 
-    if (m_fence->GetCompletedValue() < fenceValue) {
-        m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent);
-        DWORD waitResult = ::WaitForSingleObject(m_fenceEvent, 5000);
-        if (waitResult == WAIT_TIMEOUT) {
-            std::cerr << "WARN: GPU Fence Wait Timed Out (5000ms). Skipping wait to preserve host game continuity." << std::endl;
-            if (m_fence->GetCompletedValue() == UINT64_MAX) {
+    uint64_t completed = m_fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        return false;
+    }
+    if (completed < fenceValue) {
+        // Re-check completion in a deadline loop because an earlier timed-out
+        // SetEventOnCompletion(oldVal, m_fenceEvent) can spuriously wake the auto-reset event.
+        ::ResetEvent(m_fenceEvent);
+        if (FAILED(m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent))) {
+            return false;
+        }
+        const ULONGLONG deadlineMs = ::GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+        while (true) {
+            completed = m_fence->GetCompletedValue();
+            if (completed == UINT64_MAX) {
                 std::cerr << "WARN: DX12 Device was removed or hung." << std::endl;
+                return false;
+            }
+            if (completed >= fenceValue) {
+                return true;
+            }
+            const ULONGLONG nowMs = ::GetTickCount64();
+            if (nowMs >= deadlineMs) {
+                std::cerr << "WARN: GPU Fence Wait Timed Out (" << timeoutMs << "ms). Skipping wait to preserve host game continuity." << std::endl;
+                return false;
+            }
+            const DWORD remaining = static_cast<DWORD>(deadlineMs - nowMs);
+            const DWORD waitResult = ::WaitForSingleObject(m_fenceEvent, remaining);
+            if (waitResult == WAIT_FAILED) {
+                return false;
             }
         }
     }
+    return true;
 }
 
 void DX12FenceManager::DeferRelease(Microsoft::WRL::ComPtr<IUnknown> resource, uint64_t fenceValue) {

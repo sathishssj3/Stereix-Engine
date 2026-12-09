@@ -272,9 +272,28 @@ bool DX12GraphicsBackend::Initialize(void* nativeDevice, void* nativeContext) {
     return true;
 }
 
+namespace {
+bool SafeDrainFenceManager(DX12FenceManager* fenceMgr, ID3D12CommandQueue* queue, uint32_t timeoutMs = 5000u) {
+    if (!fenceMgr || !queue) return true;
+    __try {
+        uint64_t val = fenceMgr->Signal(queue);
+        fenceMgr->WaitForFenceValue(val, timeoutMs);
+        fenceMgr->ProcessDeferredReleases();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+} // namespace
+
 void DX12GraphicsBackend::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    
+
+    // Wait for in-flight GPU work BEFORE tearing down allocators, heaps, PSOs, and resources.
+    if (!SafeDrainFenceManager(m_fenceManager.get(), m_commandQueue.Get(), 30000u)) {
+        LOG_WARN("DX12GraphicsBackend: SEH fault draining fence manager in Shutdown.");
+    }
+
     if (m_renderer) m_renderer->Shutdown();
     if (m_osrReconstructor) m_osrReconstructor->Shutdown();
     if (m_dx12GpuProfiler) m_dx12GpuProfiler->Shutdown();
@@ -297,18 +316,6 @@ void DX12GraphicsBackend::Shutdown() {
 }
 
 namespace {
-bool SafeDrainFenceManager(DX12FenceManager* fenceMgr, ID3D12CommandQueue* queue) {
-    if (!fenceMgr || !queue) return true;
-    __try {
-        uint64_t val = fenceMgr->Signal(queue);
-        fenceMgr->WaitForFenceValue(val);
-        fenceMgr->ProcessDeferredReleases();
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool SafeReleaseOwnedUiBridge() {
     __try {
         DX12UiSurfaceBridge::ReleaseOwnedGpuResources();
@@ -430,6 +437,10 @@ void DX12GraphicsBackend::RenderStereo(
 
     // Wait for the next ring-buffer slot's GPU fence BEFORE updating CBV/SRV descriptors (HIGH-08)
     const uint32_t frameSlot = m_renderer->PrepareNextFrameSlot(m_fenceManager.get());
+    if (m_renderer->IsPreparedSlotBusy()) {
+        LOG_WARN("DX12GraphicsBackend: Frame slot %u still in flight after fence timeout; skipping frame to prevent GPU UAF.", frameSlot);
+        return;
+    }
     m_resourceManager->ClearSlotRetainedResources(frameSlot);
     if (m_dx12GpuProfiler) {
         m_dx12GpuProfiler->ReadCompletedPassMs(frameSlot);

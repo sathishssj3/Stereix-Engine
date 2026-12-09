@@ -134,16 +134,27 @@ static bool SafeCopyDX12Texture(ID3D12GraphicsCommandList* cmdList, ID3D12Resour
 
 uint32_t DX12StereoRenderer::PrepareNextFrameSlot(DX12FenceManager* fenceManager) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    uint32_t slot = (m_currentFrameIndex++) % MAX_FRAMES_IN_FLIGHT;
+    const uint32_t slot = m_currentFrameIndex % MAX_FRAMES_IN_FLIGHT;
     if (fenceManager && m_frameFences[slot] != 0) {
-        fenceManager->WaitForFenceValue(m_frameFences[slot]);
+        if (!fenceManager->WaitForFenceValue(m_frameFences[slot])) {
+            const uint64_t completed = fenceManager->GetCompletedValue();
+            if (completed != UINT64_MAX && completed < m_frameFences[slot]) {
+                // GPU is still executing this slot: preserve retained refs, fence value, and allocator.
+                m_preparedSlotIndex = slot;
+                m_hasPreparedSlot = true;
+                m_preparedSlotBusy = true;
+                return slot;
+            }
+        }
         m_frameFences[slot] = 0;
     }
+    ++m_currentFrameIndex;
     m_inFlightCam[slot].Reset();
     m_inFlightDepth[slot].Reset();
     m_inFlightUi[slot].Reset();
     m_preparedSlotIndex = slot;
     m_hasPreparedSlot = true;
+    m_preparedSlotBusy = false;
     return slot;
 }
 
@@ -172,6 +183,7 @@ void DX12StereoRenderer::ClearInFlightGameResources() {
         }
     }
     m_hasPreparedSlot = false;
+    m_preparedSlotBusy = false;
 }
 
 DX12StereoRenderer::~DX12StereoRenderer() {
@@ -237,6 +249,12 @@ void DX12StereoRenderer::Shutdown() {
     m_lastUiSolidSamples = 0;
     m_lastUiZones = UiZoneOccupancy{};
     m_lastUiProbeValid = false;
+    m_hasPreparedSlot = false;
+    m_preparedSlotBusy = false;
+    m_currentFrameIndex = 0;
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        m_frameFences[i] = 0;
+    }
 }
 
 bool DX12StereoRenderer::GetLastUiAlphaCoverage(uint32_t& outOpaqueSamples, uint32_t& outSolidSamples, uint32_t& outTotalSamples) const {
@@ -317,12 +335,23 @@ bool DX12StereoRenderer::RenderStereo(
     if (m_hasPreparedSlot) {
         frameIndex = m_preparedSlotIndex;
         m_hasPreparedSlot = false;
-    } else {
-        frameIndex = (m_currentFrameIndex++) % MAX_FRAMES_IN_FLIGHT;
-        if (m_frameFences[frameIndex] != 0) {
-            fenceManager->WaitForFenceValue(m_frameFences[frameIndex]);
-            m_frameFences[frameIndex] = 0;
+        if (m_preparedSlotBusy) {
+            m_preparedSlotBusy = false;
+            return false;
         }
+    } else {
+        const uint32_t slot = m_currentFrameIndex % MAX_FRAMES_IN_FLIGHT;
+        if (fenceManager && m_frameFences[slot] != 0) {
+            if (!fenceManager->WaitForFenceValue(m_frameFences[slot])) {
+                const uint64_t completed = fenceManager->GetCompletedValue();
+                if (completed != UINT64_MAX && completed < m_frameFences[slot]) {
+                    return false;
+                }
+            }
+            m_frameFences[slot] = 0;
+        }
+        ++m_currentFrameIndex;
+        frameIndex = slot;
         m_inFlightCam[frameIndex].Reset();
         m_inFlightDepth[frameIndex].Reset();
         m_inFlightUi[frameIndex].Reset();
