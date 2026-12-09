@@ -218,6 +218,11 @@ VKAPI_ATTR VkResult VKAPI_CALL VRInject_vkCreateSwapchainKHR(VkDevice device, co
         if (pSwapchain) *pSwapchain = VK_NULL_HANDLE;
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (!pCreateInfo) {
+        LOG_WARN("Vulkan Layer: vkCreateSwapchainKHR called with null pCreateInfo - failing the call.");
+        if (pSwapchain) *pSwapchain = VK_NULL_HANDLE;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     
     // Force SAMPLED_BIT and TRANSFER_SRC_BIT so the VR injector compute shader can read the backbuffer!
     VkSwapchainCreateInfoKHR modifiedCreateInfo = *pCreateInfo;
@@ -228,9 +233,7 @@ VKAPI_ATTR VkResult VKAPI_CALL VRInject_vkCreateSwapchainKHR(VkDevice device, co
     if (res == VK_SUCCESS && pSwapchain && *pSwapchain) {
         {
             std::lock_guard<std::mutex> lock(g_swapchainMutex);
-            if (pCreateInfo) {
-                g_swapchainFormat[*pSwapchain] = pCreateInfo->imageFormat;
-            }
+            g_swapchainFormat[*pSwapchain] = pCreateInfo->imageFormat;
         }
         vrinject::vulkan::VulkanLifecycleManager::Get().OnSwapchainCreated(device, *pSwapchain, pCreateInfo);
     }

@@ -1,5 +1,6 @@
 #include "ai/ui_plane_detector.h"
 #include <cmath>
+#include <cstddef>
 
 namespace vrinject {
 namespace ai {
@@ -10,13 +11,14 @@ void UIPlaneDetector::SetThreshold(float threshold, float epsilon) {
 }
 
 std::vector<uint8_t> UIPlaneDetector::DetectUI(const float* depthBuffer, uint32_t width, uint32_t height) {
-    std::vector<uint8_t> mask(width * height, 0);
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::vector<uint8_t> mask(pixelCount, 0);
 
     if (!depthBuffer) {
         return mask;
     }
 
-    for (uint32_t i = 0; i < width * height; ++i) {
+    for (size_t i = 0; i < pixelCount; ++i) {
         float depth = depthBuffer[i];
         
         // Simple heuristic: if depth is extremely close to the threshold (usually 1.0 for far plane, or 0.0 for near plane),

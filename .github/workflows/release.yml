@@ -211,6 +211,23 @@ jobs:
       continue-on-error: true
       with:
         category: "/language:cpp"
+        output: sarif-results
+        upload: never
+
+    - name: Filter FetchContent Dependencies from CodeQL SARIF
+      if: matrix.configuration == 'Release'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        python scripts/filter_codeql_sarif.py sarif-results
+
+    - name: Upload Filtered CodeQL SARIF
+      if: matrix.configuration == 'Release'
+      uses: github/codeql-action/upload-sarif@v4
+      continue-on-error: true
+      with:
+        sarif_file: sarif-results
+        category: "/language:cpp"
 
     - name: Run Coupling Ratchets
       shell: pwsh
