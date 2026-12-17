@@ -1,0 +1,11 @@
+numpy>=1.26.0
+torch>=2.2.0
+onnx>=1.16.0
+onnxruntime>=1.18.0
+scikit-learn>=1.4.0
+# Optional GPU fine-tuning dependencies for train_lora_repair.py:
+# transformers>=4.45.0
+# peft>=0.13.0
+# trl>=0.11.0
+# datasets>=3.0.0
+# accelerate>=0.34.0
